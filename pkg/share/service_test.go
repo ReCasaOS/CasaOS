@@ -36,15 +36,19 @@ type fakeManagement struct {
 	putMsg   string // when set, the message of that answer
 	hosts    map[string]string
 	onPut    func() // when set, runs at each PUT before it is answered
+	onHosts  func() // when set, runs at each GET /v1/gateway/hosts before it is answered
 }
 
 func (m *fakeManagement) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b, _ := io.ReadAll(r.Body)
 	m.mu.Lock()
-	onPut := m.onPut
+	onPut, onHosts := m.onPut, m.onHosts
 	m.mu.Unlock()
 	if onPut != nil && r.Method == http.MethodPut {
 		onPut()
+	}
+	if onHosts != nil && r.Method == http.MethodGet && r.URL.Path == "/v1/gateway/hosts" {
+		onHosts()
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -101,6 +105,8 @@ func (m *fakeManagement) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *fakeManagement) setGuard(status int) { m.mu.Lock(); m.guard = status; m.mu.Unlock() }
+
+func (m *fakeManagement) failNext(n int) { m.mu.Lock(); m.fail = n; m.mu.Unlock() }
 
 func (m *fakeManagement) registered() map[string]string {
 	m.mu.Lock()
@@ -736,6 +742,169 @@ func TestResetDeletesTheHostsBeforeTheRelay(t *testing.T) {
 	}
 	if _, err := os.Stat(f.state); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("share.json: %v", err)
+	}
+}
+
+func TestAHostRegisteredWhileAResetReleasesTheNameGoesOnceItEnds(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, claim)
+	f.compose.set("nextcloud", "7580", "https")
+	signed := f.s.Relay.Signed
+	releasing, release := make(chan struct{}), make(chan struct{})
+	f.s.Relay.Signed = func(ctx context.Context, method, path string, body []byte, maxReply int) (int, []byte, time.Duration, error) {
+		if method == http.MethodDelete && path == "/v1/share/name" {
+			close(releasing)
+			<-release
+			return 204, nil, 0, nil
+		}
+		return signed(ctx, method, path, body, maxReply)
+	}
+	f.named(t)
+	f.run(t)
+	f.share(t, "jellyfin")
+	done := make(chan struct{})
+	go func() { f.s.Reset(ctx); close(done) }()
+	<-releasing
+	f.share(t, "nextcloud") // a whole Share while the Reset waits for the relay
+	close(release)
+	<-done
+	eventually(t, "no host left on the Gateway", func() bool { return len(f.mgmt.registered()) == 0 })
+}
+
+func TestHostsRegisteredAgainByAResyncAResetOvertookGoAtTheNextResync(t *testing.T) {
+	ctx := context.Background()
+	f := twoShared(t, nil)
+	var once sync.Once
+	f.mgmt.mu.Lock()
+	f.mgmt.onPut = func() { once.Do(func() { f.s.Reset(ctx) }) } // the Reset lands while the resync waits on the Gateway
+	f.mgmt.mu.Unlock()
+	if err := f.s.resync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.s.resyncCh) != 1 {
+		t.Fatal("the Reset did not wake the resync loop")
+	}
+	if err := f.s.resync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.mgmt.registered(); len(got) != 0 {
+		t.Fatalf("still on the Gateway: %v", got)
+	}
+}
+
+const movedHost = "jellyfin.newbox.other.example.net"
+
+// moved is a fixture whose box shared jellyfin and left its relay while the Gateway refused that host's delete, then
+// took a name at a relay with another share domain and shares jellyfin there.
+func moved(t *testing.T) *fixture {
+	t.Helper()
+	ctx := context.Background()
+	f := newFixture(t, claim, reply{status: 204},
+		reply{status: 201, body: `{"name":"newbox","host":"newbox.other.example.net","domain":"other.example.net"}`})
+	f.named(t)
+	f.share(t, "jellyfin")
+	f.mgmt.failNext(1) // the Reset's delete
+	f.s.Reset(ctx)
+	if err := f.s.SetName(ctx, "newbox", true); err != nil {
+		t.Fatal(err)
+	}
+	f.share(t, "jellyfin")
+	return f
+}
+
+func TestAHostLeftUnderAFormerDomainGoesOnceTheBoxSharesUnderAnother(t *testing.T) {
+	f := moved(t)
+	if err := f.s.resync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.mgmt.registered(); len(got) != 1 || got[movedHost] == "" {
+		t.Fatalf("on the Gateway: %v", got)
+	}
+}
+
+func TestAFailedCleanupAfterAResetDoesNotHoldTheRestOfTheResync(t *testing.T) {
+	f := moved(t)
+	f.mgmt.failNext(1) // the cleanup's first call
+	again := sent{"PUT", "/v1/gateway/hosts", `{"host":"` + movedHost + `","target":"http://127.0.0.1:8096"}`}
+	if err := f.s.resync(context.Background()); err == nil || f.mgmt.count(again) != 2 {
+		t.Fatalf("%v, the host registered %d times", err, f.mgmt.count(again))
+	}
+}
+
+func TestADomainLeftWhileTheCleanupFailsIsKeptWithTheOthers(t *testing.T) {
+	ctx := context.Background()
+	f := moved(t)
+	var once sync.Once
+	f.mgmt.mu.Lock()
+	f.mgmt.onHosts = func() { // a second Reset lands while the cleanup waits on the Gateway, which refuses both
+		once.Do(func() {
+			f.mgmt.failNext(1)
+			f.s.Reset(ctx)
+			f.mgmt.failNext(1)
+		})
+	}
+	f.mgmt.mu.Unlock()
+	if err := f.s.resync(ctx); err == nil {
+		t.Fatal("the resync hid the Gateway's failure")
+	}
+	if err := f.s.resync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.mgmt.registered(); len(got) != 0 {
+		t.Fatalf("still on the Gateway: %v", got)
+	}
+}
+
+func TestAHostLeftWhenTheRelayForgotTheNameGoesAtTheNextResync(t *testing.T) {
+	ctx := context.Background()
+	other := reply{status: 201, body: `{"name":"other","host":"other.box.example.org","domain":"box.example.org"}`}
+	f := newFixture(t, claim, reply{status: 404, body: `{"error":"no name"}`}, other)
+	f.named(t)
+	f.share(t, "jellyfin")
+	f.mgmt.failNext(1) // the delete of jellyfin's host
+	if err := f.s.SetName(ctx, "other", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.resync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.mgmt.registered(); len(got) != 0 {
+		t.Fatalf("still on the Gateway: %v", got)
+	}
+}
+
+func TestAHostSharedAgainAfterAResetIsKept(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, claim, reply{status: 204}, claim)
+	f.named(t)
+	f.share(t, "jellyfin")
+	f.s.Reset(ctx)
+	f.named(t)
+	f.share(t, "jellyfin") // before the resync the Reset asked for
+	if err := f.s.resync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.mgmt.registered(); len(got) != 1 || got[jellyHost] == "" || f.mgmt.count(dropJelly) != 1 {
+		t.Fatalf("on the Gateway: %v, calls %+v", got, f.mgmt.seen())
+	}
+}
+
+func TestTheCleanupAfterAResetIsTriedAgainWhenTheGatewayFails(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, claim, reply{status: 204})
+	f.named(t)
+	f.share(t, "jellyfin")
+	f.mgmt.failNext(1) // the Reset's delete
+	f.s.Reset(ctx)
+	f.mgmt.failNext(1)
+	if err := f.s.resync(ctx); err == nil {
+		t.Fatal("the resync hid the Gateway's failure")
+	}
+	if err := f.s.resync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.mgmt.registered(); len(got) != 0 {
+		t.Fatalf("still on the Gateway: %v", got)
 	}
 }
 
