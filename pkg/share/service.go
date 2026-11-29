@@ -73,6 +73,7 @@ type Service struct {
 	revoked      bool               // a 4403: no dial until a Share; share.json keeps it for the next start
 	cancelTunnel context.CancelFunc // ends the tunnel being dialled or served
 	running      bool               // a Run is under way
+	left         []string           // the share domains of the names cleared since the last sweep
 	guard        *GuardState        // the one copy of share-guard.json, loaded at first use
 	guardUnsaved bool               // guard is a first start's, not on disk yet: a box that never shared keeps no file
 	waveApps     map[string]bool    // the apps a wave alert was raised for at the last resync
@@ -468,7 +469,8 @@ func (s *Service) StopAll(ctx context.Context) error {
 // Reset forgets the sharing of a box leaving its relay: the host routes are deleted first (local and fast),
 // then the name is released, best effort, then the tunnel stopped and the state cleared. The certificate
 // stays. Ban sharing ends with the relay it was agreed for. It runs while the fleet holds its relay lock: it only calls
-// the relay's Signed and the Gateway.
+// the relay's Signed and the Gateway. It does not wait for the operation under way, which may register a host after
+// these deletes: the resync that clear wakes deletes what is left (sweep).
 func (s *Service) Reset(ctx context.Context) {
 	s.mu.Lock()
 	if g, err := s.guardLocked(); err == nil && (g.ShareBans || !g.ShareBansAt.IsZero()) {
@@ -495,6 +497,37 @@ func (s *Service) Reset(ctx context.Context) {
 	s.clear()
 }
 
+// sweep deletes the hosts still on the Gateway under the domains cleared since the last sweep: their hosts are
+// deleted best effort, and the operation a Reset did not wait for may register one after it. Taking the operations'
+// turn, sweep runs once that operation is over. A failure keeps the domains for the next resync.
+// shortcut: the domains are kept in memory and lost with the process, keep them in share.json if a sweep must
+// survive a restart of the core.
+func (s *Service) sweep(ctx context.Context) error {
+	s.mu.Lock()
+	left := s.left
+	s.left = nil
+	s.mu.Unlock()
+	if len(left) == 0 {
+		return nil
+	}
+	err := s.lock(ctx)
+	if err == nil {
+		st := s.read() // a name claimed again since then keeps what it shares
+		for _, domain := range left {
+			if err = s.dropStrays(ctx, domain, st); err != nil {
+				break
+			}
+		}
+		s.unlock()
+	}
+	if err != nil {
+		s.mu.Lock()
+		s.left = append(left, s.left...)
+		s.mu.Unlock()
+	}
+	return err
+}
+
 // deleteHosts deletes the host route of every app st shares, best effort.
 func (s *Service) deleteHosts(ctx context.Context, st State) {
 	for name := range st.Apps {
@@ -506,15 +539,18 @@ func (s *Service) deleteHosts(ctx context.Context, st State) {
 	}
 }
 
-// clear forgets the name and the shares, and stops the tunnel.
+// clear forgets the name and the shares, stops the tunnel, and leaves the name's domain to the next sweep.
 func (s *Service) clear() {
 	s.mu.Lock()
+	// under the lock that clears the state: a sweep that still read the name would keep its hosts
+	s.left = append(s.left, shareDomain(s.readLocked()))
 	if err := clearState(s.statePath()); err != nil {
 		s.log("share: cannot clear the state", err)
 	}
 	s.revoked, s.tunnelErr = false, ""
 	s.mu.Unlock()
 	s.changed()
+	s.wakeResync()
 }
 
 // OnAppEvent follows AppManagement (Hub.OnAppEvent). It returns at once.
@@ -597,14 +633,24 @@ func (s *Service) resyncLoop(ctx context.Context) {
 	}
 }
 
-// resync pushes the protection config, unshares the apps that are gone (pushing again then), then registers every
-// shared app's host again with its current target (the Gateway forgets its hosts at each restart). When the push
-// fails, the hosts of code apps stay off the Gateway and the error is returned, to retry sooner. An error leaves the
-// state as it is. A reset of the guard file is said first, shared apps or not.
+// resync deletes the hosts left under a cleared name (sweep), then keeps the Gateway to what the box shares
+// (resyncShared). A sweep that fails does not hold the rest; its error comes back with the rest's, to retry sooner.
+// A reset of the guard file is said first, shared apps or not.
 func (s *Service) resync(ctx context.Context) error {
 	if s.Alert != nil && s.GuardReset() {
 		s.Alert("share:guard-reset", guardResetSentence, true)
 	}
+	if err := s.sweep(ctx); err != nil {
+		return errors.Join(err, s.resyncShared(ctx))
+	}
+	return s.resyncShared(ctx)
+}
+
+// resyncShared pushes the protection config, unshares the apps that are gone (pushing again then), then registers
+// every shared app's host again with its current target (the Gateway keeps its hosts in the runtime directory, which
+// a reboot empties). When the push fails, the hosts of code apps stay off the Gateway and the error is returned, to
+// retry sooner. An error leaves the state as it is.
+func (s *Service) resyncShared(ctx context.Context) error {
 	if len(s.read().Apps) == 0 {
 		return nil
 	}
@@ -999,7 +1045,7 @@ func (s *Service) pushGuardFor(ctx context.Context, st State) error {
 	cfg := buildGatewayGuard(st, *g)
 	s.mu.Unlock()
 	if err == nil {
-		if err = s.dropStrays(ctx, st); err == nil {
+		if err = s.dropStrays(ctx, shareDomain(st), st); err == nil {
 			if err = s.Gateway.SetGuard(ctx, cfg); err == nil {
 				return nil
 			}
@@ -1015,14 +1061,17 @@ func (s *Service) pushGuardFor(ctx context.Context, st State) error {
 	return err
 }
 
-// dropStrays deletes the Gateway's hosts under the box's share domain that st does not share. A Reset or a new
-// name deletes hosts best effort, and a host left behind would drop out of the pushed config, so be served open.
-// It runs before the push, so such a host is never served while missing from it.
-func (s *Service) dropStrays(ctx context.Context, st State) error {
-	domain := st.Domain
-	if domain == "" {
-		domain = st.Host
+// shareDomain is the domain every host of st is under: the relay's, or the box's own host when the relay gave none.
+func shareDomain(st State) string {
+	if st.Domain != "" {
+		return st.Domain
 	}
+	return st.Host
+}
+
+// dropStrays deletes the Gateway's hosts under domain that st does not share: a Reset or a new name deletes hosts
+// best effort. Before a push, it keeps the config and the hosts under the box's domain saying the same.
+func (s *Service) dropStrays(ctx context.Context, domain string, st State) error {
 	suffix := "." + strings.TrimSuffix(strings.ToLower(domain), ".")
 	if suffix == "." {
 		return nil
