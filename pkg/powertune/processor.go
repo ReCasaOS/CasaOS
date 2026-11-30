@@ -113,12 +113,14 @@ func (t *Tuner) SetGovernor(governor string) error {
 		if f.Governor == nil {
 			return nil
 		}
-		if len(files) > 0 && prefName.MatchString(f.Governor.Previous) {
+		// a governor the machine no longer offers (another driver) is only forgotten
+		if len(files) > 0 && t.offers(files[0], f.Governor.Previous) {
 			if err := writeAll(files, f.Governor.Previous); err != nil {
 				return err
 			}
 		}
 		f.Governor = nil
+		t.preferenceAgain(f)
 		return t.save(f)
 	}
 	known := false
@@ -138,7 +140,38 @@ func (t *Tuner) SetGovernor(governor string) error {
 		return err
 	}
 	f.Governor = &keptCPU{Preference: governor, Previous: previous}
+	t.preferenceAgain(f)
 	return t.save(f)
+}
+
+// offers says whether the policy of that governor file lists the governor.
+func (t *Tuner) offers(policy, governor string) bool {
+	available, _ := os.ReadFile(filepath.Join(filepath.Dir(policy), "scaling_available_governors"))
+	for _, name := range strings.Fields(string(available)) {
+		if name == governor && prefName.MatchString(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// performing says whether the processor runs under the performance governor, which holds the preference at
+// "performance" and refuses any other.
+func (t *Tuner) performing() bool {
+	files := t.governors()
+	if len(files) == 0 {
+		return false
+	}
+	b, _ := os.ReadFile(files[0])
+	return strings.TrimSpace(string(b)) == "performance"
+}
+
+// preferenceAgain writes the chosen preference again once the governor changed: the performance governor had replaced
+// it. Best effort: the choice stays kept either way.
+func (t *Tuner) preferenceAgain(f stateFile) {
+	if f.CPU != nil && prefName.MatchString(f.CPU.Preference) && !t.performing() && t.cpu(f) != nil {
+		_ = t.writePreference(f.CPU.Preference)
+	}
 }
 
 // SetTurbo turns the turbo "off" or "on"; an empty word takes it back to what it was.
@@ -151,8 +184,8 @@ func (t *Tuner) SetTurbo(turbo string) error {
 		if f.Turbo == nil {
 			return nil
 		}
-		if ok && (f.Turbo.Previous == "0" || f.Turbo.Previous == "1") {
-			if err := os.WriteFile(file, []byte(f.Turbo.Previous), 0o644); err != nil {
+		if value, known := map[string]string{"off": off, "on": on}[f.Turbo.Previous]; ok && known {
+			if err := os.WriteFile(file, []byte(value), 0o644); err != nil {
 				return err
 			}
 		}
@@ -166,15 +199,19 @@ func (t *Tuner) SetTurbo(turbo string) error {
 	if turbo == "off" {
 		value = off
 	}
+	// kept as words: the two drivers count the same turbo in opposite ways
 	b, _ := os.ReadFile(file)
-	previous := strings.TrimSpace(string(b))
+	previous := "on"
+	if strings.TrimSpace(string(b)) == off {
+		previous = "off"
+	}
 	if f.Turbo != nil {
 		previous = f.Turbo.Previous
 	}
 	if err := os.WriteFile(file, []byte(value), 0o644); err != nil {
 		return err
 	}
-	f.Turbo = &keptCPU{Preference: value, Previous: previous}
+	f.Turbo = &keptCPU{Preference: turbo, Previous: previous}
 	return t.save(f)
 }
 
@@ -188,9 +225,13 @@ func (t *Tuner) applyProcessor(f stateFile) []error {
 			}
 		}
 	}
-	if f.Turbo != nil && (f.Turbo.Preference == "0" || f.Turbo.Preference == "1") {
-		if file, _, _, ok := t.turboFile(); ok {
-			if err := os.WriteFile(file, []byte(f.Turbo.Preference), 0o644); err != nil {
+	if f.Turbo != nil {
+		if file, off, on, ok := t.turboFile(); ok {
+			value := on
+			if f.Turbo.Preference == "off" {
+				value = off
+			}
+			if err := os.WriteFile(file, []byte(value), 0o644); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -261,6 +302,8 @@ type sample struct {
 	at       time.Time
 	energy   float64
 	hasPower bool
+	// where the energy counter starts again from zero
+	span float64
 	// idle time of each state, summed over the cores, in microseconds, by the state's name; cores is how many were read
 	idle  map[string]float64
 	order []string
@@ -274,9 +317,14 @@ func (t *Tuner) takeSample(now time.Time) sample {
 	s := sample{at: now, idle: map[string]float64{}}
 	if uj, err := strconv.ParseFloat(t.read("class", "powercap", "intel-rapl", "intel-rapl:0", "energy_uj"), 64); err == nil {
 		s.energy, s.hasPower = uj, true
+		s.span, _ = strconv.ParseFloat(t.read("class", "powercap", "intel-rapl", "intel-rapl:0", "max_energy_range_uj"), 64)
 	}
 	cpus, _ := filepath.Glob(filepath.Join(t.Sys, "devices", "system", "cpu", "cpu[0-9]*", "cpuidle"))
 	for _, cpu := range cpus {
+		// a core taken offline keeps its counters, stopped
+		if online, err := os.ReadFile(filepath.Join(filepath.Dir(cpu), "online")); err == nil && strings.TrimSpace(string(online)) == "0" {
+			continue
+		}
 		states, _ := filepath.Glob(filepath.Join(cpu, "state[0-9]*"))
 		sort.Slice(states, func(i, j int) bool {
 			return len(states[i]) < len(states[j]) || len(states[i]) == len(states[j]) && states[i] < states[j]
@@ -327,12 +375,17 @@ func (t *Tuner) Sample(now time.Time) {
 	}
 	elapsed := s.at.Sub(last.at).Seconds()
 	// a clock set back, or a box that slept: no line for that moment
-	if elapsed < 1 || elapsed > 600 {
+	// the wall clock too: the other one stops while the box sleeps, and the energy counter may not
+	if wall := s.at.Round(0).Sub(last.at.Round(0)).Seconds(); elapsed < 1 || elapsed > 600 || wall < 1 || wall > 600 {
 		return
 	}
 	reading := Reading{At: s.at}
-	if s.hasPower && last.hasPower && s.energy >= last.energy {
-		w := (s.energy - last.energy) / 1e6 / elapsed
+	energy := s.energy
+	if energy < last.energy {
+		energy += s.span
+	}
+	if s.hasPower && last.hasPower && energy >= last.energy {
+		w := (energy - last.energy) / 1e6 / elapsed
 		reading.Watts = &w
 	}
 	t.readings = append(t.readings, reading)

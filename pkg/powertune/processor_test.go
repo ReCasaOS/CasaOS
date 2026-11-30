@@ -200,3 +200,89 @@ func TestAMachineThatCountsNothingStillAnswers(t *testing.T) {
 		t.Fatalf("%+v %+v", s.CPU, s.Monitor)
 	}
 }
+
+// The performance governor holds the preference; it is written again once another governor is back, and a governor the
+// machine stopped offering is forgotten rather than refused for ever.
+func TestThePreferenceComesBackAfterThePerformanceGovernorAndAGoneGovernorIsForgotten(t *testing.T) {
+	tuner, sys := processorBox(t)
+	cpufreq := filepath.Join(sys, "devices", "system", "cpu", "cpufreq")
+	for _, policy := range []string{"policy0", "policy1"} {
+		putFile(t, "balance_performance", cpufreq, policy, "energy_performance_preference")
+		putFile(t, "default performance balance_performance balance_power power", cpufreq, policy, "energy_performance_available_preferences")
+	}
+	epp := filepath.Join(cpufreq, "policy1", "energy_performance_preference")
+	if err := tuner.SetPreference("power"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tuner.SetGovernor("performance"); err != nil {
+		t.Fatal(err)
+	}
+	// what the kernel does under that governor, and a boot: nothing is written against it
+	_ = os.WriteFile(epp, []byte("performance\n"), 0o644)
+	_ = os.Remove(tuner.marker())
+	if errs := tuner.Apply(); len(errs) != 0 || content(t, epp) != "performance" {
+		t.Fatalf("%v %s", errs, content(t, epp))
+	}
+	if err := tuner.SetGovernor(""); err != nil || content(t, epp) != "power" {
+		t.Fatalf("%v %s", err, content(t, epp))
+	}
+
+	if err := tuner.SetGovernor("performance"); err != nil {
+		t.Fatal(err)
+	}
+	for _, policy := range []string{"policy0", "policy1"} {
+		putFile(t, "performance schedutil", cpufreq, policy, "scaling_available_governors")
+	}
+	if err := tuner.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	if cpu := tuner.Status().CPU; cpu.GovernorChosen || cpu.Chosen || content(t, cpufreq, "policy1", "scaling_governor") != "performance" {
+		t.Fatalf("%+v", cpu)
+	}
+}
+
+// The turbo is kept as a word: the same choice is written the right way round after a change of driver.
+func TestTheTurboChosenSurvivesAChangeOfDriver(t *testing.T) {
+	tuner, sys := processorBox(t)
+	if err := tuner.SetTurbo("off"); err != nil {
+		t.Fatal(err)
+	}
+	cpu := filepath.Join(sys, "devices", "system", "cpu")
+	_ = os.RemoveAll(filepath.Join(cpu, "intel_pstate"))
+	putFile(t, "1", cpu, "cpufreq", "boost")
+	_ = os.Remove(tuner.marker())
+	if errs := tuner.Apply(); len(errs) != 0 || content(t, cpu, "cpufreq", "boost") != "0" {
+		t.Fatalf("%v %s", errs, content(t, cpu, "cpufreq", "boost"))
+	}
+	if err := tuner.SetTurbo(""); err != nil || content(t, cpu, "cpufreq", "boost") != "1" {
+		t.Fatalf("%v %s", err, content(t, cpu, "cpufreq", "boost"))
+	}
+}
+
+// The energy counter starts again at its range, and a core taken offline keeps counters that no longer move.
+func TestACounterThatStartsAgainAndACoreTakenOffline(t *testing.T) {
+	tuner, sys := processorBox(t)
+	rapl := filepath.Join(sys, "class", "powercap", "intel-rapl", "intel-rapl:0")
+	cpus := filepath.Join(sys, "devices", "system", "cpu")
+	putFile(t, "1000000000", rapl, "max_energy_range_uj")
+	set := func(uj, c1 int) {
+		putFile(t, fmt.Sprint(uj), rapl, "energy_uj")
+		putFile(t, "C1", cpus, "cpu0", "cpuidle", "state1", "name")
+		putFile(t, fmt.Sprint(c1), cpus, "cpu0", "cpuidle", "state1", "time")
+	}
+	putFile(t, "C1", cpus, "cpu1", "cpuidle", "state1", "name")
+	putFile(t, "5", cpus, "cpu1", "cpuidle", "state1", "time")
+	putFile(t, "0", cpus, "cpu1", "online")
+	start := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	set(999_000_000, 0)
+	tuner.Sample(start)
+	set(29_000_000, 30_000_000)
+	tuner.Sample(start.Add(time.Minute))
+	m := tuner.Status().Monitor
+	if len(m.History) != 1 || m.History[0].Watts == nil || *m.History[0].Watts < 0.49 || *m.History[0].Watts > 0.51 {
+		t.Fatalf("%+v", m.History)
+	}
+	if len(m.Cores) != 1 || m.Cores[0].Share < 0.49 || m.Cores[0].Share > 0.51 {
+		t.Fatalf("%+v", m.Cores)
+	}
+}

@@ -618,11 +618,7 @@ func (t *Tuner) Restore() error {
 			first = err
 		}
 	}
-	if hasCPU {
-		if err := t.SetPreference(""); err != nil && first == nil {
-			first = err
-		}
-	}
+	// the governor first: a preference is refused under the performance governor
 	if hasGovernor {
 		if err := t.SetGovernor(""); err != nil && first == nil {
 			first = err
@@ -630,6 +626,11 @@ func (t *Tuner) Restore() error {
 	}
 	if hasTurbo {
 		if err := t.SetTurbo(""); err != nil && first == nil {
+			first = err
+		}
+	}
+	if hasCPU {
+		if err := t.SetPreference(""); err != nil && first == nil {
 			first = err
 		}
 	}
@@ -670,7 +671,7 @@ func (t *Tuner) Apply() []error {
 	}
 	// the governor first: a preference is refused under the performance governor
 	errs = append(errs, t.applyProcessor(f)...)
-	if f.CPU != nil && prefName.MatchString(f.CPU.Preference) && t.cpu(f) != nil {
+	if f.CPU != nil && prefName.MatchString(f.CPU.Preference) && t.cpu(f) != nil && !t.performing() {
 		if err := t.writePreference(f.CPU.Preference); err != nil {
 			errs = append(errs, err)
 		}
