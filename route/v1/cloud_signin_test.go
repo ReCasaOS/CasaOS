@@ -214,3 +214,21 @@ func TestATokenOnSeveralLinesIsSavedOnOne(t *testing.T) {
 		}
 	}
 }
+
+// A drive signed in to with an app of one's own is saved with it: the token works only with that app (CasaOS#176).
+func TestADriveOfAnAppOfOnesOwnIsSavedWithIt(t *testing.T) {
+	storage, _ := cloudBox(t)
+	body := map[string]any{"backend": "drive", "token": goodToken, "client_id": "123-abc.apps.googleusercontent.com", "client_secret": "GOCSPX-s_1"}
+	if rec := call(t, PostCloudDrive, http.MethodPost, "/v1/cloud", body); rec.Code != http.StatusOK {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	remote := storage.remotes["jane.doe_google_drive_1764500000"]
+	if remote["client_id"] != "123-abc.apps.googleusercontent.com" || remote["client_secret"] != "GOCSPX-s_1" {
+		t.Fatalf("%+v", remote)
+	}
+	for name, pair := range map[string][2]string{"an id alone": {"x.apps.googleusercontent.com", ""}, "a flag": {"--x", "s"}, "a space": {"id", "a b"}} {
+		if rec := call(t, PostCloudDrive, http.MethodPost, "/v1/cloud", map[string]any{"backend": "drive", "token": goodToken, "client_id": pair[0], "client_secret": pair[1]}); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d", name, rec.Code)
+		}
+	}
+}
