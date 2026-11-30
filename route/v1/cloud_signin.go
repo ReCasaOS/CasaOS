@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -43,10 +44,22 @@ var cloudAccountURLs = map[string]string{
 }
 
 var (
-	cloudNameChars   = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+	cloudNameChars   = regexp.MustCompile(`[^A-Za-z0-9._-]+|\.{2,}`)
 	cloudOptionValue = regexp.MustCompile(`^[A-Za-z0-9!._-]{1,200}$`) // OneDrive's drive_id ("b!…" for business) and drive_type
 	cloudNow         = time.Now
 )
+
+// cloudMountPoint is the folder under /mnt a remote is mounted at: its name must be one plain path element.
+func cloudMountPoint(name string) (string, error) {
+	if name == "" || name == "." || strings.Contains(name, "..") || strings.ContainsAny(name, `/\`) {
+		return "", fmt.Errorf("%q is not a plain name", name)
+	}
+	mountPoint := filepath.Join("/mnt", name)
+	if filepath.Dir(mountPoint) != "/mnt" {
+		return "", fmt.Errorf("%q is not a plain name", name)
+	}
+	return mountPoint, nil
+}
 
 // cloudAccount asks the provider which account accessToken belongs to and answers its address.
 func cloudAccount(backend, accessToken string) (string, error) {
@@ -154,7 +167,11 @@ func PostCloudDrive(ctx echo.Context) error {
 		if err != nil || cf["type"] != request.Backend || cf["username"] != account {
 			continue
 		}
-		dmap["mount_point"] = cf["mount_point"]
+		mountPoint, err := cloudMountPoint(name)
+		if err != nil {
+			continue
+		}
+		dmap["mount_point"] = mountPoint
 		if err := service.MyService.Storage().CreateConfig(dmap, name, request.Backend); err != nil {
 			logger.Error("the remote of a cloud sign-in was not updated", zap.Error(err), zap.String("name", name))
 			return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: "could not save the new token: " + err.Error()})
@@ -163,7 +180,7 @@ func PostCloudDrive(ctx echo.Context) error {
 			logger.Error("check and mount by name error", zap.Error(err), zap.String("name", name))
 			return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: "could not mount the drive: " + err.Error()})
 		}
-		return ctx.JSON(http.StatusOK, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: map[string]any{"name": name, "mount_point": cf["mount_point"], "again": true}})
+		return ctx.JSON(http.StatusOK, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: map[string]any{"name": name, "mount_point": mountPoint, "again": true}})
 	}
 
 	// the name is a folder under /mnt and a section of rclone.conf: only plain characters of the address
@@ -173,7 +190,11 @@ func PostCloudDrive(ctx echo.Context) error {
 		local = "account"
 	}
 	name := local + "_" + word + "_" + strconv.FormatInt(cloudNow().Unix(), 10)
-	dmap["mount_point"] = "/mnt/" + name
+	mountPoint, err := cloudMountPoint(name)
+	if err != nil {
+		return bad(err.Error())
+	}
+	dmap["mount_point"] = mountPoint
 
 	if err := service.MyService.Storage().CreateConfig(dmap, name, request.Backend); err != nil {
 		logger.Error("the remote of a cloud sign-in was not saved", zap.Error(err), zap.String("name", name))

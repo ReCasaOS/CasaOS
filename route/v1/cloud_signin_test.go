@@ -143,7 +143,7 @@ func TestDropboxAndOneDriveAreAskedTheirOwnWay(t *testing.T) {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
 	// a slash in the address never reaches the name, which is a folder under /mnt
-	if storage.remotes["jane_.._x_dropbox_1764500000"] == nil {
+	if storage.remotes["jane___x_dropbox_1764500000"] == nil {
 		t.Fatalf("%v", storage.remotes)
 	}
 	params := map[string]string{"drive_id": "b!AbC-12_x", "drive_type": "business"}
