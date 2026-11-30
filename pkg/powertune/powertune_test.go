@@ -224,7 +224,7 @@ func TestThePackagePowerIsReadFromTheEnergyCounter(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(counter), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.WriteFile(counter, []byte("1000000\n"), 0o400)
+	_ = os.WriteFile(counter, []byte("1000000\n"), 0o600)
 	// half a second later the counter is 250 000 µJ further: half a watt
 	tuner.Sleep = func(time.Duration) { _ = os.WriteFile(counter, []byte("1250000\n"), 0o600) }
 	if w := tuner.Status().PackageWatts; w == nil || *w < 0.49 || *w > 0.51 {
