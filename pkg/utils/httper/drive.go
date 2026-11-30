@@ -91,7 +91,9 @@ func Mount(mountPoint string, fs string) error {
 		"mountPoint": mountPoint,
 		"fs":         fs,
 		"mountOpt":   `{"AllowOther": true}`,
-		"vfsOpt":     `{"CacheMode": 3}`,
+		// a folder's listing is kept an hour, not rclone's 5 minutes: past those, every opening asked the provider again, slow on a big folder
+		// (CasaOS#176). Google Drive, Dropbox and OneDrive tell rclone of changes (it polls them each minute), so the listing stays up to date.
+		"vfsOpt": `{"CacheMode": 3, "DirCacheTime": "1h"}`,
 	}).Post("/mount/mount")
 	if err != nil {
 		return err

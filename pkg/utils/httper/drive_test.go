@@ -108,3 +108,34 @@ func TestUseRcloneSocketFromEnv(t *testing.T) {
 		t.Fatalf("set: %q", rcloneSocket)
 	}
 }
+
+// A folder's listing is kept an hour, not rclone's 5 minutes (CasaOS#176), and the options rclone is sent are JSON it reads.
+func TestAMountKeepsTheListingOfAFolderAnHour(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "rclone.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := make(chan map[string]string, 1)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		sent <- map[string]string{"path": r.URL.Path, "vfsOpt": r.PostForm.Get("vfsOpt"), "mountPoint": r.PostForm.Get("mountPoint")}
+	})}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+	previous := rcloneSocket
+	rcloneSocket = socket
+	t.Cleanup(func() { rcloneSocket = previous })
+
+	if err := Mount("/mnt/gd", "gd:"); err != nil {
+		t.Fatal(err)
+	}
+	got := <-sent
+	var vfs struct {
+		CacheMode    int
+		DirCacheTime string
+	}
+	if err := json.Unmarshal([]byte(got["vfsOpt"]), &vfs); err != nil || got["path"] != "/mount/mount" || vfs.CacheMode != 3 || vfs.DirCacheTime != "1h" {
+		t.Fatalf("%v %+v %v", got, vfs, err)
+	}
+}
