@@ -18,6 +18,7 @@ type cloudStorage struct {
 	remotes map[string]map[string]string
 	mounted []string
 	refuse  bool
+	nosave  bool
 }
 
 func (s *cloudStorage) GetConfig() (httper.RemotesResult, error) {
@@ -34,6 +35,10 @@ func (s *cloudStorage) GetConfigByName(name string) (map[string]string, error) {
 
 func (s *cloudStorage) CreateConfig(data map[string]string, name, kind string) error {
 	saved := map[string]string{"type": kind}
+	if s.nosave {
+		s.remotes[name] = saved // rclone writes the section before it refuses
+		return errors.New("rclone refused the parameters")
+	}
 	for k, v := range data {
 		saved[k] = v
 	}
@@ -85,7 +90,7 @@ func cloudBox(t *testing.T) (*cloudStorage, *[]string) {
 		case "/dropbox":
 			_, _ = w.Write([]byte(`{"email":"jane/../x@example.com"}`))
 		case "/microsoft":
-			_, _ = w.Write([]byte(`{"mail":null,"userPrincipalName":"jane@contoso.onmicrosoft.com"}`))
+			_, _ = w.Write([]byte(`{"id":"b!x","owner":{"user":{"email":"jane@contoso.onmicrosoft.com","displayName":"Jane"}}}`))
 		}
 	}))
 	cloudAccountURLs = map[string]string{"drive": server.URL + "/google", "dropbox": server.URL + "/dropbox", "onedrive": server.URL + "/microsoft"}
@@ -121,10 +126,14 @@ func TestAGoogleDriveSignedInWithRcloneIsSavedWithoutAClientAndMounted(t *testin
 		t.Fatalf("%v", *asked)
 	}
 
-	// the same account again is mounted again, not added twice
-	rec = call(t, PostCloudDrive, http.MethodPost, "/v1/cloud", map[string]any{"backend": "drive", "token": goodToken})
-	if rec.Code != http.StatusOK || len(storage.remotes) != 1 || storage.mounted[1] != "again:jane.doe_google_drive_1764500000" {
-		t.Fatalf("%d %v %v", rec.Code, storage.remotes, storage.mounted)
+	// the same account again keeps its remote with the new token, and is mounted again, not added twice
+	newer := `{"access_token":"good","refresh_token":"r2","expiry":"2026-12-01T12:00:00Z"}`
+	rec = call(t, PostCloudDrive, http.MethodPost, "/v1/cloud", map[string]any{"backend": "drive", "token": newer})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"again":true`) || len(storage.remotes) != 1 || storage.mounted[1] != "again:jane.doe_google_drive_1764500000" {
+		t.Fatalf("%d %s %v %v", rec.Code, rec.Body.String(), storage.remotes, storage.mounted)
+	}
+	if got := storage.remotes["jane.doe_google_drive_1764500000"]; got["token"] != newer || got["mount_point"] != "/mnt/jane.doe_google_drive_1764500000" {
+		t.Fatalf("%+v", got)
 	}
 }
 
@@ -156,6 +165,7 @@ func TestWhatCannotBeAddedIsRefusedAndLeavesNothing(t *testing.T) {
 		"another backend":          {"backend": "s3", "token": goodToken},
 		"no token":                 {"backend": "drive"},
 		"a token without access":   {"backend": "drive", "token": `{"refresh_token":"r"}`},
+		"a token without refresh":  {"backend": "drive", "token": `{"access_token":"good","expiry":"2026-11-30T12:00:00Z"}`},
 		"onedrive without a drive": {"backend": "onedrive", "token": goodToken},
 		"a drive_id with a slash":  {"backend": "onedrive", "token": goodToken, "parameters": map[string]string{"drive_id": "../x", "drive_type": "personal"}},
 	} {
@@ -164,7 +174,7 @@ func TestWhatCannotBeAddedIsRefusedAndLeavesNothing(t *testing.T) {
 		}
 	}
 	// a token the provider refuses
-	if rec := call(t, PostCloudDrive, http.MethodPost, "/v1/cloud", map[string]any{"backend": "drive", "token": `{"access_token":"stale"}`}); rec.Code != http.StatusBadGateway {
+	if rec := call(t, PostCloudDrive, http.MethodPost, "/v1/cloud", map[string]any{"backend": "drive", "token": `{"access_token":"stale","refresh_token":"r","expiry":"x"}`}); rec.Code != http.StatusBadGateway {
 		t.Errorf("a refused token: %d %s", rec.Code, rec.Body.String())
 	}
 	// a remote that does not mount is not kept
@@ -174,5 +184,33 @@ func TestWhatCannotBeAddedIsRefusedAndLeavesNothing(t *testing.T) {
 	}
 	if len(storage.remotes) != 0 {
 		t.Fatalf("left behind: %v", storage.remotes)
+	}
+}
+
+func TestARemoteRcloneRefusesIsNotKept(t *testing.T) {
+	storage, _ := cloudBox(t)
+	storage.nosave = true
+	if rec := call(t, PostCloudDrive, http.MethodPost, "/v1/cloud", map[string]any{"backend": "drive", "token": goodToken}); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	if len(storage.remotes) != 0 {
+		t.Fatalf("left behind: %v", storage.remotes)
+	}
+}
+
+func TestATokenOnSeveralLinesIsSavedOnOne(t *testing.T) {
+	storage, _ := cloudBox(t)
+	spread := `{
+  "access_token": "good",
+  "refresh_token": "r",
+  "expiry": "2026-11-30T12:00:00Z"
+}`
+	if rec := call(t, PostCloudDrive, http.MethodPost, "/v1/cloud", map[string]any{"backend": "drive", "token": spread}); rec.Code != http.StatusOK {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	for _, remote := range storage.remotes {
+		if strings.ContainsAny(remote["token"], "\r\n") || remote["token"] != `{"access_token":"good","refresh_token":"r","expiry":"2026-11-30T12:00:00Z"}` {
+			t.Fatalf("%q", remote["token"])
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package v1
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,9 +36,10 @@ var cloudBackends = map[string]string{"drive": "google_drive", "dropbox": "dropb
 
 // cloudAccountURLs are where each provider says whose account a token is for; a var for the tests.
 var cloudAccountURLs = map[string]string{
-	"drive":    "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)",
-	"dropbox":  "https://api.dropboxapi.com/2/users/get_current_account",
-	"onedrive": "https://graph.microsoft.com/v1.0/me",
+	"drive":   "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)",
+	"dropbox": "https://api.dropboxapi.com/2/users/get_current_account",
+	// not /me, which needs User.Read: rclone's OneDrive sign-in asks for files and sites only
+	"onedrive": "https://graph.microsoft.com/v1.0/me/drive",
 }
 
 var (
@@ -70,14 +72,18 @@ func cloudAccount(backend, accessToken string) (string, error) {
 		User struct {
 			EmailAddress string `json:"emailAddress"`
 		} `json:"user"` // Google
-		Email             string `json:"email"`             // Dropbox
-		Mail              string `json:"mail"`              // Microsoft
-		UserPrincipalName string `json:"userPrincipalName"` // Microsoft, when mail is empty
+		Email string `json:"email"` // Dropbox
+		Owner struct {
+			User struct {
+				Email       string `json:"email"`
+				DisplayName string `json:"displayName"`
+			} `json:"user"`
+		} `json:"owner"` // Microsoft's drive
 	}
 	if err := json.Unmarshal(body, &account); err != nil {
 		return "", err
 	}
-	for _, address := range []string{account.User.EmailAddress, account.Email, account.Mail, account.UserPrincipalName} {
+	for _, address := range []string{account.User.EmailAddress, account.Email, account.Owner.User.Email, account.Owner.User.DisplayName} {
 		if address != "" {
 			return address, nil
 		}
@@ -104,13 +110,21 @@ func PostCloudDrive(ctx echo.Context) error {
 		return bad("backend is drive, dropbox or onedrive")
 	}
 	var token struct {
-		AccessToken string `json:"access_token"`
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		Expiry       string `json:"expiry"`
 	}
-	if err := json.Unmarshal([]byte(request.Token), &token); err != nil || token.AccessToken == "" {
-		return bad("token is the JSON rclone authorize prints, with an access_token")
+	// without a refresh token the drive mounts, then dies within the hour
+	if err := json.Unmarshal([]byte(request.Token), &token); err != nil || token.AccessToken == "" || token.RefreshToken == "" || token.Expiry == "" {
+		return bad("token is the JSON rclone authorize prints, with an access_token, a refresh_token and an expiry")
+	}
+	// on one line: rclone refuses a value with a line break
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, []byte(request.Token)); err != nil {
+		return bad(err.Error())
 	}
 
-	dmap := map[string]string{"token": request.Token}
+	dmap := map[string]string{"token": compact.String()}
 	switch request.Backend {
 	case "drive":
 		dmap["scope"] = "drive"
@@ -130,21 +144,31 @@ func PostCloudDrive(ctx echo.Context) error {
 	}
 	dmap["username"] = account
 
-	// the same account added twice is mounted again, not added again
-	if configs, err := service.MyService.Storage().GetConfig(); err == nil {
-		for _, name := range configs.Remotes {
-			cf, err := service.MyService.Storage().GetConfigByName(name)
-			if err == nil && cf["type"] == request.Backend && cf["username"] == account {
-				if err := service.MyService.Storage().CheckAndMountByName(name); err != nil {
-					logger.Error("check and mount by name error", zap.Error(err), zap.String("name", name))
-				}
-				return ctx.JSON(http.StatusOK, model.Result{Success: common_err.SUCCESS, Message: "this account was already added", Data: map[string]string{"name": name, "mount_point": cf["mount_point"]}})
-			}
+	configs, err := service.MyService.Storage().GetConfig()
+	if err != nil {
+		return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: "could not read the remotes: " + err.Error()})
+	}
+	// the same account added again keeps its remote, with the new token (the old one may be revoked: that is often why it is added again)
+	for _, name := range configs.Remotes {
+		cf, err := service.MyService.Storage().GetConfigByName(name)
+		if err != nil || cf["type"] != request.Backend || cf["username"] != account {
+			continue
 		}
+		dmap["mount_point"] = cf["mount_point"]
+		if err := service.MyService.Storage().CreateConfig(dmap, name, request.Backend); err != nil {
+			logger.Error("the remote of a cloud sign-in was not updated", zap.Error(err), zap.String("name", name))
+			return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: "could not save the new token: " + err.Error()})
+		}
+		if err := service.MyService.Storage().CheckAndMountByName(name); err != nil {
+			logger.Error("check and mount by name error", zap.Error(err), zap.String("name", name))
+			return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: "could not mount the drive: " + err.Error()})
+		}
+		return ctx.JSON(http.StatusOK, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: map[string]any{"name": name, "mount_point": cf["mount_point"], "again": true}})
 	}
 
 	// the name is a folder under /mnt and a section of rclone.conf: only plain characters of the address
-	local := cloudNameChars.ReplaceAllString(strings.Split(account, "@")[0], "_")
+	// rclone refuses a remote whose name starts with "-"
+	local := strings.TrimLeft(cloudNameChars.ReplaceAllString(strings.Split(account, "@")[0], "_"), "-")
 	if local == "" || strings.Trim(local, ".") == "" {
 		local = "account"
 	}
@@ -153,6 +177,8 @@ func PostCloudDrive(ctx echo.Context) error {
 
 	if err := service.MyService.Storage().CreateConfig(dmap, name, request.Backend); err != nil {
 		logger.Error("the remote of a cloud sign-in was not saved", zap.Error(err), zap.String("name", name))
+		// rclone writes the section before it finishes: a refused one would be mounted at the next start
+		_ = service.MyService.Storage().DeleteConfigByName(name)
 		return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: "could not save the remote: " + err.Error()})
 	}
 	if err := service.MyService.Storage().MountStorage(dmap["mount_point"], name+":"); err != nil {
@@ -161,5 +187,5 @@ func PostCloudDrive(ctx echo.Context) error {
 		_ = service.MyService.Storage().DeleteConfigByName(name)
 		return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: "could not mount the drive: " + err.Error()})
 	}
-	return ctx.JSON(http.StatusOK, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: map[string]string{"name": name, "mount_point": dmap["mount_point"]}})
+	return ctx.JSON(http.StatusOK, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: map[string]any{"name": name, "mount_point": dmap["mount_point"], "again": false}})
 }

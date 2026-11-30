@@ -119,14 +119,30 @@ func Unmount(mountPoint string) error {
 	return nil
 }
 
+// CreateConfig saves the remote name (it replaces one of that name).
 func CreateConfig(data map[string]string, name, t string) error {
 	data["config_is_local"] = "false"
+	// Given a token made elsewhere (rclone authorize), rclone would refresh it by
+	// starting its own sign-in and waiting for a browser the box does not have: keep it
+	// as it is given, as AppManagement does for the backup destinations.
+	if data["token"] != "" {
+		if _, set := data["config_refresh_token"]; !set {
+			data["config_refresh_token"] = "false"
+		}
+	}
 	dataStr, _ := json.Marshal(data)
-	res, err := NewRestyClient().R().SetFormData(map[string]string{
+	form := map[string]string{
 		"name":       name,
 		"parameters": string(dataStr),
 		"type":       t,
-	}).Post("/config/create")
+	}
+	// OneDrive's configuration goes on to ask which drive, on the daemon's terminal,
+	// and loops on Microsoft's answers until the daemon restarts (CasaOS#176's review):
+	// the drive_id and drive_type are given, so rclone keeps them and asks nothing.
+	if t == "onedrive" {
+		form["opt"] = `{"nonInteractive": true}`
+	}
+	res, err := NewRestyClient().R().SetFormData(form).Post("/config/create")
 	if err != nil {
 		return err
 	}
