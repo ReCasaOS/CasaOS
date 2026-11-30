@@ -54,8 +54,8 @@ func cloudMountPoint(name string) (string, error) {
 	if name == "" || name == "." || strings.Contains(name, "..") || strings.ContainsAny(name, `/\`) {
 		return "", fmt.Errorf("%q is not a plain name", name)
 	}
-	mountPoint := filepath.Join("/mnt", name)
-	if filepath.Dir(mountPoint) != "/mnt" {
+	mountPoint := filepath.Clean("/mnt/" + name)
+	if !strings.HasPrefix(mountPoint, "/mnt/") || filepath.Dir(mountPoint) != "/mnt" {
 		return "", fmt.Errorf("%q is not a plain name", name)
 	}
 	return mountPoint, nil
