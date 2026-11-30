@@ -109,8 +109,8 @@ func TestUseRcloneSocketFromEnv(t *testing.T) {
 	}
 }
 
-// A folder's listing is kept an hour, not rclone's 5 minutes (CasaOS#176), and the options rclone is sent are JSON it reads.
-func TestAMountKeepsTheListingOfAFolderAnHour(t *testing.T) {
+// A folder's listing is kept 72 hours, not rclone's 5 minutes (CasaOS#176), and the options rclone is sent are JSON it reads.
+func TestAMountKeepsTheListingOfAFolder72Hours(t *testing.T) {
 	socket := filepath.Join(t.TempDir(), "rclone.sock")
 	listener, err := net.Listen("unix", socket)
 	if err != nil {
@@ -135,7 +135,7 @@ func TestAMountKeepsTheListingOfAFolderAnHour(t *testing.T) {
 		CacheMode    int
 		DirCacheTime string
 	}
-	if err := json.Unmarshal([]byte(got["vfsOpt"]), &vfs); err != nil || got["path"] != "/mount/mount" || vfs.CacheMode != 3 || vfs.DirCacheTime != "1h" {
+	if err := json.Unmarshal([]byte(got["vfsOpt"]), &vfs); err != nil || got["path"] != "/mount/mount" || vfs.CacheMode != 3 || vfs.DirCacheTime != "72h" {
 		t.Fatalf("%v %+v %v", got, vfs, err)
 	}
 }
