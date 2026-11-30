@@ -50,7 +50,17 @@ func box(t *testing.T) (*Tuner, string) {
 	pci("0000:00:0d.0", "0c0330", "9a13")
 	put("", "bus", "pci", "devices", "0000:00:0d.0", "usb3", "3-1", "3-1:1.0", "net", "eth1", "x")
 	pci("0000:00:0d.2", "0c0340", "9a1b")
-	return &Tuner{Sys: sys, State: filepath.Join(t.TempDir(), "db", "power-tuning.json"), Sleep: func(time.Duration) {}, After: func(time.Duration, func()) {}}, sys
+	// the chipset parts PowerTOP also puts to sleep, and a PCI bridge, which is never offered
+	pci("0000:00:14.2", "050000", "a36f")
+	pci("0000:00:1f.0", "060100", "a306")
+	pci("0000:00:1c.0", "060400", "a338")
+	proc := filepath.Join(sys, "proc")
+	put("1", "proc", "sys", "kernel", "nmi_watchdog")
+	put("500", "proc", "sys", "vm", "dirty_writeback_centisecs")
+	return &Tuner{
+		Sys: sys, Proc: proc, Etc: filepath.Join(sys, "etc"), State: filepath.Join(t.TempDir(), "db", "power-tuning.json"),
+		Sleep: func(time.Duration) {}, After: func(time.Duration, func()) {},
+	}, sys
 }
 
 func content(t *testing.T, parts ...string) string {
@@ -71,12 +81,12 @@ func TestOnlyWhatIsSafeToTryIsOffered(t *testing.T) {
 			t.Errorf("%s: on before anything was chosen", item.ID)
 		}
 	}
-	want := "usb-controller pci:0000:00:14.0|sata-port ata:0000:00:17.0/ata2|pci pci:0000:00:1f.3"
+	want := "usb-controller pci:0000:00:14.0|sata-port ata:0000:00:17.0/ata2|pci pci:0000:00:14.2|pci pci:0000:00:1f.0|pci pci:0000:00:1f.3|system sys:nmi_watchdog|system sys:writeback"
 	if strings.Join(got, "|") != want {
 		t.Fatalf("offered %v", got)
 	}
 	// what is not listed cannot be set by naming it
-	for _, id := range []string{"pci:0000:00:1f.6", "pci:0000:00:17.0", "pci:0000:00:00.0", "ata:0000:00:17.0/ata1", "pci:0000:00:0d.0", "pci:0000:00:0d.2", "ata:0000:00:14.0/ata2", "pci:../../x", "ata:0000:00:17.0/../ata2", "usb:1-1", "nothing"} {
+	for _, id := range []string{"pci:0000:00:1f.6", "pci:0000:00:17.0", "pci:0000:00:00.0", "ata:0000:00:17.0/ata1", "pci:0000:00:0d.0", "pci:0000:00:0d.2", "ata:0000:00:14.0/ata2", "pci:0000:00:1c.0", "sys:panic", "sys:../x", "pci:../../x", "ata:0000:00:17.0/../ata2", "usb:1-1", "nothing"} {
 		if err := tuner.Set(id, true); !errors.Is(err, ErrUnknown) {
 			t.Errorf("%s: %v", id, err)
 		}
@@ -208,7 +218,7 @@ func TestRestoreTakesEveryChoiceBack(t *testing.T) {
 }
 
 func TestAMachineWithoutAnyOfItShowsNothing(t *testing.T) {
-	tuner := &Tuner{Sys: t.TempDir(), State: filepath.Join(t.TempDir(), "s.json"), Sleep: func(time.Duration) {}, After: func(time.Duration, func()) {}}
+	tuner := &Tuner{Sys: t.TempDir(), Proc: t.TempDir(), Etc: t.TempDir(), State: filepath.Join(t.TempDir(), "s.json"), Sleep: func(time.Duration) {}, After: func(time.Duration, func()) {}}
 	s := tuner.Status()
 	if len(s.Items) != 0 || s.CPU != nil || s.PackageWatts != nil {
 		t.Fatalf("%+v", s)
@@ -248,7 +258,7 @@ func TestAStartAfterABoxThatStoppedMidTrialWritesNothing(t *testing.T) {
 
 	// the box freezes and is restarted: the trial never ended
 	_ = os.WriteFile(control, []byte("on\n"), 0o644)
-	restarted := &Tuner{Sys: sys, State: tuner.State, Sleep: tuner.Sleep, After: func(time.Duration, func()) {}}
+	restarted := &Tuner{Sys: sys, Proc: tuner.Proc, Etc: tuner.Etc, State: tuner.State, Sleep: tuner.Sleep, After: func(time.Duration, func()) {}}
 	if errs := restarted.Apply(); len(errs) != 1 || content(t, control) != "on" {
 		t.Fatalf("written again after a stop mid-trial: %v %s", errs, content(t, control))
 	}
@@ -256,7 +266,7 @@ func TestAStartAfterABoxThatStoppedMidTrialWritesNothing(t *testing.T) {
 		t.Fatalf("%+v", s)
 	}
 	// and again at the next start, until the person acts
-	again := &Tuner{Sys: sys, State: tuner.State, Sleep: tuner.Sleep, After: func(time.Duration, func()) {}}
+	again := &Tuner{Sys: sys, Proc: tuner.Proc, Etc: tuner.Etc, State: tuner.State, Sleep: tuner.Sleep, After: func(time.Duration, func()) {}}
 	if errs := again.Apply(); len(errs) != 1 || content(t, control) != "on" {
 		t.Fatal("the hold did not last a second start")
 	}
@@ -345,5 +355,69 @@ func TestAFileThatCannotBeReadIsKeptBeside(t *testing.T) {
 	}
 	if _, err := os.Stat(tuner.State + ".bad"); err != nil {
 		t.Fatal("the file was not kept")
+	}
+}
+
+// The two settings of the kernel PowerTOP changes: written, kept across a start, and put back to the exact value held before.
+func TestTheKernelSettingsAreSetAndPutBackAsTheyWere(t *testing.T) {
+	tuner, _ := box(t)
+	watchdog := filepath.Join(tuner.Proc, "sys", "kernel", "nmi_watchdog")
+	writeback := filepath.Join(tuner.Proc, "sys", "vm", "dirty_writeback_centisecs")
+	for _, id := range []string{"sys:nmi_watchdog", "sys:writeback"} {
+		if err := tuner.Set(id, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if content(t, watchdog) != "0" || content(t, writeback) != "1500" {
+		t.Fatalf("%s %s", content(t, watchdog), content(t, writeback))
+	}
+	// a boot puts the kernel's own values back; the start of the box writes ours again
+	_ = os.WriteFile(watchdog, []byte("1\n"), 0o644)
+	_ = os.WriteFile(writeback, []byte("500\n"), 0o644)
+	_ = os.Remove(tuner.marker())
+	if errs := tuner.Apply(); len(errs) != 0 || content(t, watchdog) != "0" || content(t, writeback) != "1500" {
+		t.Fatalf("%v %s %s", errs, content(t, watchdog), content(t, writeback))
+	}
+	if err := tuner.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	if content(t, watchdog) != "1" || content(t, writeback) != "500" {
+		t.Fatalf("not as they were: %s %s", content(t, watchdog), content(t, writeback))
+	}
+}
+
+func TestEverythingOfferedIsTurnedOnAtOnceAndNothingElse(t *testing.T) {
+	tuner, sys := box(t)
+	if err := tuner.SetAll(); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range tuner.Status().Items {
+		if !item.Saving || !item.Chosen {
+			t.Errorf("%s not on", item.ID)
+		}
+	}
+	// the network card, the storage controller, the port with a disk and the bridge are as they were
+	for _, left := range [][]string{{"0000:00:1f.6"}, {"0000:00:17.0"}, {"0000:00:17.0", "ata1"}, {"0000:00:1c.0"}, {"0000:00:0d.0"}} {
+		path := append(append([]string{sys, "bus", "pci", "devices"}, left...), "power", "control")
+		if content(t, path...) != "on" {
+			t.Errorf("%v was touched", left)
+		}
+	}
+}
+
+func TestOtherToolsThatWriteTheSameSettingsAreTold(t *testing.T) {
+	tuner, _ := box(t)
+	if got := tuner.Status().Conflicts; len(got) != 0 {
+		t.Fatalf("%v", got)
+	}
+	wants := filepath.Join(tuner.Etc, "systemd", "system", "multi-user.target.wants")
+	if err := os.MkdirAll(wants, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, unit := range []string{"powertop.service", "tuned.service", "ssh.service"} {
+		_ = os.WriteFile(filepath.Join(wants, unit), nil, 0o644)
+	}
+	if got := strings.Join(tuner.Status().Conflicts, ","); got != "powertop,tuned" {
+		t.Fatalf("%s", got)
 	}
 }

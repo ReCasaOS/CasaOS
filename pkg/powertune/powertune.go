@@ -10,6 +10,8 @@
 //     communication and signal processing controllers. Never one that carries a disk or a network interface. A USB controller
 //     only sleeps once every device plugged into it does, so a keyboard or a Zigbee dongle left as it is keeps it awake;
 //   - the same for a SATA port nothing is plugged into;
+//   - two settings of the kernel PowerTOP also changes: the NMI watchdog off, and dirty pages written every 15 seconds
+//     instead of 5;
 //   - the processor's energy/performance preference, on machines that have one.
 //
 // A choice is kept in a file and written again at each start, for the same device only (its vendor and device ids are kept
@@ -29,6 +31,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,9 +47,12 @@ var (
 // Trial is how long a setting is watched after it is written: a box that stops within it does not get it back by itself.
 const Trial = 2 * time.Minute
 
-// Tuner reads and writes the settings under Sys (the root of sysfs) and keeps the choices in State.
+// Tuner reads and writes the settings under Sys (the root of sysfs) and Proc, and keeps the choices in State. Etc is where
+// the other tools that do the same are looked for.
 type Tuner struct {
 	Sys   string
+	Proc  string
+	Etc   string
 	State string
 	// Sleep waits between the two readings of the energy counter; After runs f once d has passed. Tests replace both.
 	Sleep func(time.Duration)
@@ -60,13 +66,13 @@ type Tuner struct {
 
 // New is the tuner of this machine.
 func New(state string) *Tuner {
-	return &Tuner{Sys: "/sys", State: state, Sleep: time.Sleep, After: func(d time.Duration, f func()) { time.AfterFunc(d, f) }}
+	return &Tuner{Sys: "/sys", Proc: "/proc", Etc: "/etc", State: state, Sleep: time.Sleep, After: func(d time.Duration, f func()) { time.AfterFunc(d, f) }}
 }
 
 // Item is one device whose runtime power management can be turned on.
 type Item struct {
 	ID string `json:"id"`
-	// Kind is usb-controller, sata-port or pci.
+	// Kind is usb-controller, sata-port, pci or system.
 	Kind string `json:"kind"`
 	// Name says what it is, in the kernel's words: a class, an address, vendor:device.
 	Name string `json:"name"`
@@ -93,6 +99,8 @@ type Status struct {
 	PackageWatts *float64 `json:"package_watts,omitempty"`
 	// Held: the choices were not written again at this start, because the box stopped while they were being tried.
 	Held bool `json:"held"`
+	// Conflicts are other tools set up on this box that write the same settings at each start: powertop, tlp, tuned.
+	Conflicts []string `json:"conflicts,omitempty"`
 }
 
 type kept struct {
@@ -124,6 +132,23 @@ var (
 var pciOffered = map[string]string{
 	"0c03": "USB controller", "0403": "Audio device", "0401": "Audio device", "0c05": "SMBus",
 	"0780": "Communication controller", "1180": "Signal processing controller",
+	// what PowerTOP puts to sleep on an Intel chipset besides the USB controller: its shared SRAM, its LPC/eSPI and SPI controllers
+	"0500": "Memory controller", "0601": "LPC controller", "0c80": "Serial bus controller",
+}
+
+// systemSettings are the settings of the kernel offered, each a file under /proc/sys: what is written to save power, and
+// whether a value read already saves.
+var systemSettings = []struct {
+	id, name string
+	path     []string
+	on       string
+	saves    func(value string) bool
+}{
+	{"sys:nmi_watchdog", "NMI watchdog off", []string{"sys", "kernel", "nmi_watchdog"}, "0", func(v string) bool { return v == "0" }},
+	{"sys:writeback", "Disk writes gathered every 15 seconds", []string{"sys", "vm", "dirty_writeback_centisecs"}, "1500", func(v string) bool {
+		n, err := strconv.Atoi(v)
+		return err == nil && n >= 1500
+	}},
 }
 
 func (t *Tuner) read(parts ...string) string {
@@ -257,28 +282,63 @@ func (t *Tuner) portItem(address, port string) (item Item, vendor, device string
 	}, t.read(append(base, "vendor")...), t.read(append(base, "device")...), true
 }
 
-// find is the item an id names, with where its power/control file is; ok is false for anything not offered.
-func (t *Tuner) find(id string) (item Item, control []string, vendor, device string, ok bool) {
+// target is where a setting is written: its file, what is written to save power, and what it holds when nothing is known
+// of what it held before.
+type target struct {
+	item           Item
+	file           string
+	on, fallback   string
+	vendor, device string
+}
+
+func (t *Tuner) systemItem(i int) (Item, bool) {
+	setting := systemSettings[i]
+	b, err := os.ReadFile(filepath.Join(append([]string{t.Proc}, setting.path...)...))
+	value := strings.TrimSpace(string(b))
+	if _, bad := strconv.Atoi(value); err != nil || bad != nil {
+		return Item{}, false
+	}
+	return Item{ID: setting.id, Kind: "system", Name: setting.name, Saving: setting.saves(value)}, true
+}
+
+// find is the setting an id names; ok is false for anything not offered.
+func (t *Tuner) find(id string) (target, bool) {
+	for i, setting := range systemSettings {
+		if setting.id == id {
+			item, ok := t.systemItem(i)
+			return target{item: item, file: filepath.Join(append([]string{t.Proc}, setting.path...)...), on: setting.on}, ok
+		}
+	}
 	kind, rest, found := strings.Cut(id, ":")
 	if !found {
-		return Item{}, nil, "", "", false
+		return target{}, false
 	}
 	switch kind {
 	case "pci":
 		if !pciAddress.MatchString(rest) {
-			return Item{}, nil, "", "", false
+			return target{}, false
 		}
-		item, vendor, device, ok = t.pciItem(rest)
-		return item, []string{"bus", "pci", "devices", rest, "power", "control"}, vendor, device, ok
+		item, vendor, device, ok := t.pciItem(rest)
+		return target{item, filepath.Join(t.Sys, "bus", "pci", "devices", rest, "power", "control"), "auto", "on", vendor, device}, ok
 	case "ata":
 		address, port, found := strings.Cut(rest, "/")
 		if !found || !pciAddress.MatchString(address) || !ataPort.MatchString(port) {
-			return Item{}, nil, "", "", false
+			return target{}, false
 		}
-		item, vendor, device, ok = t.portItem(address, port)
-		return item, []string{"bus", "pci", "devices", address, port, "power", "control"}, vendor, device, ok
+		item, vendor, device, ok := t.portItem(address, port)
+		return target{item, filepath.Join(t.Sys, "bus", "pci", "devices", address, port, "power", "control"), "auto", "on", vendor, device}, ok
 	}
-	return Item{}, nil, "", "", false
+	return target{}, false
+}
+
+// held is what a setting's file holds, when it is something that can be written back.
+func heldValue(file string) string {
+	b, _ := os.ReadFile(file)
+	value := strings.TrimSpace(string(b))
+	if _, err := strconv.Atoi(value); err != nil && value != "on" && value != "auto" {
+		return ""
+	}
+	return value
 }
 
 func (t *Tuner) items(f stateFile) []Item {
@@ -302,10 +362,15 @@ func (t *Tuner) items(f stateFile) []Item {
 			items = append(items, item)
 		}
 	}
+	for i := range systemSettings {
+		if item, ok := t.systemItem(i); ok {
+			items = append(items, item)
+		}
+	}
 	for i := range items {
 		_, items[i].Chosen = f.Items[items[i].ID]
 	}
-	order := map[string]int{"usb-controller": 0, "sata-port": 1, "pci": 2}
+	order := map[string]int{"usb-controller": 0, "sata-port": 1, "pci": 2, "system": 3}
 	sort.SliceStable(items, func(i, j int) bool {
 		if order[items[i].Kind] != order[items[j].Kind] {
 			return order[items[i].Kind] < order[items[j].Kind]
@@ -393,14 +458,22 @@ func (t *Tuner) watts() *float64 {
 func (t *Tuner) Status() Status {
 	t.mu.Lock()
 	f := t.load()
-	s := Status{Items: t.items(f), CPU: t.cpu(f), Held: t.held}
+	s := Status{Items: t.items(f), CPU: t.cpu(f), Held: t.held, Conflicts: t.conflicts()}
 	t.mu.Unlock()
 	s.PackageWatts = t.watts()
 	return s
 }
 
-func (t *Tuner) write(value string, parts ...string) error {
-	return os.WriteFile(filepath.Join(append([]string{t.Sys}, parts...)...), []byte(value), 0o644)
+// conflicts are the other tools enabled on this box that write these settings at each start: with one of them, a setting
+// taken back here comes back at the next boot.
+func (t *Tuner) conflicts() []string {
+	var found []string
+	for _, tool := range []string{"powertop", "tlp", "tuned"} {
+		if _, err := os.Lstat(filepath.Join(t.Etc, "systemd", "system", "multi-user.target.wants", tool+".service")); err == nil {
+			found = append(found, tool)
+		}
+	}
+	return found
 }
 
 // Set turns the saving of one device on, or takes it back to what it was before.
@@ -409,7 +482,7 @@ func (t *Tuner) Set(id string, on bool) error {
 	defer t.mu.Unlock()
 	f := t.load()
 	was, chosen := f.Items[id]
-	_, control, vendor, device, ok := t.find(id)
+	where, ok := t.find(id)
 	if !ok {
 		// a device that left (a card taken out, a port now in use) is only forgotten
 		if chosen && !on {
@@ -420,12 +493,12 @@ func (t *Tuner) Set(id string, on bool) error {
 	}
 	if on {
 		// what it was before is only known the first time, and only for this same device
-		if !chosen || was.Vendor != vendor || was.Device != device {
-			previous := t.read(control...)
-			if previous != "auto" {
-				previous = "on"
+		if !chosen || was.Vendor != where.vendor || was.Device != where.device {
+			previous := heldValue(where.file)
+			if previous == "" {
+				previous = where.fallback
 			}
-			was = kept{Vendor: vendor, Device: device, Previous: previous}
+			was = kept{Vendor: where.vendor, Device: where.device, Previous: previous}
 		}
 		// the person is back at it: what was held is theirs to try again, one by one
 		t.held = false
@@ -434,21 +507,40 @@ func (t *Tuner) Set(id string, on bool) error {
 		if err := t.save(f); err != nil {
 			return err
 		}
-		return t.write("auto", control...)
+		return os.WriteFile(where.file, []byte(where.on), 0o644)
 	}
 	// nothing was chosen here: what the kernel or another tool set is not ours to undo
 	if !chosen {
 		return nil
 	}
-	previous := "on"
-	if was.Previous == "auto" {
-		previous = "auto"
+	// what the file held is written back, if it is still something this file takes
+	previous := was.Previous
+	if _, err := strconv.Atoi(previous); err != nil && previous != "on" && previous != "auto" {
+		previous = where.fallback
 	}
-	if err := t.write(previous, control...); err != nil {
-		return err
+	if previous != "" {
+		if err := os.WriteFile(where.file, []byte(previous), 0o644); err != nil {
+			return err
+		}
 	}
 	delete(f.Items, id)
 	return t.save(f)
+}
+
+// SetAll turns on everything offered that is not on yet: the list is already only what is safe to try.
+func (t *Tuner) SetAll() error {
+	t.mu.Lock()
+	items := t.items(t.load())
+	t.mu.Unlock()
+	var first error
+	for _, item := range items {
+		if !item.Saving {
+			if err := t.Set(item.ID, true); err != nil && first == nil {
+				first = err
+			}
+		}
+	}
+	return first
 }
 
 // SetPreference sets the processor's preference on every core; an empty one takes it back to what it was.
@@ -539,11 +631,11 @@ func (t *Tuner) Apply() []error {
 	t.startTrial()
 	var errs []error
 	for id, was := range f.Items {
-		_, control, vendor, device, ok := t.find(id)
-		if !ok || vendor != was.Vendor || device != was.Device {
+		where, ok := t.find(id)
+		if !ok || where.vendor != was.Vendor || where.device != was.Device {
 			continue
 		}
-		if err := t.write("auto", control...); err != nil {
+		if err := os.WriteFile(where.file, []byte(where.on), 0o644); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", id, err))
 		}
 	}

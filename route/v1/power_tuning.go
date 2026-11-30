@@ -31,24 +31,27 @@ func GetPowerTuning(ctx echo.Context) error {
 }
 
 // PutPowerTuning turns one saving on or takes it back: {"id": "pci:0000:00:14.0", "on": true}, or sets the processor's
-// preference: {"preference": "balance_power"} ("" takes it back).
+// preference: {"preference": "balance_power"} ("" takes it back), or turns on everything offered: {"all": true}.
 func PutPowerTuning(ctx echo.Context) error {
 	var body struct {
 		ID         string  `json:"id"`
 		On         bool    `json:"on"`
 		Preference *string `json:"preference"`
+		All        bool    `json:"all"`
 	}
 	if err := ctx.Bind(&body); err != nil {
 		return ctx.JSON(http.StatusBadRequest, model.Result{Success: common_err.CLIENT_ERROR, Message: err.Error()})
 	}
 	var err error
 	switch {
+	case body.All && body.ID == "" && body.Preference == nil:
+		err = PowerTuner.SetAll()
 	case body.Preference != nil && body.ID == "":
 		err = PowerTuner.SetPreference(*body.Preference)
 	case body.ID != "" && body.Preference == nil:
 		err = PowerTuner.Set(body.ID, body.On)
 	default:
-		return ctx.JSON(http.StatusBadRequest, model.Result{Success: common_err.CLIENT_ERROR, Message: "give an id with on, or a preference"})
+		return ctx.JSON(http.StatusBadRequest, model.Result{Success: common_err.CLIENT_ERROR, Message: "give an id with on, a preference, or all"})
 	}
 	if err != nil {
 		return powerTuningError(ctx, err)
