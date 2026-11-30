@@ -390,6 +390,10 @@ func registerHostManagement(v1SysGroup *echo.Group) {
 	// the channel the update button follows: releases, or pre-releases too (the night stays on releases)
 	v1SysGroup.GET("/update-channel", v1.GetUpdateChannel)
 	v1SysGroup.PUT("/update-channel", v1.PutUpdateChannel)
+	// the power savings a person turns on one by one (CasaOS#221)
+	v1SysGroup.GET("/power-tuning", v1.GetPowerTuning)
+	v1SysGroup.PUT("/power-tuning", v1.PutPowerTuning)
+	v1SysGroup.DELETE("/power-tuning", v1.DeletePowerTuning)
 	v1SysGroup.GET("/packages", v1.GetSystemPackageUpdates)
 	v1SysGroup.POST("/packages/update", v1.StartSystemPackageUpdate)
 	v1SysGroup.GET("/packages/update/status", v1.GetSystemPackageUpdateStatus)
@@ -405,3 +409,6 @@ func registerHostManagement(v1SysGroup *echo.Group) {
 	v1SysGroup.GET("/autoupdate", v1.GetAutoUpdate)
 	v1SysGroup.PUT("/autoupdate", v1.PutAutoUpdate, headerTokenOnly)
 }
+
+// ApplyPowerTuning writes the power savings chosen in the dashboard again, at the start of the box.
+func ApplyPowerTuning() { v1.ApplyPowerTuning() }

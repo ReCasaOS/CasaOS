@@ -1,0 +1,69 @@
+package v1
+
+import (
+	"errors"
+	"net/http"
+
+	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
+	"github.com/ReCasaOS/CasaOS/model"
+	"github.com/ReCasaOS/CasaOS/pkg/powertune"
+	"github.com/ReCasaOS/CasaOS/pkg/utils/common_err"
+	"github.com/labstack/echo/v4"
+	"go.uber.org/zap"
+)
+
+// PowerTuner holds the power savings a person turned on (CasaOS#221); a var for the tests.
+var PowerTuner = powertune.New("/var/lib/casaos/power-tuning.json")
+
+// ApplyPowerTuning writes the choices again at the start of the box: the kernel forgets them at each boot.
+func ApplyPowerTuning() {
+	for _, err := range PowerTuner.Apply() {
+		logger.Error("a power setting could not be written again", zap.Error(err))
+	}
+}
+
+// GetPowerTuning lists the power savings this machine offers and how each stands.
+func GetPowerTuning(ctx echo.Context) error {
+	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: PowerTuner.Status()})
+}
+
+// PutPowerTuning turns one saving on or takes it back: {"id": "pci:0000:00:14.0", "on": true}, or sets the processor's
+// preference: {"preference": "balance_power"} ("" takes it back).
+func PutPowerTuning(ctx echo.Context) error {
+	var body struct {
+		ID         string  `json:"id"`
+		On         bool    `json:"on"`
+		Preference *string `json:"preference"`
+	}
+	if err := ctx.Bind(&body); err != nil {
+		return ctx.JSON(http.StatusBadRequest, model.Result{Success: common_err.CLIENT_ERROR, Message: err.Error()})
+	}
+	var err error
+	switch {
+	case body.Preference != nil && body.ID == "":
+		err = PowerTuner.SetPreference(*body.Preference)
+	case body.ID != "" && body.Preference == nil:
+		err = PowerTuner.Set(body.ID, body.On)
+	default:
+		return ctx.JSON(http.StatusBadRequest, model.Result{Success: common_err.CLIENT_ERROR, Message: "give an id with on, or a preference"})
+	}
+	if err != nil {
+		return powerTuningError(ctx, err)
+	}
+	return GetPowerTuning(ctx)
+}
+
+// DeletePowerTuning takes every choice back.
+func DeletePowerTuning(ctx echo.Context) error {
+	if err := PowerTuner.Restore(); err != nil {
+		return powerTuningError(ctx, err)
+	}
+	return GetPowerTuning(ctx)
+}
+
+func powerTuningError(ctx echo.Context, err error) error {
+	if errors.Is(err, powertune.ErrUnknown) || errors.Is(err, powertune.ErrPreference) {
+		return ctx.JSON(http.StatusBadRequest, model.Result{Success: common_err.CLIENT_ERROR, Message: err.Error()})
+	}
+	return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: err.Error()})
+}
