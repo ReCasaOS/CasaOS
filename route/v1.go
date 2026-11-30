@@ -212,6 +212,7 @@ func InitV1Router() http.Handler {
 		v1CloudGroup.Use()
 		{
 			v1CloudGroup.GET("", v1.ListStorages)
+			v1CloudGroup.POST("", v1.PostCloudDrive) // a drive signed in to with rclone authorize (CasaOS#176)
 			v1CloudGroup.DELETE("", v1.UmountStorage)
 		}
 		v1DriverGroup := v1Group.Group("/driver")
