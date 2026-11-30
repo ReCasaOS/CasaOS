@@ -1093,10 +1093,15 @@ func ConnectWebSocket(ctx echo.Context) error {
 		list = append(list, peerModel)
 	}
 
+	// Read by the server alone (service/socket.go): the page keeps its own copy in
+	// localStorage. Secure only over https: most boxes are reached over plain http.
 	cookie := http.Cookie{
-		Name:  "peerid",
-		Value: key,
-		Path:  "/",
+		Name:     "peerid",
+		Value:    key,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   ctx.Scheme() == "https",
 	}
 	http.SetCookie(writer, &cookie)
 	if len(list) > 10 {
