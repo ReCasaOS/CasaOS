@@ -5,21 +5,26 @@
 // by itself: `powertop --auto-tune` suspends every USB device and network card, which loses keystrokes, drops links and
 // disconnects dongles on many machines.
 //
-// What is offered is what is safe to try and easy to take back:
-//   - runtime power management of a PCI device (power/control = auto), except network cards, storage controllers, display
-//     adapters and bridges. A USB controller only sleeps once every device plugged into it does, so a keyboard or a Zigbee
-//     dongle left as it is keeps it awake;
+// What is offered is a short list of what is safe to try and easy to take back:
+//   - runtime power management (power/control = auto) of a PCI device of a few classes: USB controllers, audio, SMBus,
+//     communication and signal processing controllers. Never one that carries a disk or a network interface. A USB controller
+//     only sleeps once every device plugged into it does, so a keyboard or a Zigbee dongle left as it is keeps it awake;
 //   - the same for a SATA port nothing is plugged into;
 //   - the processor's energy/performance preference, on machines that have one.
 //
 // A choice is kept in a file and written again at each start, for the same device only (its vendor and device ids are kept
 // with it). Taking a choice back writes what the file held before.
+//
+// A setting that freezes a machine must not come back at every boot. While settings are being tried (two minutes after
+// one is turned on, or after the start wrote them again) a marker file exists; a start that finds it writes nothing and
+// says so, until the person turns something on again or takes everything back.
 package powertune
 
 import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -36,19 +41,26 @@ var (
 	ErrPreference = errors.New("this machine does not offer that processor preference")
 )
 
+// Trial is how long a setting is watched after it is written: a box that stops within it does not get it back by itself.
+const Trial = 2 * time.Minute
+
 // Tuner reads and writes the settings under Sys (the root of sysfs) and keeps the choices in State.
 type Tuner struct {
 	Sys   string
 	State string
-	// Sleep waits between the two readings of the energy counter; a test makes it instant.
+	// Sleep waits between the two readings of the energy counter; After runs f once d has passed. Tests replace both.
 	Sleep func(time.Duration)
+	After func(d time.Duration, f func())
 
-	mu sync.Mutex
+	mu   sync.Mutex
+	held bool
+	// trial counts the settings written: only the end of the last trial removes the marker
+	trial int
 }
 
 // New is the tuner of this machine.
 func New(state string) *Tuner {
-	return &Tuner{Sys: "/sys", State: state, Sleep: time.Sleep}
+	return &Tuner{Sys: "/sys", State: state, Sleep: time.Sleep, After: func(d time.Duration, f func()) { time.AfterFunc(d, f) }}
 }
 
 // Item is one device whose runtime power management can be turned on.
@@ -79,6 +91,8 @@ type Status struct {
 	CPU   *CPU   `json:"cpu,omitempty"`
 	// PackageWatts is what the processor package drew over a short moment, when the machine counts it.
 	PackageWatts *float64 `json:"package_watts,omitempty"`
+	// Held: the choices were not written again at this start, because the box stopped while they were being tried.
+	Held bool `json:"held"`
 }
 
 type kept struct {
@@ -87,19 +101,30 @@ type kept struct {
 	Previous string `json:"previous"`
 }
 
+type keptCPU struct {
+	Preference string `json:"preference"`
+	Previous   string `json:"previous"`
+}
+
 type stateFile struct {
 	Items map[string]kept `json:"items"`
-	CPU   *struct {
-		Preference string `json:"preference"`
-		Previous   string `json:"previous"`
-	} `json:"cpu,omitempty"`
+	CPU   *keptCPU        `json:"cpu,omitempty"`
 }
 
 var (
 	pciAddress = regexp.MustCompile(`^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$`)
 	ataPort    = regexp.MustCompile(`^ata[0-9]{1,3}$`)
 	prefName   = regexp.MustCompile(`^[a-z_]{1,40}$`)
+	// what a preference read from the kernel may be when it is put back: a name, or a raw number on some kernels
+	prefValue = regexp.MustCompile(`^[a-z_0-9]{1,40}$`)
 )
+
+// pciOffered are the classes whose devices may be offered, with their name. A list of what is allowed, not of what is
+// refused: a class nobody thought of stays out.
+var pciOffered = map[string]string{
+	"0c03": "USB controller", "0403": "Audio device", "0401": "Audio device", "0c05": "SMBus",
+	"0780": "Communication controller", "1180": "Signal processing controller",
+}
 
 func (t *Tuner) read(parts ...string) string {
 	b, err := os.ReadFile(filepath.Join(append([]string{t.Sys}, parts...)...))
@@ -109,10 +134,16 @@ func (t *Tuner) read(parts ...string) string {
 	return strings.TrimSpace(string(b))
 }
 
+func (t *Tuner) marker() string { return t.State + ".trying" }
+
 func (t *Tuner) load() stateFile {
 	var f stateFile
 	if data, err := os.ReadFile(t.State); err == nil {
-		_ = json.Unmarshal(data, &f)
+		if json.Unmarshal(data, &f) != nil {
+			// kept beside rather than written over: it held what each device was before
+			_ = os.Rename(t.State, t.State+".bad")
+			f = stateFile{}
+		}
 	}
 	if f.Items == nil {
 		f.Items = map[string]kept{}
@@ -135,108 +166,144 @@ func (t *Tuner) save(f stateFile) error {
 	return os.Rename(tmp, t.State)
 }
 
-// pciClasses are the classes left alone: a sleeping network card drops its link, a storage controller holds the disks,
-// a display adapter and a bridge are not worth the risk.
-var pciSkipped = map[string]bool{"01": true, "02": true, "03": true, "06": true}
-
-var pciNames = map[string]string{
-	"0c03": "USB controller", "0403": "Audio device", "0401": "Audio device", "0c05": "SMBus", "0780": "Communication controller",
-	"0700": "Serial controller", "0880": "System peripheral", "0d11": "Bluetooth", "0280": "Network controller", "1180": "Signal processing controller",
-	"0c80": "Serial bus controller", "0500": "Memory controller", "0805": "SD host controller", "ff00": "Device",
+// startTrial puts the marker down and takes it away once the trial has passed without the box stopping. The caller holds mu.
+func (t *Tuner) startTrial() {
+	_ = os.MkdirAll(filepath.Dir(t.State), 0o755)
+	_ = os.WriteFile(t.marker(), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600)
+	t.trial++
+	mine := t.trial
+	t.After(Trial, func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if t.trial == mine && !t.held {
+			_ = os.Remove(t.marker())
+		}
+	})
 }
 
-// where an item's power/control file is, with what identifies its device; ok is false for an id that is not offered
-func (t *Tuner) locate(id string) (control []string, vendor, device string, ok bool) {
+// carries says a PCI device has a disk or a network interface somewhere under it: such a device is never offered.
+func (t *Tuner) carries(address string) bool {
+	root, err := filepath.EvalSymlinks(filepath.Join(t.Sys, "bus", "pci", "devices", address))
+	if err != nil {
+		return true
+	}
+	found := false
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return nil
+		}
+		if strings.Count(strings.TrimPrefix(path, root), string(filepath.Separator)) > 12 {
+			return fs.SkipDir
+		}
+		if name := d.Name(); name == "block" || name == "net" {
+			found = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+// pciItem is the PCI device at address as it may be offered; ok is false when it may not.
+func (t *Tuner) pciItem(address string) (item Item, vendor, device string, ok bool) {
+	base := []string{"bus", "pci", "devices", address}
+	class := strings.TrimPrefix(t.read(append(base, "class")...), "0x")
+	if len(class) < 6 {
+		return Item{}, "", "", false
+	}
+	name, offered := pciOffered[class[:4]]
+	// 0c0340 is USB4/Thunderbolt: docks and their network cards hang from it
+	if !offered || class == "0c0340" {
+		return Item{}, "", "", false
+	}
+	control := t.read(append(base, "power", "control")...)
+	status := t.read(append(base, "power", "runtime_status")...)
+	if (control != "on" && control != "auto") || status == "unsupported" || t.carries(address) {
+		return Item{}, "", "", false
+	}
+	vendor, device = t.read(append(base, "vendor")...), t.read(append(base, "device")...)
+	kind := "pci"
+	if class[:4] == "0c03" {
+		kind = "usb-controller"
+	}
+	ids := strings.TrimPrefix(vendor, "0x") + ":" + strings.TrimPrefix(device, "0x")
+	return Item{ID: "pci:" + address, Kind: kind, Name: fmt.Sprintf("%s %s (%s)", name, address, ids), Saving: control == "auto", Status: status}, vendor, device, true
+}
+
+// portItem is the SATA port of the AHCI controller at address, when nothing is plugged into it.
+func (t *Tuner) portItem(address, port string) (item Item, vendor, device string, ok bool) {
+	base := []string{"bus", "pci", "devices", address}
+	if class := strings.TrimPrefix(t.read(append(base, "class")...), "0x"); len(class) < 4 || class[:4] != "0106" {
+		return Item{}, "", "", false
+	}
+	control := t.read(append(base, port, "power", "control")...)
+	if control != "on" && control != "auto" {
+		return Item{}, "", "", false
+	}
+	// nothing plugged in: its host has no target under it
+	dir := filepath.Join(t.Sys, "bus", "pci", "devices", address, port)
+	hosts, _ := filepath.Glob(filepath.Join(dir, "host*"))
+	if len(hosts) == 0 {
+		return Item{}, "", "", false
+	}
+	for _, host := range hosts {
+		if targets, _ := filepath.Glob(filepath.Join(host, "target*")); len(targets) > 0 {
+			return Item{}, "", "", false
+		}
+	}
+	return Item{
+		ID: "ata:" + address + "/" + port, Kind: "sata-port", Name: fmt.Sprintf("SATA port %s, unused (%s)", port, address),
+		Saving: control == "auto", Status: t.read(append(base, port, "power", "runtime_status")...),
+	}, t.read(append(base, "vendor")...), t.read(append(base, "device")...), true
+}
+
+// find is the item an id names, with where its power/control file is; ok is false for anything not offered.
+func (t *Tuner) find(id string) (item Item, control []string, vendor, device string, ok bool) {
 	kind, rest, found := strings.Cut(id, ":")
 	if !found {
-		return nil, "", "", false
+		return Item{}, nil, "", "", false
 	}
 	switch kind {
 	case "pci":
 		if !pciAddress.MatchString(rest) {
-			return nil, "", "", false
+			return Item{}, nil, "", "", false
 		}
-		base := []string{"bus", "pci", "devices", rest}
-		class := strings.TrimPrefix(t.read(append(base, "class")...), "0x")
-		if len(class) < 4 || pciSkipped[class[:2]] {
-			return nil, "", "", false
-		}
-		return append(base, "power", "control"), t.read(append(base, "vendor")...), t.read(append(base, "device")...), true
+		item, vendor, device, ok = t.pciItem(rest)
+		return item, []string{"bus", "pci", "devices", rest, "power", "control"}, vendor, device, ok
 	case "ata":
 		address, port, found := strings.Cut(rest, "/")
 		if !found || !pciAddress.MatchString(address) || !ataPort.MatchString(port) {
-			return nil, "", "", false
+			return Item{}, nil, "", "", false
 		}
-		base := []string{"bus", "pci", "devices", address}
-		if !t.portUnused(address, port) {
-			return nil, "", "", false
-		}
-		return append(base, port, "power", "control"), t.read(append(base, "vendor")...), t.read(append(base, "device")...), true
+		item, vendor, device, ok = t.portItem(address, port)
+		return item, []string{"bus", "pci", "devices", address, port, "power", "control"}, vendor, device, ok
 	}
-	return nil, "", "", false
-}
-
-// portUnused says nothing is plugged into a SATA port: its host has no target under it.
-func (t *Tuner) portUnused(address, port string) bool {
-	dir := filepath.Join(t.Sys, "bus", "pci", "devices", address, port)
-	if _, err := os.Stat(filepath.Join(dir, "power", "control")); err != nil {
-		return false
-	}
-	hosts, _ := filepath.Glob(filepath.Join(dir, "host*"))
-	for _, host := range hosts {
-		if targets, _ := filepath.Glob(filepath.Join(host, "target*")); len(targets) > 0 {
-			return false
-		}
-	}
-	return len(hosts) > 0
+	return Item{}, nil, "", "", false
 }
 
 func (t *Tuner) items(f stateFile) []Item {
 	entries, _ := os.ReadDir(filepath.Join(t.Sys, "bus", "pci", "devices"))
-	var items []Item
+	items := []Item{}
 	for _, e := range entries {
 		address := e.Name()
 		if !pciAddress.MatchString(address) {
 			continue
 		}
-		base := []string{"bus", "pci", "devices", address}
-		class := strings.TrimPrefix(t.read(append(base, "class")...), "0x")
-		if len(class) < 4 {
-			continue
-		}
-		ids := strings.TrimPrefix(t.read(append(base, "vendor")...), "0x") + ":" + strings.TrimPrefix(t.read(append(base, "device")...), "0x")
-		// the unused ports of a SATA controller, whatever is done with the controller itself
-		if class[:4] == "0106" {
-			ports, _ := os.ReadDir(filepath.Join(append([]string{t.Sys}, base...)...))
-			for _, p := range ports {
-				if ataPort.MatchString(p.Name()) && t.portUnused(address, p.Name()) {
-					id := "ata:" + address + "/" + p.Name()
-					_, chosen := f.Items[id]
-					items = append(items, Item{
-						ID: id, Kind: "sata-port", Name: fmt.Sprintf("SATA port %s, unused (%s)", p.Name(), address), Chosen: chosen,
-						Saving: t.read(append(base, p.Name(), "power", "control")...) == "auto", Status: t.read(append(base, p.Name(), "power", "runtime_status")...),
-					})
-				}
+		ports, _ := os.ReadDir(filepath.Join(t.Sys, "bus", "pci", "devices", address))
+		for _, p := range ports {
+			if !ataPort.MatchString(p.Name()) {
+				continue
+			}
+			if item, _, _, ok := t.portItem(address, p.Name()); ok {
+				items = append(items, item)
 			}
 		}
-		control := t.read(append(base, "power", "control")...)
-		if pciSkipped[class[:2]] || control == "" {
-			continue
+		if item, _, _, ok := t.pciItem(address); ok {
+			items = append(items, item)
 		}
-		kind, name := "pci", pciNames[class[:4]]
-		if class[:4] == "0c03" {
-			kind = "usb-controller"
-		}
-		if name == "" {
-			name = "PCI device, class " + class[:4]
-		}
-		id := "pci:" + address
-		_, chosen := f.Items[id]
-		status := t.read(append(base, "power", "runtime_status")...)
-		if status == "unsupported" {
-			continue
-		}
-		items = append(items, Item{ID: id, Kind: kind, Name: fmt.Sprintf("%s %s (%s)", name, address, ids), Saving: control == "auto", Chosen: chosen, Status: status})
+	}
+	for i := range items {
+		_, items[i].Chosen = f.Items[items[i].ID]
 	}
 	order := map[string]int{"usb-controller": 0, "sata-port": 1, "pci": 2}
 	sort.SliceStable(items, func(i, j int) bool {
@@ -248,10 +315,17 @@ func (t *Tuner) items(f stateFile) []Item {
 	return items
 }
 
+// policies are the cpufreq policies whose preference can be read now: one of a processor taken offline cannot.
 func (t *Tuner) policies() []string {
 	found, _ := filepath.Glob(filepath.Join(t.Sys, "devices", "system", "cpu", "cpufreq", "policy*", "energy_performance_preference"))
 	sort.Strings(found)
-	return found
+	var readable []string
+	for _, policy := range found {
+		if b, err := os.ReadFile(policy); err == nil && strings.TrimSpace(string(b)) != "" {
+			readable = append(readable, policy)
+		}
+	}
+	return readable
 }
 
 func (t *Tuner) cpu(f stateFile) *CPU {
@@ -271,6 +345,25 @@ func (t *Tuner) cpu(f stateFile) *CPU {
 		return nil
 	}
 	return c
+}
+
+// writePreference writes value on every policy, or on none: one that refuses has the others put back as they were.
+func (t *Tuner) writePreference(value string) error {
+	type done struct{ path, was string }
+	var written []done
+	for _, policy := range t.policies() {
+		was, _ := os.ReadFile(policy)
+		if err := os.WriteFile(policy, []byte(value), 0o644); err != nil {
+			for _, d := range written {
+				if prefValue.MatchString(d.was) {
+					_ = os.WriteFile(d.path, []byte(d.was), 0o644)
+				}
+			}
+			return err
+		}
+		written = append(written, done{policy, strings.TrimSpace(string(was))})
+	}
+	return nil
 }
 
 // watts reads the energy counter of the processor package twice. Nothing when the machine has none or the counter wrapped.
@@ -300,11 +393,8 @@ func (t *Tuner) watts() *float64 {
 func (t *Tuner) Status() Status {
 	t.mu.Lock()
 	f := t.load()
-	s := Status{Items: t.items(f), CPU: t.cpu(f)}
+	s := Status{Items: t.items(f), CPU: t.cpu(f), Held: t.held}
 	t.mu.Unlock()
-	if s.Items == nil {
-		s.Items = []Item{}
-	}
 	s.PackageWatts = t.watts()
 	return s
 }
@@ -319,7 +409,7 @@ func (t *Tuner) Set(id string, on bool) error {
 	defer t.mu.Unlock()
 	f := t.load()
 	was, chosen := f.Items[id]
-	control, vendor, device, ok := t.locate(id)
+	_, control, vendor, device, ok := t.find(id)
 	if !ok {
 		// a device that left (a card taken out, a port now in use) is only forgotten
 		if chosen && !on {
@@ -329,21 +419,29 @@ func (t *Tuner) Set(id string, on bool) error {
 		return ErrUnknown
 	}
 	if on {
-		if !chosen {
+		// what it was before is only known the first time, and only for this same device
+		if !chosen || was.Vendor != vendor || was.Device != device {
 			previous := t.read(control...)
-			if previous != "on" && previous != "auto" {
+			if previous != "auto" {
 				previous = "on"
 			}
 			was = kept{Vendor: vendor, Device: device, Previous: previous}
 		}
-		if err := t.write("auto", control...); err != nil {
+		// the person is back at it: what was held is theirs to try again, one by one
+		t.held = false
+		t.startTrial()
+		f.Items[id] = was
+		if err := t.save(f); err != nil {
 			return err
 		}
-		f.Items[id] = was
-		return t.save(f)
+		return t.write("auto", control...)
+	}
+	// nothing was chosen here: what the kernel or another tool set is not ours to undo
+	if !chosen {
+		return nil
 	}
 	previous := "on"
-	if chosen && was.Previous == "auto" {
+	if was.Previous == "auto" {
 		previous = "auto"
 	}
 	if err := t.write(previous, control...); err != nil {
@@ -359,43 +457,41 @@ func (t *Tuner) SetPreference(preference string) error {
 	defer t.mu.Unlock()
 	f := t.load()
 	c := t.cpu(f)
-	if c == nil {
-		return ErrPreference
-	}
 	if preference == "" {
 		if f.CPU == nil {
 			return nil
 		}
-		preference = f.CPU.Previous
-		f.CPU = nil
-	} else {
-		known := false
-		for _, name := range c.Available {
-			known = known || name == preference
-		}
-		if !known {
-			return ErrPreference
-		}
-		previous := c.Preference
-		if f.CPU != nil {
-			previous = f.CPU.Previous
-		}
-		f.CPU = &struct {
-			Preference string `json:"preference"`
-			Previous   string `json:"previous"`
-		}{preference, previous}
-	}
-	if prefName.MatchString(preference) {
-		for _, policy := range t.policies() {
-			if err := os.WriteFile(policy, []byte(preference), 0o644); err != nil {
+		// the machine no longer has a preference (another driver): the choice is only forgotten
+		if c != nil && prefValue.MatchString(f.CPU.Previous) {
+			if err := t.writePreference(f.CPU.Previous); err != nil {
 				return err
 			}
 		}
+		f.CPU = nil
+		return t.save(f)
 	}
+	if c == nil {
+		return ErrPreference
+	}
+	known := false
+	for _, name := range c.Available {
+		known = known || name == preference
+	}
+	if !known {
+		return ErrPreference
+	}
+	previous := c.Preference
+	if f.CPU != nil {
+		previous = f.CPU.Previous
+	}
+	if err := t.writePreference(preference); err != nil {
+		return err
+	}
+	f.CPU = &keptCPU{Preference: preference, Previous: previous}
 	return t.save(f)
 }
 
-// Restore takes every choice back.
+// Restore takes every choice back, and what was held with them.
 func (t *Tuner) Restore() error {
 	t.mu.Lock()
 	ids := []string{}
@@ -416,18 +512,34 @@ func (t *Tuner) Restore() error {
 			first = err
 		}
 	}
+	if first == nil {
+		t.mu.Lock()
+		t.held = false
+		_ = os.Remove(t.marker())
+		t.mu.Unlock()
+	}
 	return first
 }
 
 // Apply writes the choices again, at the start of the box: the kernel forgets them at each boot. A choice whose device is
-// no longer the same one (another card at that address) is left alone, and kept in case the device comes back.
+// no longer the same one (another card at that address) is left alone, and kept in case the device comes back. Nothing is
+// written when the last trial did not end: the box stopped while settings were being tried, and one of them may be why.
 func (t *Tuner) Apply() []error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	f := t.load()
+	if len(f.Items) == 0 && f.CPU == nil {
+		_ = os.Remove(t.marker())
+		return nil
+	}
+	if _, err := os.Stat(t.marker()); err == nil {
+		t.held = true
+		return []error{errors.New("the power settings were not written again: the box stopped while they were being tried")}
+	}
+	t.startTrial()
 	var errs []error
 	for id, was := range f.Items {
-		control, vendor, device, ok := t.locate(id)
+		_, control, vendor, device, ok := t.find(id)
 		if !ok || vendor != was.Vendor || device != was.Device {
 			continue
 		}
@@ -435,14 +547,9 @@ func (t *Tuner) Apply() []error {
 			errs = append(errs, fmt.Errorf("%s: %w", id, err))
 		}
 	}
-	if f.CPU != nil && prefName.MatchString(f.CPU.Preference) {
-		if c := t.cpu(f); c != nil {
-			for _, policy := range t.policies() {
-				if err := os.WriteFile(policy, []byte(f.CPU.Preference), 0o644); err != nil {
-					errs = append(errs, err)
-					break
-				}
-			}
+	if f.CPU != nil && prefName.MatchString(f.CPU.Preference) && t.cpu(f) != nil {
+		if err := t.writePreference(f.CPU.Preference); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errs

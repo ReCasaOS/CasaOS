@@ -3,6 +3,7 @@ package v1
 import (
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
 	"github.com/ReCasaOS/CasaOS/model"
@@ -15,8 +16,10 @@ import (
 // PowerTuner holds the power savings a person turned on (CasaOS#221); a var for the tests.
 var PowerTuner = powertune.New("/var/lib/casaos/power-tuning.json")
 
-// ApplyPowerTuning writes the choices again at the start of the box: the kernel forgets them at each boot.
+// ApplyPowerTuning writes the choices again at the start of the box: the kernel forgets them at each boot. A minute after
+// the start, once slow disks have answered on their ports: a port still being probed would look unused.
 func ApplyPowerTuning() {
+	time.Sleep(time.Minute)
 	for _, err := range PowerTuner.Apply() {
 		logger.Error("a power setting could not be written again", zap.Error(err))
 	}

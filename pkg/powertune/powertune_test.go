@@ -46,7 +46,11 @@ func box(t *testing.T) (*Tuner, string) {
 		put("balance_performance", "devices", "system", "cpu", "cpufreq", policy, "energy_performance_preference")
 		put("default performance balance_performance balance_power power", "devices", "system", "cpu", "cpufreq", policy, "energy_performance_available_preferences")
 	}
-	return &Tuner{Sys: sys, State: filepath.Join(t.TempDir(), "db", "power-tuning.json"), Sleep: func(time.Duration) {}}, sys
+	// a USB controller with a network adapter plugged into it, and a USB4 one: never offered
+	pci("0000:00:0d.0", "0c0330", "9a13")
+	put("", "bus", "pci", "devices", "0000:00:0d.0", "usb3", "3-1", "3-1:1.0", "net", "eth1", "x")
+	pci("0000:00:0d.2", "0c0340", "9a1b")
+	return &Tuner{Sys: sys, State: filepath.Join(t.TempDir(), "db", "power-tuning.json"), Sleep: func(time.Duration) {}, After: func(time.Duration, func()) {}}, sys
 }
 
 func content(t *testing.T, parts ...string) string {
@@ -72,7 +76,7 @@ func TestOnlyWhatIsSafeToTryIsOffered(t *testing.T) {
 		t.Fatalf("offered %v", got)
 	}
 	// what is not listed cannot be set by naming it
-	for _, id := range []string{"pci:0000:00:1f.6", "pci:0000:00:17.0", "pci:0000:00:00.0", "ata:0000:00:17.0/ata1", "pci:../../x", "ata:0000:00:17.0/../ata2", "usb:1-1", "nothing"} {
+	for _, id := range []string{"pci:0000:00:1f.6", "pci:0000:00:17.0", "pci:0000:00:00.0", "ata:0000:00:17.0/ata1", "pci:0000:00:0d.0", "pci:0000:00:0d.2", "ata:0000:00:14.0/ata2", "pci:../../x", "ata:0000:00:17.0/../ata2", "usb:1-1", "nothing"} {
 		if err := tuner.Set(id, true); !errors.Is(err, ErrUnknown) {
 			t.Errorf("%s: %v", id, err)
 		}
@@ -96,6 +100,7 @@ func TestAChoiceIsWrittenKeptAndTakenBack(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(control...), []byte("on\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	_ = os.Remove(tuner.marker()) // the trial ended: two minutes passed
 	if errs := tuner.Apply(); len(errs) != 0 || content(t, control...) != "auto" {
 		t.Fatalf("%v %s", errs, content(t, control...))
 	}
@@ -107,6 +112,7 @@ func TestAChoiceIsWrittenKeptAndTakenBack(t *testing.T) {
 		t.Fatal("not taken back")
 	}
 	// and the start of the box no longer touches it
+	_ = os.Remove(tuner.marker()) // the trial ended: two minutes passed
 	if errs := tuner.Apply(); len(errs) != 0 || content(t, control...) != "on" {
 		t.Fatal("written again after it was taken back")
 	}
@@ -120,6 +126,7 @@ func TestAnotherDeviceAtTheSameAddressIsLeftAlone(t *testing.T) {
 	base := filepath.Join(sys, "bus", "pci", "devices", "0000:00:1f.3")
 	_ = os.WriteFile(filepath.Join(base, "device"), []byte("0xffff\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(base, "power", "control"), []byte("on\n"), 0o644)
+	_ = os.Remove(tuner.marker()) // the trial ended: two minutes passed
 	if errs := tuner.Apply(); len(errs) != 0 || content(t, base, "power", "control") != "on" {
 		t.Fatalf("a different device was set: %v", errs)
 	}
@@ -140,6 +147,7 @@ func TestAnUnusedSATAPortSleepsAndOneThatGetsADiskIsForgotten(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = os.WriteFile(filepath.Join(port, "power", "control"), []byte("on\n"), 0o644)
+	_ = os.Remove(tuner.marker()) // the trial ended: two minutes passed
 	if errs := tuner.Apply(); len(errs) != 0 || content(t, port, "power", "control") != "on" {
 		t.Fatal("a port in use was set")
 	}
@@ -200,7 +208,7 @@ func TestRestoreTakesEveryChoiceBack(t *testing.T) {
 }
 
 func TestAMachineWithoutAnyOfItShowsNothing(t *testing.T) {
-	tuner := &Tuner{Sys: t.TempDir(), State: filepath.Join(t.TempDir(), "s.json"), Sleep: func(time.Duration) {}}
+	tuner := &Tuner{Sys: t.TempDir(), State: filepath.Join(t.TempDir(), "s.json"), Sleep: func(time.Duration) {}, After: func(time.Duration, func()) {}}
 	s := tuner.Status()
 	if len(s.Items) != 0 || s.CPU != nil || s.PackageWatts != nil {
 		t.Fatalf("%+v", s)
@@ -221,5 +229,121 @@ func TestThePackagePowerIsReadFromTheEnergyCounter(t *testing.T) {
 	tuner.Sleep = func(time.Duration) { _ = os.WriteFile(counter, []byte("1250000\n"), 0o600) }
 	if w := tuner.Status().PackageWatts; w == nil || *w < 0.49 || *w > 0.51 {
 		t.Fatalf("%v", w)
+	}
+}
+
+// A setting that freezes the machine must not come back at every start: a start that finds the last trial unfinished
+// writes nothing, says so, and leaves it to the person.
+func TestAStartAfterABoxThatStoppedMidTrialWritesNothing(t *testing.T) {
+	tuner, sys := box(t)
+	var ends []func()
+	tuner.After = func(_ time.Duration, f func()) { ends = append(ends, f) }
+	control := filepath.Join(sys, "bus", "pci", "devices", "0000:00:14.0", "power", "control")
+	if err := tuner.Set("pci:0000:00:14.0", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(tuner.marker()); err != nil {
+		t.Fatal("no marker while the setting is tried")
+	}
+
+	// the box freezes and is restarted: the trial never ended
+	_ = os.WriteFile(control, []byte("on\n"), 0o644)
+	restarted := &Tuner{Sys: sys, State: tuner.State, Sleep: tuner.Sleep, After: func(time.Duration, func()) {}}
+	if errs := restarted.Apply(); len(errs) != 1 || content(t, control) != "on" {
+		t.Fatalf("written again after a stop mid-trial: %v %s", errs, content(t, control))
+	}
+	if s := restarted.Status(); !s.Held || !s.Items[0].Chosen || s.Items[0].Saving {
+		t.Fatalf("%+v", s)
+	}
+	// and again at the next start, until the person acts
+	again := &Tuner{Sys: sys, State: tuner.State, Sleep: tuner.Sleep, After: func(time.Duration, func()) {}}
+	if errs := again.Apply(); len(errs) != 1 || content(t, control) != "on" {
+		t.Fatal("the hold did not last a second start")
+	}
+	if err := again.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	if s := again.Status(); s.Held || s.Items[0].Chosen {
+		t.Fatalf("%+v", s)
+	}
+	if _, err := os.Stat(again.marker()); err == nil {
+		t.Fatal("the marker outlived everything being put back")
+	}
+}
+
+func TestATrialThatEndsLetsTheNextStartWrite(t *testing.T) {
+	tuner, sys := box(t)
+	var ends []func()
+	tuner.After = func(_ time.Duration, f func()) { ends = append(ends, f) }
+	control := filepath.Join(sys, "bus", "pci", "devices", "0000:00:14.0", "power", "control")
+	if err := tuner.Set("pci:0000:00:14.0", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := tuner.Set("pci:0000:00:1f.3", true); err != nil {
+		t.Fatal(err)
+	}
+	// the first trial's end does not remove the marker of the second
+	ends[0]()
+	if _, err := os.Stat(tuner.marker()); err != nil {
+		t.Fatal("the marker went before the last trial ended")
+	}
+	ends[1]()
+	if _, err := os.Stat(tuner.marker()); err == nil {
+		t.Fatal("the marker stayed after the trials")
+	}
+	_ = os.WriteFile(control, []byte("on\n"), 0o644)
+	_ = os.Remove(tuner.marker()) // the trial ended: two minutes passed
+	if errs := tuner.Apply(); len(errs) != 0 || content(t, control) != "auto" {
+		t.Fatalf("%v", errs)
+	}
+}
+
+func TestWhatWasNotChosenHereIsNotUndone(t *testing.T) {
+	tuner, sys := box(t)
+	control := filepath.Join(sys, "bus", "pci", "devices", "0000:00:14.0", "power", "control")
+	_ = os.WriteFile(control, []byte("auto\n"), 0o644) // the kernel's own default on this controller
+	if err := tuner.Set("pci:0000:00:14.0", false); err != nil || content(t, control) != "auto" {
+		t.Fatalf("%v %s", err, content(t, control))
+	}
+	// chosen here on top of it, then taken back: it goes back to auto, as it was
+	if err := tuner.Set("pci:0000:00:14.0", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := tuner.Set("pci:0000:00:14.0", false); err != nil || content(t, control) != "auto" {
+		t.Fatalf("%v %s", err, content(t, control))
+	}
+}
+
+func TestAPreferenceOneCoreRefusesIsPutBackOnTheOthers(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes a read-only file")
+	}
+	tuner, sys := box(t)
+	refusing := filepath.Join(sys, "devices", "system", "cpu", "cpufreq", "policy1", "energy_performance_preference")
+	if err := os.Chmod(refusing, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := tuner.SetPreference("power"); err == nil {
+		t.Fatal("no error")
+	}
+	if got := content(t, sys, "devices", "system", "cpu", "cpufreq", "policy0", "energy_performance_preference"); got != "balance_performance" {
+		t.Fatalf("policy0 left at %s", got)
+	}
+	if tuner.Status().CPU.Chosen {
+		t.Fatal("kept although it was not written")
+	}
+}
+
+func TestAFileThatCannotBeReadIsKeptBeside(t *testing.T) {
+	tuner, _ := box(t)
+	if err := os.MkdirAll(filepath.Dir(tuner.State), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(tuner.State, []byte("{not json"), 0o600)
+	if s := tuner.Status(); len(s.Items) == 0 {
+		t.Fatal("nothing offered")
+	}
+	if _, err := os.Stat(tuner.State + ".bad"); err != nil {
+		t.Fatal("the file was not kept")
 	}
 }
