@@ -45,7 +45,8 @@ var cloudAccountURLs = map[string]string{
 
 var (
 	cloudNameChars   = regexp.MustCompile(`[^A-Za-z0-9._-]+|\.{2,}`)
-	cloudOptionValue = regexp.MustCompile(`^[A-Za-z0-9!._-]{1,200}$`) // OneDrive's drive_id ("b!…" for business) and drive_type
+	cloudOptionValue = regexp.MustCompile(`^[A-Za-z0-9!._-]{1,200}$`)             // OneDrive's drive_id ("b!…" for business) and drive_type
+	cloudClientValue = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._~-]{0,199}$`) // an OAuth client id or secret, as AppManagement takes them
 	cloudNow         = time.Now
 )
 
@@ -111,6 +112,9 @@ func PostCloudDrive(ctx echo.Context) error {
 		Backend    string            `json:"backend"`
 		Token      string            `json:"token"`
 		Parameters map[string]string `json:"parameters"`
+		// the app of the person's own the sign-in used, if any: the token works only with it (CasaOS#176)
+		ClientID     string `json:"client_id"`
+		ClientSecret string `json:"client_secret"`
 	}
 	bad := func(message string) error {
 		return ctx.JSON(http.StatusBadRequest, model.Result{Success: common_err.CLIENT_ERROR, Message: message, Data: message})
@@ -138,6 +142,13 @@ func PostCloudDrive(ctx echo.Context) error {
 	}
 
 	dmap := map[string]string{"token": compact.String()}
+	switch {
+	case request.ClientID == "" && request.ClientSecret == "":
+	case cloudClientValue.MatchString(request.ClientID) && cloudClientValue.MatchString(request.ClientSecret):
+		dmap["client_id"], dmap["client_secret"] = request.ClientID, request.ClientSecret
+	default:
+		return bad("an app of your own needs both its client ID and its client secret")
+	}
 	switch request.Backend {
 	case "drive":
 		dmap["scope"] = "drive"
