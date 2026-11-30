@@ -53,6 +53,7 @@ type Tuner struct {
 	Sys   string
 	Proc  string
 	Etc   string
+	Dev   string
 	State string
 	// Sleep waits between the two readings of the energy counter; After runs f once d has passed. Tests replace both.
 	Sleep func(time.Duration)
@@ -62,11 +63,16 @@ type Tuner struct {
 	held bool
 	// trial counts the settings written: only the end of the last trial removes the marker
 	trial int
+	// the last reading, the lines of the day, and where the time went over the last minute (processor.go)
+	last     *sample
+	readings []Reading
+	cores    []Share
+	pkg      []Share
 }
 
 // New is the tuner of this machine.
 func New(state string) *Tuner {
-	return &Tuner{Sys: "/sys", Proc: "/proc", Etc: "/etc", State: state, Sleep: time.Sleep, After: func(d time.Duration, f func()) { time.AfterFunc(d, f) }}
+	return &Tuner{Sys: "/sys", Proc: "/proc", Etc: "/etc", Dev: "/dev", State: state, Sleep: time.Sleep, After: func(d time.Duration, f func()) { time.AfterFunc(d, f) }}
 }
 
 // Item is one device whose runtime power management can be turned on.
@@ -89,6 +95,13 @@ type CPU struct {
 	Preference string   `json:"preference"`
 	Available  []string `json:"available"`
 	Chosen     bool     `json:"chosen"`
+	// Governor is the cpufreq governor, with the ones the machine offers; absent when it offers one only.
+	Governor       string   `json:"governor,omitempty"`
+	Governors      []string `json:"governors,omitempty"`
+	GovernorChosen bool     `json:"governor_chosen"`
+	// Turbo says whether the processor may go past its base frequency; absent when the machine does not say.
+	Turbo       *bool `json:"turbo,omitempty"`
+	TurboChosen bool  `json:"turbo_chosen"`
 }
 
 // Status is what the dashboard shows.
@@ -101,6 +114,8 @@ type Status struct {
 	Held bool `json:"held"`
 	// Conflicts are other tools set up on this box that write the same settings at each start: powertop, tlp, tuned.
 	Conflicts []string `json:"conflicts,omitempty"`
+	// Monitor is what the machine really did: its power over the day, and where the time of the last minute went.
+	Monitor *Monitor `json:"monitor,omitempty"`
 }
 
 type kept struct {
@@ -117,6 +132,9 @@ type keptCPU struct {
 type stateFile struct {
 	Items map[string]kept `json:"items"`
 	CPU   *keptCPU        `json:"cpu,omitempty"`
+	// the governor and the turbo, as the preference: what was written and what was there before
+	Governor *keptCPU `json:"governor,omitempty"`
+	Turbo    *keptCPU `json:"turbo,omitempty"`
 }
 
 var (
@@ -458,7 +476,8 @@ func (t *Tuner) watts() *float64 {
 func (t *Tuner) Status() Status {
 	t.mu.Lock()
 	f := t.load()
-	s := Status{Items: t.items(f), CPU: t.cpu(f), Held: t.held, Conflicts: t.conflicts()}
+	s := Status{Items: t.items(f), CPU: t.processor(f), Held: t.held, Conflicts: t.conflicts()}
+	s.Monitor = t.monitor(s.Items)
 	t.mu.Unlock()
 	s.PackageWatts = t.watts()
 	return s
@@ -591,7 +610,7 @@ func (t *Tuner) Restore() error {
 	for id := range f.Items {
 		ids = append(ids, id)
 	}
-	hasCPU := f.CPU != nil
+	hasCPU, hasGovernor, hasTurbo := f.CPU != nil, f.Governor != nil, f.Turbo != nil
 	t.mu.Unlock()
 	var first error
 	for _, id := range ids {
@@ -601,6 +620,16 @@ func (t *Tuner) Restore() error {
 	}
 	if hasCPU {
 		if err := t.SetPreference(""); err != nil && first == nil {
+			first = err
+		}
+	}
+	if hasGovernor {
+		if err := t.SetGovernor(""); err != nil && first == nil {
+			first = err
+		}
+	}
+	if hasTurbo {
+		if err := t.SetTurbo(""); err != nil && first == nil {
 			first = err
 		}
 	}
@@ -620,7 +649,7 @@ func (t *Tuner) Apply() []error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	f := t.load()
-	if len(f.Items) == 0 && f.CPU == nil {
+	if len(f.Items) == 0 && f.CPU == nil && f.Governor == nil && f.Turbo == nil {
 		_ = os.Remove(t.marker())
 		return nil
 	}
@@ -639,6 +668,8 @@ func (t *Tuner) Apply() []error {
 			errs = append(errs, fmt.Errorf("%s: %w", id, err))
 		}
 	}
+	// the governor first: a preference is refused under the performance governor
+	errs = append(errs, t.applyProcessor(f)...)
 	if f.CPU != nil && prefName.MatchString(f.CPU.Preference) && t.cpu(f) != nil {
 		if err := t.writePreference(f.CPU.Preference); err != nil {
 			errs = append(errs, err)
