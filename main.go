@@ -312,6 +312,8 @@ func main() {
 			logger.Info("removed items deleted more than thirty days ago from the trash", zap.Int("items", n))
 		}
 	}
+	// the power savings chosen in the dashboard, which the kernel forgets at each boot (CasaOS#221)
+	go route.ApplyPowerTuning()
 	go purgeTrash()
 	if _, err := crontab.AddFunc("@every 6h", purgeTrash); err != nil {
 		logger.Error("add crontab error", zap.Error(err))
