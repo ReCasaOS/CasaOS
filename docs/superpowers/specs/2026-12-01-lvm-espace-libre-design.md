@@ -38,7 +38,7 @@ LocalStorage répond `available: false` (`reason` : `tools_missing` si `lvs` ou 
 
 | Champ | Sens |
 |---|---|
-| `path` | le périphérique du volume, tel que `lsblk` le nomme |
+| `path` | le périphérique du volume, tel que `lsblk` le nomme quand il le liste (c'est ainsi qu'un stockage nomme son volume), sinon tel que `lvs` le nomme |
 | `name`, `group` | noms du volume et de son groupe |
 | `size` | taille du volume, en octets |
 | `group_free` | octets non alloués dans le groupe |
@@ -53,7 +53,7 @@ Deux commandes, `LC_ALL=C`, délai de 10 s chacune :
 
 On lit le JSON, jamais la forme lisible. Les colonnes sont nommées avec `-o` pour que leur ordre ne dépende pas de la version.
 
-**Relier un volume à sa carte** : on ne compare pas des noms (`/dev/mapper/ubuntu--vg-ubuntu--lv` contre `/dev/ubuntu-vg/ubuntu-lv`), on résout les deux chemins vers le périphérique réel (`/dev/dm-N`, `filepath.EvalSymlinks`) et on compare celui-là (mon choix). Que `lv_dm_path` soit égal au chemin de `lsblk` est probable mais **non vérifié**.
+**Relier un volume à sa carte** : on ne compare pas des noms (`/dev/mapper/ubuntu--vg-ubuntu--lv` contre `/dev/ubuntu-vg/ubuntu-lv`), on résout les deux chemins vers le périphérique réel (`/dev/dm-N`, `filepath.EvalSymlinks`) et on compare celui-là (mon choix). `lv_dm_path` est égal au chemin de `lsblk` (`/dev/mapper/<groupe>-<volume>`) sur Debian 12 et 13 et Ubuntu 22.04 et 24.04 (vérifié le 2026-12-01 dans un conteneur, groupe sur un périphérique `loop`).
 
 ### Ce que le dashboard montre
 
@@ -78,7 +78,8 @@ Sur la carte du stockage (`StorageItem.vue`), système compris, une ligne sous l
 - **En deux étapes, pas `lvextend -r`** (mon choix) : `-r` passe par `fsadm` sur les anciens lvm2 et par un autre code sur les récents, et son comportement quand on le relance n'est pas le même partout. `resize2fs` seul est déjà ce que fait le RAID.
 - **Le volume reste monté et utilisable** : ext4 grandit en ligne.
 - **La route ne croit rien de ce que dit le dashboard.** Elle relit `lvs` et `vgs` elle-même juste avant, retrouve le volume par son périphérique réel, et prend le nom du groupe et du volume **dans sa propre lecture**, jamais dans la requête. C'est la règle d'`EraseRefusal`.
-- Pendant l'opération, le périphérique est occupé (`diskMap`) : une seconde demande reçoit 409. Le cache de `lsblk` est vidé à la fin.
+- Pendant l'opération, le périphérique porte la marque que regardent le formatage et la suppression (`diskMap`), et une seule extension tourne à la fois sur la box : une seconde demande reçoit 409. Le cache de `lsblk` est vidé à la fin.
+- Un chemin qui ne commence pas par `/dev/` est refusé avant toute lecture.
 - La réponse est l'état relu du volume.
 
 ### Arrêt à mi-chemin
@@ -92,10 +93,11 @@ La route répond 409 avec un de ces mots, que le dashboard traduit ; `GET` les d
 | `refusal` | Cas |
 |---|---|
 | `nothing_to_use` | ni espace libre dans le groupe, ni écart entre volume et système de fichiers |
-| `not_plain` | le volume n'est pas un volume simple (`lv_layout` autre que `linear` ou `striped`, ou `lv_role` autre que `public`) : thin, cache, miroir, RAID LVM, instantané, origine d'instantané |
-| `group_not_ready` | groupe partiel, exporté ou en lecture seule (`vg_attr`) |
+| `not_plain` | le volume n'est pas un volume simple (`lv_layout` autre que `linear`, ou `lv_role` autre que `public`) : en bandes, thin, cache, miroir, RAID LVM, instantané, origine d'instantané. Un volume en bandes prend de la place sur tous ses disques à la fois : ce que le groupe a de libre n'est pas ce qu'il gagnerait |
+| `group_not_ready` | groupe partiel, exporté, en lecture seule ou partagé (`vg_attr`) |
 | `not_mounted` | le volume n'est pas monté : pas de carte, donc pas de bouton |
 | `filesystem` | système de fichiers autre que ext2, ext3, ext4 |
+| `unreadable` | `dumpe2fs` n'a pas pu lire le système de fichiers : on ne sait pas si une extension s'est arrêtée à mi-chemin, et répondre « rien à prendre » la cacherait |
 | `busy` | une opération tourne déjà sur ce périphérique |
 
 Un chemin qui n'est pas un volume logique connu de `lvs` : 400.
@@ -127,11 +129,11 @@ Un chemin qui n'est pas un volume logique connu de `lvs` : 400.
 - lvm2 à supporter (hypothèse de versions, **à vérifier sur chaque distribution**) : 2.03.11 (Ubuntu 22.04), 2.03.16 (Debian 12, Ubuntu 24.04), plus récent sur Debian 13. `--reportformat json`, `lv_layout` et `lv_role` sont censés exister dans toutes ; le constructeur le confirme sur de vraies sorties avant d'écrire le parseur.
 - Le service tourne en root : `lvs` et `lvextend` passent.
 - `lvs` peut attendre un verrou : délai de 10 s en lecture, et une lecture qui échoue donne `available: false`, pas une erreur à l'écran.
-- `resize2fs` peut durer des minutes sur un grand volume : délai de 10 minutes, comme pour le RAID, côté service et côté dashboard.
+- `resize2fs` peut durer des minutes sur un grand volume : le dashboard attend 10 minutes. Côté service, **ni `lvextend` ni `resize2fs` n'ont de délai**, comme les commandes du RAID (qui n'en ont pas non plus, contrairement à ce que disait la première version de ce document) : un `lvextend` tué pendant que le périphérique est suspendu le laisserait suspendu. Le revers : une commande bloquée garde la box « occupée » pour les extensions jusqu'au redémarrage du service.
 
 ## Comment (mon choix)
 
-- **LocalStorage** : `service/lvm.go` (lecture, parseur, refus, extension) et deux handlers dans `route/v1/disk.go`, déclarés dans `route/v1.go` à côté de ceux de ZFS. Le lanceur de commandes est une variable, comme `raidRun`.
+- **LocalStorage** : `service/lvm.go` (lecture, parseur, refus, extension) et deux handlers dans `route/v1/lvm.go`, déclarés dans `route/v1.go` à côté de ceux de ZFS. Le lanceur de commandes est une variable, comme `raidRun`.
 - **CasaOS-UI** : `lvm()` et `extendLvm(path)` dans `src/service/disks.js` ; la jointure par chemin dans `StorageManagerPanel.vue` à côté de `raidByPath` ; la ligne et le bouton dans `StorageItem.vue`. Textes dans `en_US`, `fr_FR` et `pt_BR`.
 - **CasaOS-Gateway** : une ligne dans `allowtable.go`.
 
@@ -148,9 +150,15 @@ Un chemin qui n'est pas un volume logique connu de `lvs` : 400.
 - **Unitaires Go** : parseur ; table des refus (un cas par ligne du tableau) ; l'extension avec le lanceur remplacé : ordre des commandes, étape 1 sautée quand le groupe est plein, arguments pris dans la lecture et non dans la requête.
 - **Unitaires Go, suite** : `room` sur un volume sain (0, malgré l'écart de `fssize`) et sur un volume étendu sans son système de fichiers.
 - **Unitaires UI** : le seuil de 1 Go, ligne sans bouton quand `extendable` est faux, silence sur 400 et sur `available: false`.
-- **Preuve sur la VM** : un fichier témoin avec sa somme de contrôle, extension depuis le dashboard, `df` qui grandit du chiffre annoncé, somme inchangée. Puis le cas à mi-chemin : `lvextend` à la main, le bouton doit rester et finir le travail.
+- **Preuve sur la VM** : un fichier témoin avec sa somme de contrôle, extension depuis le dashboard, `df` qui grandit du chiffre annoncé à 2 % près (le chiffre compte des octets du volume, `df` retire les tables d'inodes), somme inchangée. Puis le cas à mi-chemin : `lvextend` à la main, le bouton doit rester et finir le travail.
 - **Preuve du cas principal** : une VM Ubuntu Server installée depuis l'ISO avec les choix par défaut, ReCasaOS dessus, extension du volume racine depuis le dashboard, redémarrage, `df /` au chiffre annoncé.
 - **Ce que ces preuves ne couvrent pas** : une coupure de courant entre les deux étapes, un groupe sur plusieurs disques, SnapRAID ou mergerfs posés sur un volume étendu (rien ne laisse penser qu'ils s'en soucient, non essayé).
+
+## Ce qui a été essayé (2026-12-01)
+
+- **Les sorties réelles** de `vgs`, `lvs`, `dumpe2fs` sur lvm2 2.03.11, 2.03.16 et 2.03.31 (Ubuntu 22.04 et 24.04, Debian 12 et 13) : même JSON partout, Debian 13 ajoutant `"log": []`. Elles sont les jeux d'essai du parseur.
+- **Le code du service contre un vrai groupe**, dans un conteneur, sur un périphérique `loop` : extension complète demandée par le nom `/dev/<groupe>/<volume>`, seconde demande refusée (`nothing_to_use`), reprise d'une extension arrêtée à mi-chemin, refus d'un périphérique qui n'est pas un volume, fichier témoin de 50 Mo inchangé. `lvextend` relancé sans espace libre sort en erreur (code 5), ce qui confirme les deux étapes.
+- **Pas essayé** : le `FSTYPE` de `lsblk` y manquait (pas d'udev dans un conteneur) et a été mis à la main pour cet essai ; les volumes thin, instantané, miroir et un groupe partiel ou exporté (le noyau de l'essai n'avait pas ces cibles : leurs valeurs viennent de lvs(8) et vgs(8)) ; la VM avec un second disque ; le système sur LVM ; le dashboard contre un vrai service.
 
 ## Composants et livraison
 
