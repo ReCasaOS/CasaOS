@@ -22,7 +22,7 @@ Personne ne l'a demandé dans une issue : c'est une proposition (propriétaire, 
   - Route : `PostRAIDFilesystem` (`route/v1/disk.go`) marque le périphérique occupé dans `diskMap`, vide le cache de `lsblk` (`RemoveLSBLKCache`) et répond 409 quand ce n'est pas le moment.
   - Dashboard : `RaidStatus.vue` montre le bouton « Use the new space » quand `raidRoomLeft` dit que l'array est plus grand que son système de fichiers ; `disks.js` appelle la route avec un délai de 10 minutes ; `StorageManagerPanel.vue` joint les arrays aux cartes par chemin (`raidByPath`).
 - **Appeler un outil externe** : `runZFS` (`service/zfs.go`) et `raidRun` lancent la commande en tableau d'arguments, sans shell, avec un délai, derrière une variable que les tests remplacent ; `exec.LookPath` dit si l'outil est là.
-- **Qui a le droit** : le Gateway refuse à un compte de rôle `user` tout appel absent de `route/allowtable.go`. Les lectures du stockage y sont (`GET /v1/disks`, `/v1/disks/raid`, `/v1/disks/zfs`, `/v1/storage`), aucune écriture. Une nouvelle route d'écriture est donc **réservée à l'administrateur sans rien faire** ; une nouvelle lecture demande une ligne.
+- **Qui a le droit** : le Gateway refuse à un compte de rôle `user` tout appel absent de `route/allowtable.go`. Les lectures du stockage y sont (`GET /v1/disks`, `/v1/disks/raid`, `/v1/disks/zfs`, `/v1/storage`), aucune écriture. Une nouvelle route d'écriture est donc **réservée à l'administrateur sans rien faire**. Une lecture n'y entre que si un écran d'un compte `user` la fait : les lectures du seul gestionnaire de stockage (`/v1/disks/zfs/io`, `/v1/disks/zfs/snapshots`) n'y sont pas, parce que ce gestionnaire ne s'ouvre que pour le propriétaire (`canWrite` dans `widgets/Disks.vue`).
 - Le Gateway route déjà le préfixe `/v1/disks` : pas de changement de routage.
 - **Module MCP** : `catalogue/classes.yaml` ne classe que les routes `/v2/local_storage/*` ; les routes `/v1/disks/*` n'y sont pas (relevé par `git grep`, à confirmer par le constructeur).
 
@@ -30,7 +30,7 @@ Personne ne l'a demandé dans une issue : c'est une proposition (propriétaire, 
 
 ### Quand il n'y a pas de LVM, rien ne change
 
-LocalStorage répond `available: false` (`reason` : `tools_missing` si `lvs` ou `vgs` est introuvable, `failed` si la commande échoue). Le dashboard n'affiche rien et ne relance rien. Un LocalStorage plus ancien répond **400** à une route qu'il n'a pas (pas 404) : le dashboard se tait aussi dans ce cas, comme pour `raid()`.
+LocalStorage répond `available: false` (`reason` : `tools_missing` si `lvs` ou `vgs` est introuvable, `failed` si la commande échoue). lvm2 est installé sur beaucoup de boxes qui n'ont aucun groupe (ns3082152, en RAID logiciel) : la réponse est alors une liste vide, et l'arbre `lsblk` n'est lu que s'il y a un volume à y placer. Le dashboard n'affiche rien et ne relance rien. Un LocalStorage plus ancien répond **400** à une route qu'il n'a pas (pas 404) : le dashboard se tait aussi dans ce cas, comme pour `raid()`.
 
 ### Ce que la box lit
 
@@ -65,6 +65,8 @@ Sur la carte du stockage (`StorageItem.vue`), système compris, une ligne sous l
 - **Ce second terme ne se lit pas dans `lsblk`.** `fssize` y est toujours un peu sous la taille du périphérique (inodes, journal) : un volume sain de 100 Go montrerait 2 Go « à prendre » pour toujours. Le RAID s'en sort avec une marge d'un quart (`raidRoomLeft`), qui raterait une petite extension arrêtée à mi-chemin. Ici la box lit la taille exacte que le système de fichiers couvre (`dumpe2fs -h` : `Block count` × `Block size`) et la compare à celle du volume (mon choix). Pour un système de fichiers qui n'est pas ext2/3/4, ce terme vaut 0.
 - La ligne ne s'affiche qu'à partir de **1 Go** (mon choix) : en dessous, c'est de l'arrondi d'allocation, pas un oubli.
 - **Plusieurs volumes du même groupe montrent le même chiffre** : l'espace est commun. Le texte dit « dans le groupe », pas « sur ce disque », et étendre un volume le prend aux autres.
+- **Un volume logique posé sur un array RAID** aurait deux boutons : l'array est plus grand que le système de fichiers à cause du groupe, pas après un changement de niveau, et le bouton « Use the new space » du RAID n'aurait rien à agrandir. Seul le bouton du groupe s'affiche.
+- Pendant une extension, Format, Rename et Remove attendent, et inversement.
 - Si `extendable` est faux, la ligne s'affiche **sans bouton**, avec la raison en une phrase : on dit où est la place même quand on ne sait pas la prendre.
 - Le bouton ouvre une confirmation : « Le volume `ubuntu-lv` passera de 100 Go à 472 Go. Les données restent en place. **Cela ne s'annule pas** : un volume ne se réduit pas depuis ReCasaOS, et l'espace ne sera plus disponible pour d'autres volumes ou des instantanés LVM. »
 
@@ -104,7 +106,7 @@ Un chemin qui n'est pas un volume logique connu de `lvs` : 400.
 
 ## Sécurité et garde-fous
 
-- **Réservé à l'administrateur** : la route d'écriture n'entre pas dans `allowtable.go`. La lecture y entre (`GET /v1/disks/lvm`, module `storage`), comme les autres lectures du stockage.
+- **Réservé à l'administrateur** : ni la route d'écriture ni la lecture n'entrent dans `allowtable.go`. Seul le gestionnaire de stockage les appelle, et il ne s'ouvre que pour le propriétaire.
 - **Aucune chaîne de la requête n'arrive dans une commande.** Le `path` sert à retrouver un volume dans la lecture de la box ; les arguments viennent de cette lecture. Pas de shell.
 - **Aucune commande qui retire quelque chose** : ni `lvreduce`, ni `lvremove`, ni `pvmove`, ni `vgreduce`. Le lot ne sait qu'agrandir.
 - **`lvextend` écrit les métadonnées du groupe en une fois** et `resize2fs` en ligne passe par le journal d'ext4 : une coupure laisse l'état « à mi-chemin » décrit plus haut (attendu d'après la documentation des deux outils, **non essayé**).
@@ -135,7 +137,7 @@ Un chemin qui n'est pas un volume logique connu de `lvs` : 400.
 
 - **LocalStorage** : `service/lvm.go` (lecture, parseur, refus, extension) et deux handlers dans `route/v1/lvm.go`, déclarés dans `route/v1.go` à côté de ceux de ZFS. Le lanceur de commandes est une variable, comme `raidRun`.
 - **CasaOS-UI** : `lvm()` et `extendLvm(path)` dans `src/service/disks.js` ; la jointure par chemin dans `StorageManagerPanel.vue` à côté de `raidByPath` ; la ligne et le bouton dans `StorageItem.vue`. Textes dans `en_US`, `fr_FR` et `pt_BR`.
-- **CasaOS-Gateway** : une ligne dans `allowtable.go`.
+- **CasaOS-Gateway** : rien. Une ligne de droits avait été écrite (CasaOS-Gateway#23) puis retirée : elle ouvrait une lecture qu'aucune session d'un compte `user` ne fait.
 
 ## À la charge du constructeur
 
@@ -162,7 +164,7 @@ Un chemin qui n'est pas un volume logique connu de `lvs` : 400.
 
 ## Composants et livraison
 
-LocalStorage (nouveau tag), CasaOS-UI (nouveau tag), CasaOS-Gateway (nouveau tag), puis une release de l'installeur. L'ordre n'a pas d'importance : chaque morceau se tait sans les autres.
+LocalStorage (nouveau tag), CasaOS-UI (nouveau tag), puis une release de l'installeur. L'ordre n'a pas d'importance : chacun se tait sans l'autre.
 
 ## Questions au propriétaire — réponses (2026-12-01 : les trois recommandations validées)
 
