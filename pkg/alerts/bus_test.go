@@ -614,6 +614,27 @@ func TestNightEndWithNothingIsNoAlert(t *testing.T) {
 	}
 }
 
+func TestNightEndNoRoom(t *testing.T) {
+	a, _, ok := fromEvent("auto-update:night-end", map[string]string{"auto-update:no-room": "immich"})
+	want := "Tonight's automatic updates: no longer updated at night for immich (not enough room for the copy before the update)."
+	if !ok || a.sentence != want || a.key != "auto-update-night:|||immich" {
+		t.Fatalf("ok %v, got %+v", ok, a)
+	}
+	a, _, ok = fromEvent("auto-update:night-end", map[string]string{"auto-update:updated": "plex", "auto-update:failed": "gitea", "auto-update:blocked": "jellyfin", "auto-update:no-room": "immich"})
+	want = "Tonight's automatic updates: updated plex; failed for gitea (each runs the version it had); blocked for jellyfin (the new version has more critical vulnerabilities); no longer updated at night for immich (not enough room for the copy before the update)."
+	if !ok || a.sentence != want {
+		t.Fatalf("ok %v, got %q", ok, a.sentence)
+	}
+	if _, _, ok := fromEvent("auto-update:night-end", map[string]string{"auto-update:no-room": ""}); ok {
+		t.Fatal("an empty no-room list made an alert")
+	}
+	one, _, _ := fromEvent("auto-update:night-end", map[string]string{"auto-update:no-room": "immich"})
+	two, _, _ := fromEvent("auto-update:night-end", map[string]string{"auto-update:no-room": "plex"})
+	if one.key == two.key {
+		t.Fatalf("both nights share the key %q", one.key)
+	}
+}
+
 func TestNightEndKeyChangesWithUpdated(t *testing.T) {
 	one, _, _ := fromEvent("auto-update:night-end", map[string]string{"auto-update:updated": "immich", "auto-update:blocked": "jellyfin"})
 	two, _, _ := fromEvent("auto-update:night-end", map[string]string{"auto-update:updated": "plex", "auto-update:blocked": "jellyfin"})
