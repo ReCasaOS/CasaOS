@@ -162,6 +162,27 @@ Un chemin qui n'est pas un volume logique connu de `lvs` : 400.
 - **Le code du service contre un vrai groupe**, dans un conteneur, sur un périphérique `loop` : extension complète demandée par le nom `/dev/<groupe>/<volume>`, seconde demande refusée (`nothing_to_use`), reprise d'une extension arrêtée à mi-chemin, refus d'un périphérique qui n'est pas un volume, fichier témoin de 50 Mo inchangé. `lvextend` relancé sans espace libre sort en erreur (code 5), ce qui confirme les deux étapes.
 - **Pas essayé** : le `FSTYPE` de `lsblk` y manquait (pas d'udev dans un conteneur) et a été mis à la main pour cet essai ; les volumes thin, instantané, miroir et un groupe partiel ou exporté (le noyau de l'essai n'avait pas ces cibles : leurs valeurs viennent de lvs(8) et vgs(8)) ; la VM avec un second disque ; le système sur LVM ; le dashboard contre un vrai service.
 
+## Preuve du cas principal (2026-12-01)
+
+Une VM QEMU/KVM, disque de 40 Go, **Ubuntu Server 24.04.5 installé depuis l'ISO** (`ubuntu-24.04.5-live-server-amd64.iso`, somme vérifiée) par l'installation automatique **sans section `storage`**, donc avec le partitionnement par défaut de l'installeur. ReCasaOS installé par la commande de la dernière release, puis LocalStorage et l'interface remplacés par ceux de `main` (LocalStorage `27e9c56`, CasaOS-UI `64271bb`), parce qu'aucun des deux n'est encore taggé.
+
+| | Avant | Après le bouton | Après redémarrage |
+|---|---|---|---|
+| Groupe `ubuntu-vg`, libre | 19,00 Gio | 0 | 0 |
+| Volume `ubuntu-lv` | 19,00 Gio | 38,00 Gio | 38,00 Gio |
+| `df /`, taille (octets) | 19 896 352 768 | 39 973 224 448 | 39 973 224 448 |
+| Carte « System » | « 9.84 GB free of 18.53 GB » + « 19 GB unused in the volume group ubuntu-vg » + bouton | « 27.78 GB free of 37.23 GB », plus de ligne | idem |
+
+- L'installeur d'Ubuntu a bien donné la moitié du disque au volume racine : c'est le cas décrit en tête de ce document.
+- Le bouton, la confirmation et l'extension ont été faits **depuis le dashboard, dans un navigateur**, compte propriétaire : `GET /v1/disks/lvm` 200, `POST /v1/disks/lvm/extend` 200, puis relecture. Le système est resté en service pendant l'opération (c'est son propre volume racine).
+- `df /` a gagné 20 076 871 680 octets pour 20 401 094 656 annoncés (98,4 %, l'écart étant les tables d'inodes).
+- Fichier témoin de 200 Mo : somme inchangée après l'extension et après le redémarrage. `e2fsck -n` : propre. Les services tournent après le redémarrage.
+- `lsblk` y donne bien le type de système de fichiers (udev), ce qui manquait à l'essai en conteneur.
+
+**Toujours pas essayé** : une VM avec un second disque en LVM, une coupure entre les deux étapes sur une vraie machine, les volumes thin, instantané ou miroir, un groupe partiel ou exporté, une box ARM.
+
+**Vu en passant, hors du lot** : `/boot` s'affiche comme un second stockage marqué « OS » sur cette installation.
+
 ## Composants et livraison
 
 LocalStorage (nouveau tag), CasaOS-UI (nouveau tag), puis une release de l'installeur. L'ordre n'a pas d'importance : chacun se tait sans l'autre.
