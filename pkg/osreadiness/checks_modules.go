@@ -2,6 +2,7 @@ package osreadiness
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"path"
 	"slices"
@@ -25,25 +26,89 @@ const stateDir = "/var/lib/casaos/modules"
 // maxModules is how many manifests are read; a folder with more is a folder that cannot be told.
 const maxModules = 32
 
-// engineRunsModuleCalls says whether the upgrade engine makes the calls that a module declares for an upgrade (prepare, then status until ready, the stop of its units, and resume after the
-// restart). It does not yet, so a module that declares them is as much a reason to refuse as one that does not: a machine whose virtual machines are running is not upgraded under them.
-// The change that makes the calls sets it, and this check stops refusing a module that has declared them and has answered.
-const engineRunsModuleCalls = false
-
 // Why a module stands in the way, as the report says it.
 const (
-	moduleInvalid        = "invalid"
-	moduleNoOSUpgrade    = "no_os_upgrade"
-	moduleCallsNotRunYet = "calls_not_run_yet"
+	moduleInvalid       = "invalid"
+	moduleNoOSUpgrade   = "no_os_upgrade"
+	moduleOSUnsupported = "os_unsupported"
 )
 
-// checkModules refuses an upgrade of a machine that has a module of ReCasaOS installed, and names the module, until the module has said what it needs around the upgrade and the engine does
-// it. The manifest is read through the seam, checked against fixed patterns, and never run: a file that cannot be read or does not pass, or a module that has lists and no manifest, is a
-// refusal that names it (invalid), and not a module that is left out.
+// checkModules refuses an upgrade of a machine that has a module of ReCasaOS which has not said what it needs around the upgrade (no_os_upgrade), which does not run on the release the
+// machine would be on after it (os_unsupported), or which cannot be told (invalid), and names the module. The modules that have said it are paused by the start of the upgrade and
+// resumed after it, and the report says which. The manifest is read through the seam, checked against fixed patterns, and never run.
 func checkModules(ctx context.Context, p Probe) Result {
+	manifests, broken, res := readModules(ctx, p)
+	if res != nil {
+		return *res
+	}
+	target := ""
+	if hop := SessionOf(ctx).Hop; hop != nil {
+		target = hop.To.ID + ":" + hop.To.VersionID
+	}
+	// modules are the ones the result names: every module when they are all in order, and only the ones that are not when one is not
+	var modules, refused, reasons []string
+	say := func(name, reason string) {
+		if name != "" {
+			refused = append(refused, name)
+		}
+		if !slices.Contains(reasons, reason) {
+			reasons = append(reasons, reason)
+		}
+	}
+	if len(broken) > 0 {
+		say("", moduleInvalid)
+	}
+	for _, manifest := range manifests {
+		modules = append(modules, manifest.Name)
+		switch {
+		case manifest.OSUpgrade == nil:
+			say(manifest.Name, moduleNoOSUpgrade)
+		case target != "" && !slices.Contains(manifest.OS, target):
+			say(manifest.Name, moduleOSUnsupported)
+		}
+	}
+	if len(modules)+len(broken) == 0 {
+		return pass()
+	}
+	slices.Sort(modules)
+	slices.Sort(refused)
+	slices.Sort(reasons)
+	if len(reasons) == 0 {
+		return Result{
+			Severity: Info, Title: "The modules of ReCasaOS are paused during the upgrade",
+			Detail: "Each module is asked to get ready (a virtualization module shuts its virtual machines down), is stopped, and is started again after the upgrade. " +
+				"A module that cannot get ready in its time keeps the upgrade from starting.",
+			Data: D{"modules": names(modules)}, Action: ActionNone,
+		}
+	}
+	data := D{"modules": names(refused), "reasons": reasons}
+	if len(broken) > 0 {
+		data["invalid"] = names(broken)
+	}
+	return Result{
+		Severity: Refuse, Title: "A module of ReCasaOS is not ready for the upgrade",
+		Detail: "A module runs services and keeps data of its own: it must say what it needs around an operating system upgrade, and run on the new release. " +
+			"Update the module to its latest version; if it is still named here, remove it, or upgrade by hand.",
+		Data: data, Action: ActionNone,
+	}
+}
+
+// InstalledModules are the modules on the box, for the upgrade, which pauses and resumes them: the manifests that can be read, and the names of the modules that cannot be told.
+func InstalledModules(ctx context.Context, p Probe) (manifests []osmodule.Manifest, broken []string, err error) {
+	manifests, broken, res := readModules(ctx, p)
+	if res != nil {
+		return nil, nil, errors.New("the folder of the modules cannot be read")
+	}
+	return manifests, broken, nil
+}
+
+// readModules reads the folder of the modules: the manifests that pass, the names of the modules that cannot be told (a manifest that does not pass, or lists and no manifest: an
+// install or a remove that stopped half way), sorted, and a result when the folder itself cannot be told.
+func readModules(ctx context.Context, p Probe) (manifests []osmodule.Manifest, broken []string, res *Result) {
+	fail := func(r Result) ([]osmodule.Manifest, []string, *Result) { return nil, nil, &r }
 	entries, err := p.ReadDir(ctx, modulesDir)
 	if err != nil && !isNotExist(err) {
-		return unknown(err)
+		return fail(unknown(err))
 	}
 	var files []string
 	for _, entry := range entries {
@@ -51,30 +116,9 @@ func checkModules(ctx context.Context, p Probe) Result {
 			files = append(files, entry)
 		}
 	}
-	// a module whose install or remove stopped half way has its lists or its version and no manifest: it is on the box all the same, and cannot be told
 	state, err := p.ReadDir(ctx, stateDir)
 	if err != nil && !isNotExist(err) {
-		return unknown(err)
-	}
-	var half []string
-	for _, entry := range state {
-		for _, suffix := range []string{".files", ".dirs", ".version"} {
-			if stem, ok := strings.CutSuffix(entry, suffix); ok && !slices.Contains(files, stem+".json") && !slices.Contains(half, stem) {
-				half = append(half, stem)
-			}
-		}
-	}
-	if len(files)+len(half) == 0 {
-		return pass()
-	}
-	if len(files)+len(half) > maxModules {
-		return unknownWith(ReasonTooLarge)
-	}
-	var modules, broken, reasons []string
-	say := func(reason string) {
-		if !slices.Contains(reasons, reason) {
-			reasons = append(reasons, reason)
-		}
+		return fail(unknown(err))
 	}
 	invalid := func(stem string) {
 		// the name is the file's stem when it is one, and "unnamed" when it is not a name that the report may repeat
@@ -84,10 +128,21 @@ func checkModules(ctx context.Context, p Probe) Result {
 		if !slices.Contains(broken, stem) {
 			broken = append(broken, stem)
 		}
-		say(moduleInvalid)
 	}
-	for _, stem := range half {
-		invalid(stem)
+	half := 0
+	for _, entry := range state {
+		for _, suffix := range []string{".files", ".dirs", ".version"} {
+			if stem, ok := strings.CutSuffix(entry, suffix); ok && !slices.Contains(files, stem+".json") && !slices.Contains(broken, stem) {
+				half++
+				if len(files)+half > maxModules {
+					return fail(unknownWith(ReasonTooLarge))
+				}
+				invalid(stem)
+			}
+		}
+	}
+	if len(files)+half > maxModules {
+		return fail(unknownWith(ReasonTooLarge))
 	}
 	for _, file := range files {
 		manifest, err := readModule(ctx, p, file)
@@ -95,30 +150,10 @@ func checkModules(ctx context.Context, p Probe) Result {
 			invalid(strings.TrimSuffix(file, ".json"))
 			continue
 		}
-		modules = append(modules, manifest.Name)
-		switch {
-		case manifest.OSUpgrade == nil:
-			say(moduleNoOSUpgrade)
-		case !engineRunsModuleCalls:
-			say(moduleCallsNotRunYet)
-		}
+		manifests = append(manifests, manifest)
 	}
-	if len(reasons) == 0 {
-		return pass()
-	}
-	slices.Sort(modules)
 	slices.Sort(broken)
-	slices.Sort(reasons)
-	data := D{"modules": names(modules), "reasons": reasons}
-	if len(broken) > 0 {
-		data["invalid"] = names(broken)
-	}
-	return Result{
-		Severity: Refuse, Title: "A module of ReCasaOS is installed",
-		Detail: "A module runs services and keeps data of its own that the upgrade does not manage: it must say what it needs around an operating system upgrade, and the upgrade must do it. " +
-			"Until then, a machine with a module installed is not upgraded; remove the module, or upgrade by hand.",
-		Data: data, Action: ActionNone,
-	}
+	return manifests, broken, nil
 }
 
 // readModule reads and checks the manifest of a file of the folder of modules: a regular file, no link, no larger than the bound.

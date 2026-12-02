@@ -37,7 +37,7 @@ const (
 // OSUpgradeActionCodes are the codes that the buttons can refuse with, besides the ones that every request can be refused with.
 var OSUpgradeActionCodes = []string{
 	OSUpgradeNoRun, OSUpgradeRunUnreadable, OSUpgradeNotAbortable, OSUpgradeNotAwaitingReboot, OSUpgradeBarrierFailed, OSUpgradeUnitActive, OSUpgradeDpkgLocked,
-	OSUpgradeRebootFailed, OSUpgradeNotResumable, OSUpgradeNotTerminal, OSUpgradeWordRequired, OSUpgradeBadWord, OSUpgradeCloseFailed, OSUpgradeBusy,
+	OSUpgradeRebootFailed, OSUpgradeNotResumable, OSUpgradeNotTerminal, OSUpgradeWordRequired, OSUpgradeBadWord, OSUpgradeCloseFailed, OSUpgradeBusy, OSUpgradeModulesNotReady,
 }
 
 // osUpgradeCurrent is the latest run and its state, for a button: no_run when there is none, and run_unreadable when there is one that cannot be read.

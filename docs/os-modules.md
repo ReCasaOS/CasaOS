@@ -290,16 +290,32 @@ A job that is cut by `systemctl stop` (SIGTERM) rolls back as above, within `Tim
 `os_upgrade` is declarative, with a small HTTP contract and no hook that runs code:
 
 - `stop_units`: the units the core stops once the module says it is ready; `stop_timeout_seconds`: how long it waits for that (1 to 3600).
-- `maintenance`: three paths under the module's own `gateway_route`, called through the gateway with the internal secret. `prepare` (POST, idempotent) asks the module to get ready (a virtualization module shuts its machines down, by ACPI and then after a timeout). `status` answers `{"state": "ready" | "preparing" | "failed", "detail": "..."}`. `resume` is called once, after the restart, when the unit is back and the module has checked what it depends on.
+- `maintenance`: three paths under the module's own `gateway_route`, called at the address the gateway has for the module's route, with the internal secret of the boot (a loopback request, as the core reaches the other services). `prepare` (POST, idempotent) asks the module to get ready (a virtualization module shuts its machines down, by ACPI and then after a timeout). `status` answers `{"state": "ready" | "preparing" | "failed", "detail": "..."}`. `resume` is called once, after the restart, when the unit is back and the module has checked what it depends on.
 
-## What the upgrade does today
+## What the upgrade does
 
-**It does not make these calls yet.** The readiness report has a check, `modules`, that refuses the upgrade of a machine with any module installed, and names the module:
+The readiness report has a check, `modules`. With every module in order it is a note that names the modules that will be paused. It refuses the upgrade, and names the module, for:
 
 - `invalid`: the manifest cannot be read or does not pass (the file is named, never its content), or the module has its list of files, its list of directories or its version in `/var/lib/casaos/modules` and no manifest: an install or a remove that stopped half way, whose module is on the box all the same;
-- `no_os_upgrade`: the module has not said what it needs around an upgrade;
-- `calls_not_run_yet`: the module has said it, and the upgrade does not make the calls, so a machine whose virtual machines are running is not upgraded under them.
+- `no_os_upgrade`: the module has not said what it needs around an upgrade (an older version of it: update the module);
+- `os_unsupported`: the `os` list of the module does not have the release the machine would be on after the upgrade.
 
-The change that makes the calls (prepare, wait for ready, stop the units, resume after the restart) sets one constant, and the check then accepts a module that has declared them. Until then the answer to a module's author is: declare `os_upgrade` as above, and expect a refusal that names your module.
+The start of a hop pauses the modules, last of its checks and before it opens the run (a rehearsal and a refresh pause nothing):
 
-A machine that has `libvirt-daemon` installed is refused by the check of server software with data of its own (`host_services`), module or not.
+1. the unit of every module must be active (`not_running` otherwise: a module that does not run cannot say what it has running);
+2. the names of the modules are written to `/var/lib/casaos/os-upgrade/modules-paused.json`, before the first call;
+3. for each module: `POST prepare` (a 2xx, else `prepare_failed`), then `GET status` every two seconds until `ready` (`failed` when the module says so, `timeout` after `stop_timeout_seconds` and thirty seconds), then `systemctl stop` of its `stop_units` (`stop_failed`).
+
+A module that cannot be paused refuses the start with `modules_not_ready` (`data.module`, `data.reason`); no run is opened.
+
+The pause takes minutes, and the module assistant is free meanwhile. So the start looks once more, holding the assistant's lock and before it writes anything: the modules on the box must be exactly the ones that were paused, and none of their units may run (`modules_not_ready`, reason `changed`, otherwise).
+
+A machine that restarts in the middle of a hop (a power cut) has its modules running again, since their units are enabled. Before the repair of the hop is started (the owner's click on going on, or the automatic repair), the modules of the record whose unit runs are paused again in the same way; a module that cannot be refuses the click with `modules_not_ready`, and the automatic repair waits for the next look.
+
+The modules are resumed by the core's look at the upgrade (every half minute), whenever the record is there and no run holds the machine: after the restart once the run has been judged, after a run that was undone or called off, after a start that was refused. For each module of the record that is still installed: `systemctl start` of its `stop_units`, then `POST resume`. A module that does not answer with a 2xx, or whose manifest cannot be read any more, stays in the record and is tried again at every look; after ten looks the owner is told once. A module that was removed since has nothing to resume. `prepare` and `resume` must both be idempotent: either can be called again.
+
+Between the end of the hop and the restart, and for as long as a run that needs attention holds the machine, the modules are not resumed (a restart of the machine starts their units all the same).
+
+libvirt is the one server software that a module can look after: the check `host_services` does not refuse it when a module with `os_upgrade` names a libvirt package in its `packages`. libvirt with no such module is refused as before, and so is every other server software (a database, a directory, a mail server), whatever a module names.
+
+Not proved on a real machine yet: a hop from Ubuntu 22.04 to 24.04, or from Debian 12 to 13, with libvirt and virtual machines.

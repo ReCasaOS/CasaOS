@@ -51,6 +51,11 @@ type osUpgradeEngine struct {
 	pruned    bool
 	notify    atomic.Pointer[func(key, sentence string)]
 	muteUntil atomic.Int64
+	// pausing is a start that pauses the modules and has not opened its run yet: the look does not resume them under it. modulesMu makes a pause and a resume take turns, and
+	// resumeFailed counts the looks in a row that could not resume a module.
+	pausing      atomic.Int32
+	modulesMu    sync.Mutex
+	resumeFailed int
 }
 
 // osUpgradeTick is what one look did, for the log and the tests.
@@ -170,6 +175,7 @@ func (s *systemService) osUpgradeSettleOnce(ctx context.Context) (tick osUpgrade
 			logger.Error("the old runs of the upgrade could not be removed", zap.Error(err))
 		}
 	}
+	s.osUpgradeResumeModules(ctx)
 	id, current := currentOSUpgrade()
 	switch current {
 	case osUpgradeNoRun:
@@ -428,6 +434,12 @@ func (s *systemService) osUpgradeReady(ctx context.Context, run *osUpgradeRun) b
 func (s *systemService) osUpgradeDo(ctx context.Context, run *osUpgradeRun, state osrun.State, action osrun.Action) string {
 	switch action.Kind {
 	case osrun.DoUnwind, osrun.DoLaunchVerify, osrun.DoLaunchRecover:
+		if action.Kind == osrun.DoLaunchRecover {
+			if refusal := s.osUpgradePauseAgain(); refusal != nil {
+				logger.Error("the repair of an upgrade of the operating system waits for a module that could not be paused again", zap.String("run", run.ID), zap.Any("why", refusal.Data))
+				return ""
+			}
+		}
 		err := s.launchAttempt(run.ID, action.Phase, action.Who)
 		var launch *osUpgradeLaunchError
 		switch {

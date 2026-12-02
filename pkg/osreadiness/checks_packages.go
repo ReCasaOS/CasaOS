@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/ReCasaOS/CasaOS/pkg/osmodule"
 )
 
 func init() {
@@ -129,17 +131,20 @@ func checkOpenSSH(ctx context.Context, p Probe) Result {
 var hostServices = []struct {
 	service  string
 	packages *regexp.Regexp
+	// module says that a module of ReCasaOS which is paused around the upgrade looks after this software: its machines are shut down first, and it keeps no database that a
+	// release migrates. No other entry is one that a module can take over by naming its package.
+	module bool
 }{
-	{"postgresql", regexp.MustCompile(`^postgresql(?:-[0-9]+)?$`)},
-	{"mariadb", regexp.MustCompile(`^(?:mariadb-server(?:-[0-9.]+|-core-[0-9.]+)?|default-mysql-server)$`)},
-	{"mysql", regexp.MustCompile(`^mysql-server(?:-[0-9.]+|-core-[0-9.]+)?$`)},
-	{"slapd", regexp.MustCompile(`^slapd$`)},
-	{"dovecot", regexp.MustCompile(`^dovecot-core$`)},
-	{"rabbitmq", regexp.MustCompile(`^rabbitmq-server$`)},
-	{"libvirt", regexp.MustCompile(`^libvirt-daemon(?:-system)?$`)},
-	{"strongswan", regexp.MustCompile(`^(?:strongswan|strongswan-starter|strongswan-charon|strongswan-swanctl|charon-systemd)$`)},
-	{"bacula", regexp.MustCompile(`^bacula-(?:director|sd|fd)(?:-.+)?$`)},
-	{"request-tracker", regexp.MustCompile(`^request-tracker[0-9]*$`)},
+	{"postgresql", regexp.MustCompile(`^postgresql(?:-[0-9]+)?$`), false},
+	{"mariadb", regexp.MustCompile(`^(?:mariadb-server(?:-[0-9.]+|-core-[0-9.]+)?|default-mysql-server)$`), false},
+	{"mysql", regexp.MustCompile(`^mysql-server(?:-[0-9.]+|-core-[0-9.]+)?$`), false},
+	{"slapd", regexp.MustCompile(`^slapd$`), false},
+	{"dovecot", regexp.MustCompile(`^dovecot-core$`), false},
+	{"rabbitmq", regexp.MustCompile(`^rabbitmq-server$`), false},
+	{"libvirt", regexp.MustCompile(`^libvirt-daemon(?:-system)?$`), true},
+	{"strongswan", regexp.MustCompile(`^(?:strongswan|strongswan-starter|strongswan-charon|strongswan-swanctl|charon-systemd)$`), false},
+	{"bacula", regexp.MustCompile(`^bacula-(?:director|sd|fd)(?:-.+)?$`), false},
+	{"request-tracker", regexp.MustCompile(`^request-tracker[0-9]*$`), false},
 }
 
 // hostServicePatterns are what dpkg-query is asked for, to find them: the packages of the
@@ -151,10 +156,12 @@ func checkHostServices(ctx context.Context, p Probe) Result {
 	if err != nil {
 		return unknown(err)
 	}
+	// the server software of a module that has said what it needs around the upgrade is the module's to look after: the start pauses it (checkModules says so)
+	manifests, _, _ := readModules(ctx, p)
 	var found, packages []string
 	for _, pkg := range installed {
 		for _, service := range hostServices {
-			if service.packages.MatchString(pkg.Name) {
+			if service.packages.MatchString(pkg.Name) && !(service.module && moduleOwns(manifests, service.packages)) {
 				packages = append(packages, pkg.Name)
 				if !slices.Contains(found, service.service) {
 					found = append(found, service.service)
@@ -171,6 +178,21 @@ func checkHostServices(ctx context.Context, p Probe) Result {
 		Detail: "Databases and servers like these migrate their data by their own rules at each release, which the upgrade does not manage: upgrade them by hand, or not on this machine.",
 		Data:   D{"services": found, "packages": names(packages)}, Action: ActionNone,
 	}
+}
+
+// moduleOwns says whether a module that is paused around the upgrade installs a package of the service.
+func moduleOwns(manifests []osmodule.Manifest, packages *regexp.Regexp) bool {
+	for _, m := range manifests {
+		if m.OSUpgrade == nil {
+			continue
+		}
+		for _, list := range [][]string{m.Packages.Common, m.Packages.AMD64, m.Packages.ARM64} {
+			if slices.ContainsFunc(list, packages.MatchString) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 var dkmsStatusLine = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9._+-]{0,63})[/,]`)

@@ -48,7 +48,8 @@ var OSUpgradeStartCodes = []string{
 	OSUpgradeBadRequest, OSUpgradeBetaOff, osplan.CodeNotRoot, osplan.CodeIdentityUnsupported, osplan.CodeHopNotPlanned, OSUpgradeRunOpen,
 	OSUpgradeManualRunFound, OSUpgradeNoPlan, OSUpgradePlanChanged, OSUpgradePlanBlocked, OSUpgradePlanOlderThanRefresh, OSUpgradeBadSafetyNet,
 	OSUpgradeHostnameMismatch, OSUpgradeAcksMissing, OSUpgradeRemovalsMismatch, OSUpgradePausedMismatch, OSUpgradeSourcesChanged,
-	OSUpgradeReadinessRefuses, OSUpgradeBusy, OSUpgradeAppsBusy, OSUpgradeNoRoom, OSUpgradeRunbookUnsafe, OSUpgradeRunbookTooLarge, OSUpgradeStartFailed,
+	OSUpgradeReadinessRefuses, OSUpgradeBusy, OSUpgradeAppsBusy, OSUpgradeNoRoom, OSUpgradeRunbookUnsafe, OSUpgradeRunbookTooLarge, OSUpgradeModulesNotReady,
+	OSUpgradeStartFailed,
 }
 
 // OSUpgradeRefusal is a request that was refused, with a code that the page puts in words. Detail is English, for whoever reads the raw answer; Data is what makes

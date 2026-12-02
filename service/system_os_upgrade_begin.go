@@ -32,7 +32,8 @@ import (
 // osUpgradeAppsAgainLimit is how long AppManagement has to answer the second question: the run has a first attempt, or is lost as a start that did not come, in thirty seconds.
 const osUpgradeAppsAgainLimit = 10 * time.Second
 
-func (s *systemService) osUpgradeStartRun(ctx context.Context, probe osReadinessProbe, spec osUpgradeRunSpec, nonce, phase, busyState string) (OSUpgradeStatus, error) {
+// held, when it is given, is a last check that is made holding the lock of the module assistant, before anything is written.
+func (s *systemService) osUpgradeStartRun(ctx context.Context, probe osReadinessProbe, spec osUpgradeRunSpec, nonce, phase, busyState string, held func() *OSUpgradeRefusal) (OSUpgradeStatus, error) {
 	runID := spec.Meta.RunID
 	unit := s.osUpgradeUnitNow()
 	var previous *osUpgradeRun
@@ -40,6 +41,11 @@ func (s *systemService) osUpgradeStartRun(ctx context.Context, probe osReadiness
 	// the flag goes up under the lock of the module assistant, which a run of it takes before it looks for the flag: the run sees the flag, or this sees the run
 	err := modulecmd.HoldLock(s.systemPackageUpdater().moduleWorld(), func() error {
 		opened = true
+		if held != nil {
+			if refusal := held(); refusal != nil {
+				return refusal
+			}
+		}
 		return withOSUpgradeLock(func() (err error) {
 			previous, err = s.osUpgradeOpenRun(spec, nonce, busyState, unit)
 			return err
