@@ -51,6 +51,11 @@ type osUpgradeEngine struct {
 	pruned    bool
 	notify    atomic.Pointer[func(key, sentence string)]
 	muteUntil atomic.Int64
+	// pausing is a start that pauses the modules and has not opened its run yet: the look does not resume them under it. modulesMu makes a pause and a resume take turns, and
+	// resumeFailed counts the looks in a row that could not resume a module.
+	pausing      atomic.Int32
+	modulesMu    sync.Mutex
+	resumeFailed int
 }
 
 // osUpgradeTick is what one look did, for the log and the tests.
@@ -170,6 +175,7 @@ func (s *systemService) osUpgradeSettleOnce(ctx context.Context) (tick osUpgrade
 			logger.Error("the old runs of the upgrade could not be removed", zap.Error(err))
 		}
 	}
+	s.osUpgradeResumeModules(ctx)
 	id, current := currentOSUpgrade()
 	switch current {
 	case osUpgradeNoRun:

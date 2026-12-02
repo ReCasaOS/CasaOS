@@ -367,6 +367,22 @@ func (s *systemService) StartSystemOSUpgrade(req OSUpgradeStartRequest) (OSUpgra
 		Driver: osrun.Driver, Blocks: auto.Blocks, Forward: auto.Forward, Plan: planJSON, Manual: manual.Text, Facts: facts,
 	}
 
+	if !req.Rehearsal {
+		// the modules are paused last, when nothing else can refuse but the opening of the run: a rehearsal changes no package, and pauses none. Whatever comes of it, the next look
+		// resumes them if no run holds the machine
+		s.osUpgrade.pausing.Add(1)
+		defer func() {
+			s.osUpgrade.pausing.Add(-1)
+			s.nudgeOSUpgradeSettle()
+		}()
+		if refusal := s.osUpgradePauseModules(probe); refusal != nil {
+			return OSUpgradeStatus{}, refusal
+		}
+		// the pause took as long as the modules needed: the opening of the run has a time of its own
+		var cancelRun context.CancelFunc
+		ctx, cancelRun = context.WithTimeout(context.Background(), time.Minute)
+		defer cancelRun()
+	}
 	return s.osUpgradeStartRun(ctx, probe, spec, nonce, phase, busyState)
 }
 

@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/ReCasaOS/CasaOS/pkg/osmodule"
 )
 
 func init() {
@@ -151,10 +153,12 @@ func checkHostServices(ctx context.Context, p Probe) Result {
 	if err != nil {
 		return unknown(err)
 	}
+	// the server software of a module that has said what it needs around the upgrade is the module's to look after: the start pauses it (checkModules says so)
+	manifests, _, _ := readModules(ctx, p)
 	var found, packages []string
 	for _, pkg := range installed {
 		for _, service := range hostServices {
-			if service.packages.MatchString(pkg.Name) {
+			if service.packages.MatchString(pkg.Name) && !moduleOwns(manifests, service.packages) {
 				packages = append(packages, pkg.Name)
 				if !slices.Contains(found, service.service) {
 					found = append(found, service.service)
@@ -171,6 +175,21 @@ func checkHostServices(ctx context.Context, p Probe) Result {
 		Detail: "Databases and servers like these migrate their data by their own rules at each release, which the upgrade does not manage: upgrade them by hand, or not on this machine.",
 		Data:   D{"services": found, "packages": names(packages)}, Action: ActionNone,
 	}
+}
+
+// moduleOwns says whether a module that is paused around the upgrade installs a package of the service.
+func moduleOwns(manifests []osmodule.Manifest, packages *regexp.Regexp) bool {
+	for _, m := range manifests {
+		if m.OSUpgrade == nil {
+			continue
+		}
+		for _, list := range [][]string{m.Packages.Common, m.Packages.AMD64, m.Packages.ARM64} {
+			if slices.ContainsFunc(list, packages.MatchString) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 var dkmsStatusLine = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9._+-]{0,63})[/,]`)

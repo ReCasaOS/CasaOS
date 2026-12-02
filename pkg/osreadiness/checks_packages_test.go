@@ -125,6 +125,18 @@ func TestHostServices(t *testing.T) {
 	}
 	runScenarios(t, "host_services", []scenario{
 		{name: "none of them", severity: OK},
+		{name: "the libvirt of a module that is paused around the upgrade is the module's", setup: func(f *fakeProbe) {
+			installed("libvirt-daemon-system", "libvirt-daemon")(f)
+			f.set(modulesDir+"/virt.json", virtModule)
+		}, severity: OK},
+		{name: "the libvirt of a module that says nothing of the upgrade stands", setup: func(f *fakeProbe) {
+			installed("libvirt-daemon-system", "libvirt-daemon")(f)
+			f.set(modulesDir+"/virt.json", withoutUpgrade(virtModule))
+		}, severity: Refuse},
+		{name: "a database beside a module stands", setup: func(f *fakeProbe) {
+			installed("libvirt-daemon-system", "slapd")(f)
+			f.set(modulesDir+"/virt.json", virtModule)
+		}, severity: Refuse, data: D{"services": []string{"slapd"}}},
 		{name: "only what is not the server", setup: installed("postgresql-client-13", "libvirt-clients", "dovecot-imapd", "bacula-console", "strongswan-libcharon", "mariadb-client-10.5", "request-tracker-doc"), severity: OK},
 		{name: "a server that was removed", setup: func(f *fakeProbe) { f.installed("rc \tpostgresql-13\tamd64\t13.14\n", hostServicePatterns...) }, severity: OK},
 		{name: "dpkg-query that fails", setup: func(f *fakeProbe) { f.on("x", 2, argvQuery(hostServicePatterns...)...) }, severity: Refuse, unknown: ReasonFailed},

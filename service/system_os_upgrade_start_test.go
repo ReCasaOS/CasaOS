@@ -345,6 +345,14 @@ func TestEveryRefusalOfTheStartHasItsOwnCodeAndChangesNothing(t *testing.T) {
 			})
 			*req = b.aGoodRequest(plan)
 		}, nil},
+		{OSUpgradeModulesNotReady, func(b *upgradeBox, _ *startStubs, _ *OSUpgradeStartRequest) {
+			b.withModule()
+			b.setActive(virtUnit, "inactive")
+		}, func(t *testing.T, d map[string]any) {
+			if d["module"] != "virt" || d["reason"] != "not_running" {
+				t.Errorf("data = %v", d)
+			}
+		}},
 		{OSUpgradeStartFailed, func(b *upgradeBox, _ *startStubs, _ *OSUpgradeStartRequest) {
 			original := osUpgradeWriteFile
 			t.Cleanup(func() { osUpgradeWriteFile = original })
