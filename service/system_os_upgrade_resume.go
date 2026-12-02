@@ -40,6 +40,12 @@ func (s *systemService) ResumeSystemOSUpgrade() (OSUpgradeStatus, error) {
 	if state.Phase == osrun.PhaseVerify {
 		phase = osrun.PhaseVerify
 	}
+	if phase == osrun.PhaseRecover {
+		// the machine may have restarted since the modules were paused: their units came back with it, and the repair changes the packages under them
+		if refusal := s.osUpgradePauseAgain(); refusal != nil {
+			return OSUpgradeStatus{}, refusal
+		}
+	}
 	unit := s.osUpgradeUnitNow()
 	var launch *osUpgradeLaunch
 	err := withOSUpgradeLock(func() (err error) {

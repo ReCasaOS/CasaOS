@@ -88,13 +88,13 @@ func checkModules(ctx context.Context, p Probe) Result {
 	}
 }
 
-// InstalledModules are the manifests of the modules on the box that can be read, for the start of the upgrade, which pauses them.
-func InstalledModules(ctx context.Context, p Probe) ([]osmodule.Manifest, error) {
+// InstalledModules are the modules on the box, for the upgrade, which pauses and resumes them: the manifests that can be read, and the names of the modules that cannot be told.
+func InstalledModules(ctx context.Context, p Probe) (manifests []osmodule.Manifest, broken []string, err error) {
 	manifests, broken, res := readModules(ctx, p)
-	if res != nil || len(broken) > 0 {
-		return nil, errors.New("the modules of the box cannot be told")
+	if res != nil {
+		return nil, nil, errors.New("the folder of the modules cannot be read")
 	}
-	return manifests, nil
+	return manifests, broken, nil
 }
 
 // readModules reads the folder of the modules: the manifests that pass, the names of the modules that cannot be told (a manifest that does not pass, or lists and no manifest: an

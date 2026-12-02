@@ -129,7 +129,7 @@ func (s *systemService) StartSystemOSUpgradeRefresh(req OSUpgradeRefreshRequest)
 		// no facts: the judge compares a machine with itself across a restart, and a refresh has nothing to judge
 		Driver: osrun.Driver, Blocks: auto.Blocks, Forward: auto.Forward, Plan: record, Manual: osUpgradeRefreshManual(hop), Facts: osverify.Facts{},
 	}
-	return s.osUpgradeStartRun(ctx, probe, spec, nonce, osrun.PhaseRefresh, osrun.StateRefreshing)
+	return s.osUpgradeStartRun(ctx, probe, spec, nonce, osrun.PhaseRefresh, osrun.StateRefreshing, nil)
 }
 
 // osUpgradeSourceRefusal is the refusal for sources that the refresh cannot write: what the rewrite says of the file and the line (the plan's own words for them), or, for an error

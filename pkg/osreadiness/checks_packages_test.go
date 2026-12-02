@@ -133,6 +133,10 @@ func TestHostServices(t *testing.T) {
 			installed("libvirt-daemon-system", "libvirt-daemon")(f)
 			f.set(modulesDir+"/virt.json", withoutUpgrade(virtModule))
 		}, severity: Refuse},
+		{name: "a module that names a database does not take it over", setup: func(f *fakeProbe) {
+			installed("slapd")(f)
+			f.set(modulesDir+"/virt.json", strings.Replace(virtModule, `"libvirt-daemon-system"`, `"slapd"`, 1))
+		}, severity: Refuse, data: D{"services": []string{"slapd"}}},
 		{name: "a database beside a module stands", setup: func(f *fakeProbe) {
 			installed("libvirt-daemon-system", "slapd")(f)
 			f.set(modulesDir+"/virt.json", virtModule)

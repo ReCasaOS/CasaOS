@@ -23,6 +23,9 @@ type moduleStubs struct {
 	resume    int      // the status of resume
 	resumeErr error
 	calls     []string
+	// more are modules that appear on the box after the first look at it, and broken makes the module one that cannot be told
+	more   []osmodule.Manifest
+	broken bool
 }
 
 func (b *upgradeBox) withModule() *moduleStubs {
@@ -33,11 +36,16 @@ func (b *upgradeBox) withModule() *moduleStubs {
 		osUpgradeInstalledModules, osUpgradeModuleCall, osUpgradeModulePoll, osUpgradeModuleGrace = list, call, poll, grace
 	})
 	osUpgradeModulePoll = time.Millisecond
-	osUpgradeInstalledModules = func(context.Context, osreadiness.Probe) ([]osmodule.Manifest, error) {
-		return []osmodule.Manifest{{Name: "virt", Unit: virtUnit, GatewayRoute: "/v2/virt_management", OSUpgrade: &osmodule.OSUpgrade{
+	osUpgradeInstalledModules = func(context.Context, osreadiness.Probe) ([]osmodule.Manifest, []string, error) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if ms.broken {
+			return nil, []string{"virt"}, nil
+		}
+		return append([]osmodule.Manifest{{Name: "virt", Unit: virtUnit, GatewayRoute: "/v2/virt_management", OSUpgrade: &osmodule.OSUpgrade{
 			StopUnits: []string{virtUnit}, StopTimeoutSeconds: 1,
 			Maintenance: osmodule.Maintenance{Prepare: "/v2/virt_management/maintenance/prepare", Status: "/v2/virt_management/maintenance/status", Resume: "/v2/virt_management/maintenance/resume"},
-		}}}, nil
+		}}}, ms.more...), nil, nil
 	}
 	osUpgradeModuleCall = func(_ context.Context, route, method, path string) (int, []byte, error) {
 		b.mu.Lock()
@@ -187,5 +195,96 @@ func TestARehearsalPausesNoModule(t *testing.T) {
 	}
 	if len(ms.calls) != 0 || box.pausedRecord() {
 		t.Errorf("a rehearsal paused the modules: %v", ms.calls)
+	}
+}
+
+// The pause takes minutes, and the module assistant is free for all of them: a module that was installed meanwhile, or a unit that was started again, is seen by the last look of
+// the start, which holds the assistant's lock.
+func TestAStartLooksAtTheModulesAgainUnderTheLockOfTheAssistant(t *testing.T) {
+	for name, change := range map[string]func(*upgradeBox, *moduleStubs){
+		"a module was installed meanwhile": func(_ *upgradeBox, ms *moduleStubs) {
+			ms.more = []osmodule.Manifest{{Name: "zeta", Unit: "casaos-zeta.service", OSUpgrade: &osmodule.OSUpgrade{StopUnits: []string{"casaos-zeta.service"}, StopTimeoutSeconds: 1}}}
+		},
+		"the unit was started again": func(b *upgradeBox, _ *moduleStubs) { b.active[virtUnit] = "active" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			box := newUpgradeBox(t)
+			_, plan := box.aMachineThatCanStart()
+			ms := box.withModule()
+			list, looks := osUpgradeInstalledModules, 0
+			osUpgradeInstalledModules = func(ctx context.Context, p osreadiness.Probe) ([]osmodule.Manifest, []string, error) {
+				// the second look at the modules is the one that is made under the lock, after the pause
+				box.mu.Lock()
+				if looks++; looks == 2 {
+					change(box, ms)
+				}
+				box.mu.Unlock()
+				return list(ctx, p)
+			}
+			_, err := box.StartSystemOSUpgrade(box.aGoodRequest(plan))
+			if refusal := refusalOf(t, err); refusal.Code != OSUpgradeModulesNotReady || refusal.Data["reason"] != "changed" {
+				t.Fatalf("the refusal is %+v", refusal)
+			}
+			if _, current := currentOSUpgrade(); current != osUpgradeNoRun {
+				t.Error("a run is open")
+			}
+		})
+	}
+}
+
+// A machine that restarted in the middle of a hop has its modules running again: they are paused again before the hop is gone on with, and only the ones of the record that run.
+func TestTheModulesThatARestartBroughtBackArePausedAgain(t *testing.T) {
+	box := newUpgradeBox(t)
+	box.stubStart()
+	ms := box.withModule()
+	if refusal := box.osUpgradePauseAgain(); refusal != nil || len(ms.calls) != 0 {
+		t.Fatalf("with no record: %+v, %v", refusal, ms.calls)
+	}
+	if err := os.MkdirAll(osUpgradeRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(osUpgradeModulesPath(), []byte(`{"since":"2026-10-13T10:00:00Z","modules":["virt"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if refusal := box.osUpgradePauseAgain(); refusal != nil {
+		t.Fatalf("%+v", refusal)
+	}
+	if want := []string{"POST prepare", "GET status"}; !slices.Equal(ms.calls, want) || len(box.commandsWith("systemctl stop "+virtUnit)) != 1 {
+		t.Errorf("the module was called %v, and stopped %d times", ms.calls, len(box.commandsWith("systemctl stop "+virtUnit)))
+	}
+	// its unit is stopped now: a second time asks nothing
+	if refusal := box.osUpgradePauseAgain(); refusal != nil || len(ms.calls) != 2 {
+		t.Errorf("a module that does not run was asked again: %+v, %v", refusal, ms.calls)
+	}
+	// a module that will not get ready keeps the hop from going on
+	box.setActive(virtUnit, "active")
+	ms.states = []string{"failed"}
+	if refusal := box.osUpgradePauseAgain(); refusal == nil || refusal.Code != OSUpgradeModulesNotReady || refusal.Data["reason"] != "failed" {
+		t.Errorf("the refusal is %+v", refusal)
+	}
+}
+
+// A module of the record that cannot be told any more is not forgotten: the record stays, and the owner is told after ten looks.
+func TestAModuleThatCannotBeToldIsNotForgottenAndTheOwnerIsTold(t *testing.T) {
+	box := newUpgradeBox(t)
+	_, plan := box.aMachineThatCanStart()
+	ms := box.withModule()
+	ms.prepare = http.StatusInternalServerError
+	if _, err := box.StartSystemOSUpgrade(box.aGoodRequest(plan)); err == nil {
+		t.Fatal("the start went through")
+	}
+	var told []string
+	box.SetOSUpgradeNotifier(func(key, sentence string) { told = append(told, sentence) })
+	ms.broken = true
+	for range osUpgradeResumeTellAfter + 2 {
+		box.osUpgradeSettleOnce(context.Background())
+	}
+	if !box.pausedRecord() || len(told) != 1 || !strings.Contains(told[0], "virt") {
+		t.Fatalf("the record is there: %v; the owner was told %q", box.pausedRecord(), told)
+	}
+	ms.broken = false
+	box.osUpgradeSettleOnce(context.Background())
+	if box.pausedRecord() {
+		t.Error("the record is still there")
 	}
 }

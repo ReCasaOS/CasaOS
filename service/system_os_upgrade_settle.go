@@ -434,6 +434,12 @@ func (s *systemService) osUpgradeReady(ctx context.Context, run *osUpgradeRun) b
 func (s *systemService) osUpgradeDo(ctx context.Context, run *osUpgradeRun, state osrun.State, action osrun.Action) string {
 	switch action.Kind {
 	case osrun.DoUnwind, osrun.DoLaunchVerify, osrun.DoLaunchRecover:
+		if action.Kind == osrun.DoLaunchRecover {
+			if refusal := s.osUpgradePauseAgain(); refusal != nil {
+				logger.Error("the repair of an upgrade of the operating system waits for a module that could not be paused again", zap.String("run", run.ID), zap.Any("why", refusal.Data))
+				return ""
+			}
+		}
 		err := s.launchAttempt(run.ID, action.Phase, action.Who)
 		var launch *osUpgradeLaunchError
 		switch {

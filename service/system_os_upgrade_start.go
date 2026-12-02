@@ -382,8 +382,9 @@ func (s *systemService) StartSystemOSUpgrade(req OSUpgradeStartRequest) (OSUpgra
 		var cancelRun context.CancelFunc
 		ctx, cancelRun = context.WithTimeout(context.Background(), time.Minute)
 		defer cancelRun()
+		return s.osUpgradeStartRun(ctx, probe, spec, nonce, phase, busyState, func() *OSUpgradeRefusal { return s.osUpgradeModulesAsPaused(probe) })
 	}
-	return s.osUpgradeStartRun(ctx, probe, spec, nonce, phase, busyState)
+	return s.osUpgradeStartRun(ctx, probe, spec, nonce, phase, busyState, nil)
 }
 
 // osUpgradeNewerRefresh is plan_older_than_refresh: the old release was brought to its latest state after the plan was made, and a plan is of the machine as it was.

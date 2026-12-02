@@ -308,10 +308,14 @@ The start of a hop pauses the modules, last of its checks and before it opens th
 
 A module that cannot be paused refuses the start with `modules_not_ready` (`data.module`, `data.reason`); no run is opened.
 
-The modules are resumed by the core's look at the upgrade (every half minute), whenever the record is there and no run holds the machine: after the restart once the run has been judged, after a run that was undone or called off, after a start that was refused. For each module of the record that is still installed: `systemctl start` of its `stop_units`, then `POST resume`. A module that does not answer with a 2xx stays in the record and is tried again at every look; after ten looks the owner is told once. `prepare` and `resume` must both be idempotent: either can be called again.
+The pause takes minutes, and the module assistant is free meanwhile. So the start looks once more, holding the assistant's lock and before it writes anything: the modules on the box must be exactly the ones that were paused, and none of their units may run (`modules_not_ready`, reason `changed`, otherwise).
 
-Between the end of the hop and the restart, and for as long as a run that needs attention holds the machine, the modules stay stopped.
+A machine that restarts in the middle of a hop (a power cut) has its modules running again, since their units are enabled. Before the repair of the hop is started (the owner's click on going on, or the automatic repair), the modules of the record whose unit runs are paused again in the same way; a module that cannot be refuses the click with `modules_not_ready`, and the automatic repair waits for the next look.
 
-The server software of a module that is paused this way is the module's to look after: the check `host_services` does not refuse a service (libvirt) whose package a module with `os_upgrade` names in its `packages`. The same software installed with no such module is refused as before.
+The modules are resumed by the core's look at the upgrade (every half minute), whenever the record is there and no run holds the machine: after the restart once the run has been judged, after a run that was undone or called off, after a start that was refused. For each module of the record that is still installed: `systemctl start` of its `stop_units`, then `POST resume`. A module that does not answer with a 2xx, or whose manifest cannot be read any more, stays in the record and is tried again at every look; after ten looks the owner is told once. A module that was removed since has nothing to resume. `prepare` and `resume` must both be idempotent: either can be called again.
+
+Between the end of the hop and the restart, and for as long as a run that needs attention holds the machine, the modules are not resumed (a restart of the machine starts their units all the same).
+
+libvirt is the one server software that a module can look after: the check `host_services` does not refuse it when a module with `os_upgrade` names a libvirt package in its `packages`. libvirt with no such module is refused as before, and so is every other server software (a database, a directory, a mail server), whatever a module names.
 
 Not proved on a real machine yet: a hop from Ubuntu 22.04 to 24.04, or from Debian 12 to 13, with libvirt and virtual machines.
