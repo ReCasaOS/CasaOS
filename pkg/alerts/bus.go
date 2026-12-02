@@ -340,10 +340,11 @@ func fromEvent(name string, p map[string]string) (a alert, resolved, ok bool) {
 
 // nightAlert is what the night's automatic updates did: the apps updated, and those whose
 // update failed (each runs the version it had), and those held back because the new image has
-// more critical vulnerabilities than the installed one.
+// more critical vulnerabilities than the installed one, and those left alone for lack of room to
+// copy the app's data before the update.
 func nightAlert(p map[string]string) (alert, bool, bool) {
 	updated, failed := names(p["auto-update:updated"]), names(p["auto-update:failed"])
-	blocked := names(p["auto-update:blocked"])
+	blocked, noRoom := names(p["auto-update:blocked"]), names(p["auto-update:no-room"])
 	var parts []string
 	if len(updated) > 0 {
 		parts = append(parts, "updated "+strings.Join(updated, ", "))
@@ -354,11 +355,18 @@ func nightAlert(p map[string]string) (alert, bool, bool) {
 	if len(blocked) > 0 {
 		parts = append(parts, "blocked for "+strings.Join(blocked, ", ")+" (the new version has more critical vulnerabilities)")
 	}
+	if len(noRoom) > 0 {
+		parts = append(parts, "no longer updated at night for "+strings.Join(noRoom, ", ")+" (not enough room for the copy before the update)")
+	}
 	if len(parts) == 0 {
 		return alert{}, false, false
 	}
+	key := "auto-update-night:" + p["auto-update:updated"] + "|" + p["auto-update:failed"] + "|" + p["auto-update:blocked"]
+	if len(noRoom) > 0 {
+		key += "|" + p["auto-update:no-room"] // appended only when set, so earlier keys stay the same
+	}
 	sentence := truncate("Tonight's automatic updates: "+strings.Join(parts, "; "), 400)
-	return alert{key: "auto-update-night:" + p["auto-update:updated"] + "|" + p["auto-update:failed"] + "|" + p["auto-update:blocked"], category: AppUpdates, sentence: sentence + "."}, false, true
+	return alert{key: key, category: AppUpdates, sentence: sentence + "."}, false, true
 }
 
 // newerTagsAlert is the newer versions of images pinned to one, found since they were last
