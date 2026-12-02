@@ -140,6 +140,7 @@ type SystemService interface {
 	GetNetInfo() []net.IOCountersStat
 	GetCpuCoreNum() int
 	GetCpuPercent() float64
+	GetCpuPercentPerCore() []float64
 	GetMemInfo() map[string]interface{}
 	GetCpuInfo() []cpu.InfoStat
 	GetDirPath(path string) ([]model.Path, error)
@@ -450,6 +451,18 @@ func (c *systemService) GetCpuPercent() float64 {
 	percent, _ := cpu.Percent(0, false)
 	value, _ := strconv.ParseFloat(fmt.Sprintf("%.1f", percent[0]), 64)
 	return value
+}
+
+// GetCpuPercentPerCore is the load of each logical CPU, nil when the measure fails.
+func (c *systemService) GetCpuPercentPerCore() []float64 {
+	percent, err := cpu.Percent(0, true)
+	if err != nil {
+		return nil
+	}
+	for i, p := range percent {
+		percent[i], _ = strconv.ParseFloat(fmt.Sprintf("%.1f", p), 64)
+	}
+	return percent
 }
 
 func (c *systemService) GetCpuCoreNum() int {
