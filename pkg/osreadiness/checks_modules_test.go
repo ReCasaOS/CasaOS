@@ -45,7 +45,7 @@ func TestAModuleStandsInTheWayOfTheUpgradeAndIsNamed(t *testing.T) {
 		{name: "two modules, sorted, and why", setup: func(f *fakeProbe) {
 			f.set(modulesDir+"/virt.json", virtModule)
 			f.set(modulesDir+"/zeta.json", strings.NewReplacer(`"name":"virt"`, `"name":"zeta"`).Replace(withoutUpgrade(virtModule)))
-		}, severity: Refuse, data: D{"modules": []string{"virt", "zeta"}, "reasons": []string{"no_os_upgrade"}}},
+		}, severity: Refuse, data: D{"modules": []string{"zeta"}, "reasons": []string{"no_os_upgrade"}}},
 		// what an install puts down besides the manifest (the lists, the version): a module whose install or remove stopped half way is still on the box
 		{name: "a module that has its list of files and no manifest", setup: func(f *fakeProbe) { f.set(stateDir+"/virt.files", "casaos-module-files 1\n") },
 			severity: Refuse, data: D{"modules": []string{}, "invalid": []string{"virt"}, "reasons": []string{"invalid"}}},

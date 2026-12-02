@@ -316,6 +316,7 @@ func (s *systemService) osUpgradeResumeModules(ctx context.Context) {
 	if e.pausing.Load() > 0 || s.osUpgradeHoldsMachine() {
 		return
 	}
+	key := "os_upgrade:modules_resume"
 	failed := func(left []string, err error) {
 		e.logUnread("the modules could not all be resumed after an upgrade of the operating system", err)
 		if e.resumeFailed++; e.resumeFailed == osUpgradeResumeTellAfter {
@@ -323,7 +324,7 @@ func (s *systemService) osUpgradeResumeModules(ctx context.Context) {
 			if len(left) > 0 {
 				which = "these modules: " + strings.Join(left, ", ")
 			}
-			s.osUpgradeTell("os_upgrade:modules_resume:"+s.systemPackageUpdater().now().UTC().Format(time.RFC3339), "After the upgrade of the operating system, "+which+" could not be started again. ReCasaOS keeps trying.")
+			s.osUpgradeTell(key, "After the upgrade of the operating system, "+which+" could not be started again. ReCasaOS keeps trying.")
 		}
 	}
 	paused, err := readOSUpgradePaused()
@@ -334,6 +335,7 @@ func (s *systemService) osUpgradeResumeModules(ctx context.Context) {
 	if paused == nil {
 		return
 	}
+	key += ":" + paused.Since.UTC().Format(time.RFC3339)
 	u := s.systemPackageUpdater()
 	listCtx, cancel := context.WithTimeout(ctx, osPlanAskTimeout)
 	manifests, broken, err := osUpgradeInstalledModules(listCtx, newOSUpgradeProbe(u))

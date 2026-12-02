@@ -45,28 +45,33 @@ func checkModules(ctx context.Context, p Probe) Result {
 	if hop := SessionOf(ctx).Hop; hop != nil {
 		target = hop.To.ID + ":" + hop.To.VersionID
 	}
-	var modules, reasons []string
-	say := func(reason string) {
+	// modules are the ones the result names: every module when they are all in order, and only the ones that are not when one is not
+	var modules, refused, reasons []string
+	say := func(name, reason string) {
+		if name != "" {
+			refused = append(refused, name)
+		}
 		if !slices.Contains(reasons, reason) {
 			reasons = append(reasons, reason)
 		}
 	}
 	if len(broken) > 0 {
-		say(moduleInvalid)
+		say("", moduleInvalid)
 	}
 	for _, manifest := range manifests {
 		modules = append(modules, manifest.Name)
 		switch {
 		case manifest.OSUpgrade == nil:
-			say(moduleNoOSUpgrade)
+			say(manifest.Name, moduleNoOSUpgrade)
 		case target != "" && !slices.Contains(manifest.OS, target):
-			say(moduleOSUnsupported)
+			say(manifest.Name, moduleOSUnsupported)
 		}
 	}
 	if len(modules)+len(broken) == 0 {
 		return pass()
 	}
 	slices.Sort(modules)
+	slices.Sort(refused)
 	slices.Sort(reasons)
 	if len(reasons) == 0 {
 		return Result{
@@ -76,7 +81,7 @@ func checkModules(ctx context.Context, p Probe) Result {
 			Data: D{"modules": names(modules)}, Action: ActionNone,
 		}
 	}
-	data := D{"modules": names(modules), "reasons": reasons}
+	data := D{"modules": names(refused), "reasons": reasons}
 	if len(broken) > 0 {
 		data["invalid"] = names(broken)
 	}

@@ -2,16 +2,23 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ReCasaOS/CasaOS-Common/external"
+	"github.com/ReCasaOS/CasaOS/model"
+	"github.com/ReCasaOS/CasaOS/pkg/config"
 	"github.com/ReCasaOS/CasaOS/pkg/osmodule"
 	"github.com/ReCasaOS/CasaOS/pkg/osreadiness"
+	"github.com/ReCasaOS/CasaOS/pkg/osrun"
 )
 
 const virtUnit = "casaos-virt-management.service"
@@ -286,5 +293,98 @@ func TestAModuleThatCannotBeToldIsNotForgottenAndTheOwnerIsTold(t *testing.T) {
 	box.osUpgradeSettleOnce(context.Background())
 	if box.pausedRecord() {
 		t.Error("the record is still there")
+	}
+}
+
+// A power cut in the middle of a hop, after its point of no return: the machine comes back with the modules running. The looks that follow resume nothing and keep the record,
+// since the run holds the machine, and the owner's click on going on pauses the modules again before the repair is started.
+func TestAHopThatAPowerCutStoppedPausesItsModulesAgainBeforeItGoesOn(t *testing.T) {
+	box := newUpgradeBox(t)
+	box.readyToResume()
+	box.stubStart()
+	ms := box.withModule()
+	run := box.aHopThatStoppedHalfWay(osrun.ClassNetwork)
+	box.own(run, osrun.StateStoppedAtWaypoint)
+	if err := os.WriteFile(osUpgradeModulesPath(), []byte(`{"since":"2026-10-13T10:00:00Z","modules":["virt"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	box.setBoot(boxBoot2)
+
+	for range 3 {
+		box.tick()
+	}
+	if len(ms.calls) != 0 || !box.pausedRecord() {
+		t.Fatalf("the looks after the restart called the module %v, and the record is there: %v", ms.calls, box.pausedRecord())
+	}
+
+	if _, err := box.ResumeSystemOSUpgrade(); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"POST prepare", "GET status"}; !slices.Equal(ms.calls, want) {
+		t.Errorf("the module was called %v, want %v", ms.calls, want)
+	}
+	all := strings.Join(box.commandsWith(""), "\n")
+	stop, launch := strings.Index(all, "systemctl stop "+virtUnit), strings.LastIndex(all, "systemd-run ")
+	if stop < 0 || launch < 0 || stop > launch {
+		t.Errorf("the module was not stopped before the repair was started:\n%s", all)
+	}
+	if !box.pausedRecord() {
+		t.Error("the record went with the repair")
+	}
+
+	// a module that will not get ready keeps the hop from going on, and no unit is started for it
+	box2 := newUpgradeBox(t)
+	box2.readyToResume()
+	box2.stubStart()
+	ms2 := box2.withModule()
+	ms2.states = []string{"failed"}
+	run2 := box2.aHopThatStoppedHalfWay(osrun.ClassNetwork)
+	box2.own(run2, osrun.StateStoppedAtWaypoint)
+	if err := os.WriteFile(osUpgradeModulesPath(), []byte(`{"since":"2026-10-13T10:00:00Z","modules":["virt"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := box2.ResumeSystemOSUpgrade()
+	if refusal := refusalOf(t, err); refusal.Code != OSUpgradeModulesNotReady || len(box2.startedUnits()) != 0 {
+		t.Errorf("the refusal is %+v, and %d units were started", refusal, len(box2.startedUnits()))
+	}
+}
+
+// The call of a module, as it is really made: the address is the one the gateway has for the module's route, the path is the manifest's, and the request carries the secret of
+// the boot.
+func TestAModuleIsCalledWhereTheGatewayRoutesItWithTheSecretOfTheBoot(t *testing.T) {
+	var got []string
+	module := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte(`{"state":"ready","detail":""}`))
+	}))
+	defer module.Close()
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != external.APIGatewayRoutes || r.Header.Get("Authorization") == "" {
+			http.Error(w, "no", http.StatusForbidden)
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]map[string]string{{"path": "/v1/sys", "target": "http://127.0.0.1:1"}, {"path": "/v2/virt_management", "target": module.URL + "/"}})
+	}))
+	defer gateway.Close()
+
+	runtime := t.TempDir()
+	previous := config.CommonInfo
+	config.CommonInfo = &model.CommonModel{RuntimePath: runtime}
+	t.Cleanup(func() { config.CommonInfo = previous })
+	for name, text := range map[string]string{external.ManagementURLFilename: gateway.URL + "\n", external.InternalSecretFilename: "s3cret"} {
+		if err := os.WriteFile(filepath.Join(runtime, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	status, body, err := moduleCall(context.Background(), "/v2/virt_management", http.MethodGet, "/v2/virt_management/maintenance/status")
+	if err != nil || status != http.StatusOK || !strings.Contains(string(body), "ready") {
+		t.Fatalf("the call gave %d, %q, %v", status, body, err)
+	}
+	if len(got) != 1 || !strings.HasPrefix(got[0], "GET /v2/virt_management/maintenance/status ") || !strings.Contains(got[0], "s3cret") {
+		t.Errorf("the module was asked %q", got)
+	}
+	if _, _, err := moduleCall(context.Background(), "/v2/none", http.MethodPost, "/v2/none/maintenance/prepare"); err == nil {
+		t.Error("a module that the gateway has no route to was called")
 	}
 }
