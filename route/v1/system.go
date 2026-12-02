@@ -404,13 +404,9 @@ func GetSystemUtilization(ctx echo.Context) error {
 			cpuModel = "amd"
 		}
 	}
-	cpuData := make(map[string]interface{})
-	cpuData["percent"] = cpu
-	cpuData["num"] = num
-	cpuData["temperature"] = service.MyService.System().GetCPUTemperature()
-	cpuData["power"] = service.MyService.System().GetCPUPower()
-	cpuData["freq"] = service.MyService.System().GetCPUFrequency()
-	cpuData["model"] = cpuModel
+	cpuData := CPUPayload(cpu, service.MyService.System().GetCpuPercentPerCore(), num,
+		service.MyService.System().GetCPUTemperature(), service.MyService.System().GetCPUPower(),
+		service.MyService.System().GetCPUFrequency(), cpuModel)
 
 	data["cpu"] = cpuData
 	data["mem"] = service.MyService.System().GetMemInfo()
@@ -638,4 +634,13 @@ func PutUpdateChannel(ctx echo.Context) error {
 		return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: err.Error()})
 	}
 	return GetUpdateChannel(ctx)
+}
+
+// CPUPayload is the cpu block of the utilization, shared by the route and the event; per_core is left out when unknown.
+func CPUPayload(percent float64, perCore []float64, num int, temperature int, power map[string]string, freq int, model string) map[string]interface{} {
+	d := map[string]interface{}{"percent": percent, "num": num, "temperature": temperature, "power": power, "freq": freq, "model": model}
+	if len(perCore) > 0 {
+		d["per_core"] = perCore
+	}
+	return d
 }

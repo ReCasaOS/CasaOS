@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/ReCasaOS/CasaOS/model"
+	v1 "github.com/ReCasaOS/CasaOS/route/v1"
 	"github.com/ReCasaOS/CasaOS/service"
 )
 
@@ -48,13 +49,9 @@ func SendAllHardwareStatusBySocket() {
 	}
 
 	num := service.MyService.System().GetCpuCoreNum()
-	cpuData := make(map[string]interface{})
-	cpuData["percent"] = cpu
-	cpuData["num"] = num
-	cpuData["temperature"] = service.MyService.System().GetCPUTemperature()
-	cpuData["power"] = service.MyService.System().GetCPUPower()
-	cpuData["freq"] = service.MyService.System().GetCPUFrequency()
-	cpuData["model"] = cpuModel
+	cpuData := v1.CPUPayload(cpu, service.MyService.System().GetCpuPercentPerCore(), num,
+		service.MyService.System().GetCPUTemperature(), service.MyService.System().GetCPUPower(),
+		service.MyService.System().GetCPUFrequency(), cpuModel)
 
 	memInfo := service.MyService.System().GetMemInfo()
 
