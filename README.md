@@ -37,7 +37,9 @@ curl -fsSL https://github.com/ReCasaOS/CasaOS-Install/releases/latest/download/i
 
 One command for every supported system and architecture; the installer detects both at run time. Run it again to upgrade, or use the update button in the dashboard, which follows this distribution's releases (Settings > Updates can also offer the pre-releases).
 
-**Migrating from IceWhale's or alvins82's installer** works the same way, in place, without uninstalling first. The installer stops and restarts the CasaOS services while upgrading, so back up what matters. Afterwards, `cat /var/lib/casaos/fork-release` prints the distribution release installed. Do not use `get.casaos.io/update` after migrating: it installs IceWhale's frozen component bundle over this one.
+### Switching from CasaOS
+
+Already running CasaOS? Run the same command on that box: it becomes ReCasaOS in place. Nothing to uninstall, nothing to reinstall, and your apps and their data stay where they are. The installer stops and restarts the CasaOS services while switching, so back up what matters. Afterwards, `cat /var/lib/casaos/fork-release` prints the distribution release installed. Do not use `get.casaos.io/update` after switching: it installs the original, frozen component bundle over this one.
 
 Everything the installer downloads is verified against a SHA-256 digest before extraction. A box sends anonymous statistics (which release it runs, how fast it updated, what kind of hardware), on by default; `--no-telemetry` on the install line turns them off, and [what is sent](https://github.com/ReCasaOS/CasaOS-Install#anonymous-statistics) is listed property by property. If the dashboard says you are on the latest version and never offers an update, run the install command once by hand: hosts installed before CasaOS-Install v0.4.42 polled a feed older than what they ran, and re-running the installer corrects it.
 
