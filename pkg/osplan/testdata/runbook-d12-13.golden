@@ -146,10 +146,13 @@ if [ -d /sys/firmware/efi ]; then
   grep -q ' /boot/efi ' /proc/mounts || { echo "STOP: this machine starts with UEFI and the EFI system partition is not mounted on /boot/efi: GRUB would be written in the wrong place, or not at all. Mount it (see /etc/fstab), then run this block again."; exit 1; }
   [ "$(avail /boot/efi)" -ge 16384 ] || { echo "STOP: /boot/efi has less than 16 MiB free: GRUB's files are written there again. Free some room, then run this block again."; exit 1; }
 elif isinst grub-pc; then
-  devices="$(echo get grub-pc/install_devices | debconf-communicate 2> /dev/null | awk 'NR == 1 { $1 = ""; gsub(/[ ,]/, ""); print }' || true)"
+  devices="$(echo get grub-pc/install_devices | debconf-communicate 2> /dev/null | awk 'NR == 1 && $1 == 0 { $1 = ""; gsub(/[ ,]/, ""); print }' || true)"
   if [ -z "$devices" ]; then
     [ "$(echo get grub-pc/install_devices_empty | debconf-communicate 2> /dev/null | awk 'NR == 1 { print $2 }' || true)" = true ] || { echo "STOP: grub-pc has no disk to be installed on (grub-pc/install_devices is empty), and its update ends in error in block 6, where there is no terminal to ask it. Set it first: dpkg-reconfigure grub-pc   then run this block again."; exit 1; }
   fi
+  for dev in $(echo get grub-pc/install_devices | debconf-communicate 2> /dev/null | awk 'NR == 1 && $1 == 0 { $1 = ""; gsub(/,/, " "); print }' || true); do
+    case "$(lsblk -dno TYPE "$dev" 2> /dev/null || true)" in disk|part) ;; *) { echo "STOP: grub-pc is set to be installed on $dev, which is not a disk (a RAID array, a volume built on disks, or a device that is gone: grub-pc/install_devices), and GRUB cannot be written there: its update ends in error in block 6, after the point of no return. Set the disks the machine starts from: dpkg-reconfigure grub-pc   then run this block again."; exit 1; } ;; esac
+  done
 fi
 # the sources of apt are the ones the plan was made from
 srchash() {

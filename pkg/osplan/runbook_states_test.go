@@ -44,6 +44,17 @@ func TestBlock0LooksAtWhatTheHopWouldBreakOnAfterThePointOfNoReturn(t *testing.T
 			b.write("fake/pkg-grub-pc", "ii ")
 			b.write("fake/grub-empty", "false\n")
 		}, "dpkg-reconfigure grub-pc"},
+		// the image of a hosting company with a software RAID: the question names the array /boot is on
+		{"BIOS, grub-pc set on an array", func(b *shellBox) {
+			b.write("fake/pkg-grub-pc", "ii ")
+			b.write("fake/grub-devices", "/dev/disk/by-id/md-name-md2\n")
+			b.write("fake/lsblk-type", "raid0\n")
+		}, "grub-pc is set to be installed on /dev/disk/by-id/md-name-md2, which is not a disk"},
+		{"BIOS, grub-pc set on a disk and on something lsblk does not know", func(b *shellBox) {
+			b.write("fake/pkg-grub-pc", "ii ")
+			b.write("fake/grub-devices", "/dev/sda, /dev/gone\n")
+			b.write("fake/lsblk-type-gone", "\n")
+		}, "grub-pc is set to be installed on /dev/gone, which is not a disk"},
 	} {
 		b := newShellBox(t)
 		setupVerify(t, b)
@@ -65,6 +76,11 @@ func TestBlock0LooksAtWhatTheHopWouldBreakOnAfterThePointOfNoReturn(t *testing.T
 		{"BIOS, grub-pc and two disks", func(b *shellBox) {
 			b.write("fake/pkg-grub-pc", "ii ")
 			b.write("fake/grub-devices", "/dev/sda, /dev/sdb\n")
+		}},
+		{"BIOS, grub-pc set on a partition, which grub-pc offers", func(b *shellBox) {
+			b.write("fake/pkg-grub-pc", "ii ")
+			b.write("fake/grub-devices", "/dev/sda1\n")
+			b.write("fake/lsblk-type", "part\n")
 		}},
 		{"BIOS, grub-pc and no disk on purpose", func(b *shellBox) { b.write("fake/pkg-grub-pc", "ii "); b.write("fake/grub-empty", "true\n") }},
 		{"BIOS and no grub-pc (a cloud image)", func(b *shellBox) {}},

@@ -149,7 +149,10 @@ func grubPC(devices, empty string) func(*fakeProbe) {
 	return func(f *fakeProbe) {
 		f.installed(pkg("grub-pc", "2.06-3~deb11u6")+pkg("grub-pc-bin", "2.06-3~deb11u6"), bootloaderPackages...)
 		f.set(debconfDB, debconfFile(devices, empty))
-		f.set("/dev/disk/by-id/ata-QEMU_HARDDISK_QM00001", "")
+		// the name udev gives the disk is a link to the one the kernel gives it, and lsblk says that it is a whole disk
+		f.link("/dev/disk/by-id/ata-QEMU_HARDDISK_QM00001", "../../sda")
+		f.set("/dev/sda", "")
+		f.on(lsblkOf("/dev/sda:disk"), 0, argvLsblk("/dev/sda")...)
 	}
 }
 
@@ -211,7 +214,29 @@ func TestBootloader(t *testing.T) {
 			f.fail(loaderInfoPath, &fs.PathError{Op: "stat", Path: "x", Err: fs.ErrPermission})
 		}, severity: Refuse, unknown: ReasonUnreadable},
 		{name: "BIOS, grub-pc with its disk", setup: grubPC(disk, ""), severity: OK},
-		{name: "BIOS, grub-pc with two disks, both there", setup: after(grubPC(disk+", /dev/sda", ""), func(f *fakeProbe) { f.set("/dev/sda", "") }), severity: OK},
+		{name: "BIOS, grub-pc with two disks, both there", setup: grubPC(disk+", /dev/sda", ""), severity: OK},
+		// what the image of a hosting company with a software RAID leaves: the question names the array /boot is on, and grub-install
+		// ends in error on it ("diskfilter writes are not supported"), after the point of no return
+		{name: "BIOS, grub-pc set on the array /boot is on", setup: after(grubPC("/dev/disk/by-id/md-name-md2", ""), func(f *fakeProbe) {
+			f.link("/dev/disk/by-id/md-name-md2", "../../md2")
+			f.set("/dev/md2", "")
+			f.on(lsblkOf("/dev/md2:raid0", "/dev/sda2:part", "/dev/sda:disk", "/dev/sdb2:part", "/dev/sdb:disk"), 0, argvLsblk("/dev/md2")...)
+		}), severity: Refuse, data: D{"kind": "install_device_not_disk", "count": 1, "type": "raid0"}},
+		{name: "BIOS, grub-pc set on a partition, which grub-pc offers and writes to", setup: after(grubPC("/dev/sda1", ""), func(f *fakeProbe) {
+			f.set("/dev/sda1", "")
+			f.on(lsblkOf("/dev/sda1:part", "/dev/sda:disk"), 0, argvLsblk("/dev/sda1")...)
+		}), severity: OK},
+		{name: "BIOS, grub-pc with a disk and an array", setup: after(grubPC(disk+", /dev/md2", ""), func(f *fakeProbe) {
+			f.set("/dev/md2", "")
+			f.on(lsblkOf("/dev/md2:raid1", "/dev/sda2:part", "/dev/sda:disk"), 0, argvLsblk("/dev/md2")...)
+		}), severity: Refuse, data: D{"kind": "install_device_not_disk", "count": 2, "type": "raid1"}},
+		{name: "BIOS, grub-pc with a disk whose name udev made too long to ask lsblk by", setup: after(grubPC("/dev/disk/by-id/nvme-A_VERY_LONG_NAME_OF_A_DISK_THAT_GOES_PAST_THE_SIXTY_CHARACTERS_0001", ""), func(f *fakeProbe) {
+			f.link("/dev/disk/by-id/nvme-A_VERY_LONG_NAME_OF_A_DISK_THAT_GOES_PAST_THE_SIXTY_CHARACTERS_0001", "../../nvme0n1")
+			f.set("/dev/nvme0n1", "")
+			f.on(lsblkOf("/dev/nvme0n1:disk"), 0, argvLsblk("/dev/nvme0n1")...)
+		}), severity: OK},
+		{name: "BIOS, grub-pc with a disk and no lsblk to say what it is", setup: after(grubPC(disk, ""), func(f *fakeProbe) { f.onError(ErrToolMissing, argvLsblk("/dev/sda")...) }), severity: Refuse, unknown: ReasonToolMissing},
+		{name: "BIOS, grub-pc with a disk that lsblk says nothing of", setup: after(grubPC(disk, ""), func(f *fakeProbe) { f.on("", 0, argvLsblk("/dev/sda")...) }), severity: Refuse, unknown: ReasonUnexpectedOutput},
 		{name: "BIOS, grub-pc with no disk", setup: grubPC("", ""), severity: Refuse, data: D{"kind": "install_devices_empty"}},
 		{name: "BIOS, grub-pc with no disk and the question that says it is meant", setup: grubPC("", "true"), severity: OK},
 		{name: "BIOS, grub-pc with no disk and that question answered false", setup: grubPC("", "false"), severity: Refuse, data: D{"kind": "install_devices_empty"}},
