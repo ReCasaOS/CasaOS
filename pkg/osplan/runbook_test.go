@@ -473,6 +473,7 @@ var knownCommandWords = map[string]string{
 	"lsinitramfs": "the initrd can be read", "comm": "the ports that listened before and after, the units that fail, the files that dpkg left",
 	// the readiness report's refusals that bite after the point of no return (room in /boot, the disk of grub-pc), what says that dpkg did nothing, the modules built from source
 	"debconf-communicate": "the disk that grub-pc writes to (the question grub-pc/install_devices)", "dkms": "a warning when modules are built from source",
+	"lsblk": "what grub-pc is set to write to is a disk or a partition (not an array, not a volume)",
 	"cksum": "the checksum of dpkg's status file, before and after apt-get upgrade", "dpkgstate": "a function of the runbook: what says whether dpkg did anything",
 	// the state of the timers is put in place all at once: ln fails when the name is taken, and the second of two runs adopts the first one's file
 	"ln": "publishes the state of the timers under its name, and fails when another run has done it", "whereto": "a function of the runbook: where the owner goes from a stop of block 4",

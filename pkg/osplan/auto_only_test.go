@@ -126,6 +126,12 @@ func TestTheClassOfAStopIsLeftInTheFolderOfTheRunForTheDriver(t *testing.T) {
 		{"the plan is past its 24 hours", "verify", rb, func(b *shellBox) { setupVerify(t, b); b.write("fake/now", strconv.FormatInt(expires, 10)+"\n") }, "plan"},
 		{"the sources are not the plan's", "verify", rb, func(b *shellBox) { setupVerify(t, b); b.write("etc-apt/sources.list", "deb http://x bullseye main\n") }, "plan"},
 		{"grub-pc has no disk", "verify", rb, func(b *shellBox) { setupVerify(t, b); b.write("fake/pkg-grub-pc", "ii ") }, "barrier_grub"},
+		{"grub-pc set on an array", "verify", rb, func(b *shellBox) {
+			setupVerify(t, b)
+			b.write("fake/pkg-grub-pc", "ii ")
+			b.write("fake/grub-devices", "/dev/md2\n")
+			b.write("fake/lsblk-type", "raid0\n")
+		}, "barrier_grub"},
 		{"no ss", "verify", at(rb, "command -v ss ", "command -v ss-which-is-not-there "), func(b *shellBox) { setupVerify(t, b) }, "tools"},
 		{"block 3 began", "verify", rb, func(b *shellBox) { setupVerify(t, b); os.MkdirAll(filepath.Join(b.dir, "bk", "apt-orig"), 0o755) }, "integrity"},
 		{"the upgrade has begun", "verify", rb, func(b *shellBox) { setupVerify(t, b); b.write("bk/begun-upgrade", "") }, "identity"},

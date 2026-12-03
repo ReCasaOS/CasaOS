@@ -91,6 +91,9 @@ case "$cmd" in
   "get grub-pc/install_devices_empty") echo "0 $(cat "$FAKE/grub-empty" 2>/dev/null || echo false)" ;;
   *) echo "10 $cmd doesn't exist" ;;
 esac`)
+	// lsblk -dno TYPE <device>: a whole disk, until a test says otherwise for every device (lsblk-type) or for one (lsblk-type-<its name>)
+	Fake(t, dir, "lsblk", `for dev; do :; done
+cat "$FAKE/lsblk-type-${dev##*/}" 2>/dev/null || cat "$FAKE/lsblk-type" 2>/dev/null || echo disk`)
 	// sshd -t and sshd -T need /run/sshd, which only a running ssh.service makes: without it -t fails (255) and -T says so and prints nothing
 	Fake(t, dir, "sshd", "echo \"sshd $*\" >> \"$FAKE/calls.log\"\nif [ ! -d ./run-sshd ]; then echo 'Missing privilege separation directory: /run/sshd' >&2; [ \"$1\" = -t ] && exit 255; exit 0; fi\ncase \"$1\" in -t) exit $(cat \"$FAKE/sshd-t.rc\" 2>/dev/null || echo 0);; -T) cat \"$FAKE/sshd-T.txt\" 2>/dev/null || true;; esac")
 	Fake(t, dir, "dpkg", `echo "dpkg $*" >> "$FAKE/calls.log"

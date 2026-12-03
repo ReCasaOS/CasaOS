@@ -92,6 +92,7 @@ var stopClasses = []stopClass{
 	{"lsinitramfs cannot open", osrun.ClassBarrierInitrd},
 	{"grub.cfg does not name", osrun.ClassBarrierGrub},
 	{"grub-pc has no disk", osrun.ClassBarrierGrub},
+	{"grub-pc is set to be installed on", osrun.ClassBarrierGrub},
 	{"this machine starts with UEFI", osrun.ClassBarrierGrub},
 	{"sshd does not accept", osrun.ClassBarrierSSHD},
 	{"the settings of sshd", osrun.ClassBarrierSSHD},

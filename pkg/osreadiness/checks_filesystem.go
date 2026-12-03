@@ -218,8 +218,8 @@ func checkESP(ctx context.Context, p Probe, refuse func(kind, title, detail stri
 }
 
 // checkInstallDevices: the grub-pc of a BIOS machine writes GRUB to the disks the debconf question
-// grub-pc/install_devices names, and ends in error, without a terminal, when it names none or one
-// that is gone. A machine that says on purpose that it installs it nowhere is let go.
+// grub-pc/install_devices names, and ends in error, without a terminal, when it names none, one
+// that is gone, or one that is not a disk (an array, a volume). A machine that says on purpose that it installs it nowhere is let go.
 func checkInstallDevices(ctx context.Context, p Probe, refuse func(kind, title, detail string, extra D) Result) Result {
 	data, err := p.ReadFile(ctx, debconfDB)
 	if err != nil {
@@ -250,6 +250,33 @@ func checkInstallDevices(ctx context.Context, p Probe, refuse func(kind, title, 
 				"A disk named for GRUB is not one of this machine's disks any more: the update of GRUB would end in error. Set the disks again (dpkg-reconfigure grub-pc).", D{"count": len(devices)})
 		case err != nil:
 			return unknown(err)
+		}
+		// grub-install writes to a disk, or to a partition (grub-pc offers both): on an array (what the image of a
+		// hosting company with a software RAID names), a volume of LVM and the like it ends in error
+		// ("diskfilter writes are not supported").
+		// lsblk is asked by the name the kernel gives the device: the one udev gives it can be too long to ask by.
+		kernel := device
+		if info, err := p.Lstat(ctx, device); err != nil {
+			return unknown(err)
+		} else if info.IsSymlink() {
+			target, err := p.Readlink(ctx, device)
+			if err != nil {
+				return unknown(err)
+			}
+			if kernel = target; !strings.HasPrefix(target, "/") {
+				kernel = path.Join(path.Dir(device), target)
+			}
+		}
+		if !validDevice(kernel) {
+			return unknownFor(errUnexpectedOutput)
+		}
+		chain, err := blockChain(ctx, p, kernel)
+		if err != nil {
+			return unknownFor(err)
+		}
+		if kind := chain[0].Type; kind != "disk" && kind != "part" {
+			return refuse("install_device_not_disk", "GRUB is set to be installed on something that is not a disk",
+				"The package grub-pc is set to write GRUB to something that is not a disk (grub-pc/install_devices): a RAID array, or a volume built on disks. GRUB cannot be written there: its update would end in error, after the point of no return. Set the disks the machine starts from (dpkg-reconfigure grub-pc).", D{"count": len(devices), "type": kind})
 		}
 	}
 	return pass()

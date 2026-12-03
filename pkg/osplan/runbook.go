@@ -752,10 +752,14 @@ func bootChecks() string {
 		`  grep -q ' /boot/efi ' /proc/mounts || `+stop("this machine starts with UEFI and the EFI system partition is not mounted on /boot/efi: GRUB would be written in the wrong place, or not at all. Mount it (see /etc/fstab), then run this block again."),
 		`  [ "$(avail /boot/efi)" -ge 16384 ] || `+stop("/boot/efi has less than 16 MiB free: GRUB's files are written there again. Free some room, then run this block again."),
 		`elif isinst grub-pc; then`,
-		`  devices="$(echo get grub-pc/install_devices | debconf-communicate 2> /dev/null | awk 'NR == 1 { $1 = ""; gsub(/[ ,]/, ""); print }' || true)"`,
+		`  devices="$(echo get grub-pc/install_devices | debconf-communicate 2> /dev/null | awk 'NR == 1 && $1 == 0 { $1 = ""; gsub(/[ ,]/, ""); print }' || true)"`,
 		`  if [ -z "$devices" ]; then`,
 		`    [ "$(echo get grub-pc/install_devices_empty | debconf-communicate 2> /dev/null | awk 'NR == 1 { print $2 }' || true)" = true ] || `+stop("grub-pc has no disk to be installed on (grub-pc/install_devices is empty), and its update ends in error in block 6, where there is no terminal to ask it. Set it first: dpkg-reconfigure grub-pc   then run this block again."),
 		`  fi`,
+		// grub-install writes to a disk or to a partition: on an array (what the image of a hosting company with a software RAID names) or a volume it ends in error
+		`  for dev in $(echo get grub-pc/install_devices | debconf-communicate 2> /dev/null | awk 'NR == 1 && $1 == 0 { $1 = ""; gsub(/,/, " "); print }' || true); do`,
+		`    case "$(lsblk -dno TYPE "$dev" 2> /dev/null || true)" in disk|part) ;; *) `+stop("grub-pc is set to be installed on $dev, which is not a disk (a RAID array, a volume built on disks, or a device that is gone: grub-pc/install_devices), and GRUB cannot be written there: its update ends in error in block 6, after the point of no return. Set the disks the machine starts from: dpkg-reconfigure grub-pc   then run this block again.")+` ;; esac`,
+		`  done`,
 		`fi`,
 	)
 }
