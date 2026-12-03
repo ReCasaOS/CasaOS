@@ -1,0 +1,15 @@
+# The GitHub Actions of the workflows are pinned by commit: a grouped pull request once a week
+# moves them to their latest release. The fixes of security alerts come as pull requests of their
+# own (Dependabot security updates, on in the repository's settings).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: ci
