@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -1502,9 +1503,14 @@ var aptBlocks = []blockSpec{
 				byHand := "  echo " + shQ("To put Docker's source back by hand, when it is published: "+dockerByHand(c)) + "\n"
 				b.WriteString(c.dockerAnswers(byHand))
 			}
+			for _, pa := range c.plan.Paused {
+				if tailscaleFile(pa) {
+					b.WriteString(tailscaleBack(c, pa))
+				}
+			}
 			var left []string
 			for _, pa := range c.plan.Paused {
-				if !pa.Docker {
+				if !pa.Docker && !tailscaleFile(pa) {
 					if pa.Line == 0 {
 						left = append(left, pa.File+" ("+strings.Join(pa.Hosts, " ")+")")
 					} else {
@@ -1535,6 +1541,41 @@ var aptBlocks = []blockSpec{
 // if there are any, and then the address of download.docker.com (with a user if it has one), nothing more. The plan flagged the
 // line by the host of its address; this is the same decision, said on the text of the line, and the line is also named by its number.
 const pausedDockerLine = `^# casaos-paused: deb(-src)?[ \t]+(\[[^[]*\][ \t]+)?https?:\/\/([^\/@ \t]*@)?download\.docker\.com[\/:]`
+
+// tailscaleFile says whether what the hop put aside is a file of Tailscale's own package source and of nothing else. The installer of ReCasaOS writes one
+// (tailscale.list), so block 8 puts it back as it does Docker's. A line of Tailscale's in sources.list stays paused.
+func tailscaleFile(pa Paused) bool {
+	// http and https are two hosts of the plan, and one vendor
+	other := func(h string) bool { return osreadiness.SourceHost(h) != osreadiness.TailscaleHost }
+	return !pa.Docker && pa.Line == 0 && len(pa.Hosts) > 0 && !slices.ContainsFunc(pa.Hosts, other)
+}
+
+// tailscaleBack is the lines of block 8 that put a file of Tailscale's source back for the new release, when Tailscale publishes it. Tailscale is optional
+// (the Fleet through a relay): when it cannot be asked the file stays paused, the commands by hand are printed, and the block goes on.
+func tailscaleBack(c *rbCtx, pa Paused) string {
+	f := "/etc/apt/sources.list.d/" + pa.File
+	sed := fmt.Sprintf(`sed -i "s/ %s / %s /" %s`, c.hop.From, c.hop.To, f)
+	if strings.HasSuffix(pa.File, ".sources") {
+		// the codename is the last word of a Suites line, with no space after it
+		sed = fmt.Sprintf(`sed -i -E "s/ %s( |$)/ %s\1/" %s`, c.hop.From, c.hop.To, f)
+	}
+	var b strings.Builder
+	b.WriteString("# Tailscale's source goes back, for " + c.hop.To + ", when Tailscale publishes it. Tailscale is optional: when it cannot be asked, its source stays paused and the block goes on.\n")
+	fmt.Fprintf(&b, "f=\"$APT_ETC/sources.list.d/%s\"\n", pa.File)
+	b.WriteString("if [ -e \"$f.casaos-paused\" ]; then\n")
+	// as Docker's, the new file is made from the paused one, and the paused one is removed last. Unlike Docker's, every step is in the condition: a file that
+	// cannot be written does not end the block either
+	b.WriteString("if command -v curl > /dev/null 2>&1 && curl -fsI --connect-timeout 10 --max-time 30 -o /dev/null https://" + osreadiness.TailscaleHost + "/stable/" + strings.ToLower(c.hop.Distro) + "/dists/" + c.hop.To + "/InRelease \\\n")
+	b.WriteString("  && ( umask 022; awk '/^[ \\t]*#/ { print; next } { for (i = 1; i <= NF; i++) if ($i == \"" + c.hop.From + "\") $i = \"" + c.hop.To + "\"; print }' \"$f.casaos-paused\" > \"$f.casaos-new\" ) \\\n")
+	b.WriteString("  && mv -f \"$f.casaos-new\" \"$f\"; then\n")
+	b.WriteString("  rm -f \"$f.casaos-paused\" || true\n")
+	b.WriteString("else\n")
+	b.WriteString("  rm -f \"$f.casaos-new\" || true\n")
+	// printf, not echo: the echo of dash would make a byte of the \1 of the sed
+	b.WriteString("  printf '%s\\n' " + shQ("Tailscale's source stays paused (its repository for "+c.hop.To+" did not answer, curl is not installed, or the file could not be written). To put it back by hand: mv "+f+".casaos-paused "+f+"   then:   "+sed+"   then:   apt-get update") + "\n")
+	b.WriteString("fi\nfi\n")
+	return b.String()
+}
 
 // dockerByHand is the plain commands that put Docker's paused source back by hand, for the lines of block 8 that stop, or that leave it paused: the file that
 // the hop put aside is moved back and its codename changed, a line of sources.list has its mark taken off and its codename changed. The names are the plan's
