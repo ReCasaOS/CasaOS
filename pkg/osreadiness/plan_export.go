@@ -27,6 +27,9 @@ const (
 // DockerHost is the host of Docker's own package source, and only that host.
 const DockerHost = dockerHost
 
+// TailscaleHost is the host of Tailscale's own package source, and only that host.
+const TailscaleHost = tailscaleHost
+
 // SourceFile is a file apt reads its sources from, as the report finds it: Name is "sources.list" or the name of a
 // file of sources.list.d. A file that is there and cannot be read (too large, no right to it) has Err, and no content.
 type SourceFile struct {

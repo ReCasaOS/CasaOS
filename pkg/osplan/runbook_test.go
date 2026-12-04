@@ -1182,6 +1182,76 @@ func TestTheDockerSourceIsPutBackForTheNewRelease(t *testing.T) {
 	}
 }
 
+// Tailscale's source is written by the installer of ReCasaOS in a file of its own: block 8 puts that file back for the new release when Tailscale publishes it, and
+// leaves it paused, with the commands by hand, when it cannot be asked. Tailscale is optional: no answer stops the block. A line of Tailscale's in sources.list and
+// a file that has another vendor's address too stay paused.
+func TestTheTailscaleSourceIsPutBackForTheNewRelease(t *testing.T) {
+	p := *realPlan(t)
+	p.Paused = append(slices.Clone(p.Paused),
+		Paused{File: "tailscale.list", Hosts: []string{"https://pkgs.tailscale.com"}},
+		Paused{File: "sources.list", Line: 3, Hosts: []string{"https://pkgs.tailscale.com"}},
+		Paused{File: "mixed.list", Hosts: []string{"https://pkgs.tailscale.com", "https://vendor.example.com"}},
+		Paused{File: "tailscale.sources", Hosts: []string{"https://pkgs.tailscale.com"}})
+	rb, err := BuildRunbook(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := blockOf(t, rb.Text, "after")
+	fragment := between(t, code, "# Tailscale's source goes back", "\nfi\nfi\n")
+	if !strings.Contains(fragment, "https://pkgs.tailscale.com/stable/debian/dists/bookworm/InRelease") {
+		t.Errorf("the address that is asked is not Tailscale's for the new release: %s", fragment)
+	}
+	if !strings.Contains(code, "These sources stay paused: line 3 of sources.list (https://pkgs.tailscale.com); mixed.list (https://pkgs.tailscale.com https://vendor.example.com)") || strings.Contains(code, "tailscale.list (") {
+		t.Errorf("the sources that stay paused are not the line and the mixed file alone: %s", code)
+	}
+	// the two schemes of Tailscale's host are one vendor, as the report says them; a .sources file is told by hand with a sed of its own, that printf prints as it is
+	if !tailscaleFile(Paused{File: "tailscale.list", Hosts: []string{"http://pkgs.tailscale.com", "https://pkgs.tailscale.com"}}) || tailscaleFile(Paused{File: "x.list"}) {
+		t.Error("a file of Tailscale's two schemes is not Tailscale's, or a file of no host is")
+	}
+	if !strings.Contains(code, `sed -i -E "s/ bullseye( |$)/ bookworm\1/" /etc/apt/sources.list.d/tailscale.sources`) || strings.Count(code, `printf '%s\n' 'Tailscale'\''s source stays paused`) != 2 {
+		t.Errorf("the .sources file is not told by hand with its own sed, through printf: %s", code)
+	}
+	const paused = "# Tailscale\ndeb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/debian bullseye main\n"
+	for _, tc := range []struct {
+		name, env string
+		back      bool
+	}{
+		{"published", "", true},
+		{"not published", "FAKE_CURL_EXIT=22; export FAKE_CURL_EXIT", false},
+		{"no network", "FAKE_CURL_EXIT=6; export FAKE_CURL_EXIT", false},
+		// no curl: the shell is told that it finds none
+		{"no curl", "command() { return 1; }", false},
+	} {
+		dir := t.TempDir()
+		list := filepath.Join(dir, "etc", "sources.list.d", "tailscale.list")
+		os.MkdirAll(filepath.Dir(list), 0o755)
+		os.MkdirAll(filepath.Join(dir, "bin"), 0o755)
+		os.WriteFile(filepath.Join(dir, "bin", "curl"), []byte("#!/bin/sh\nexit ${FAKE_CURL_EXIT:-0}\n"), 0o755)
+		os.WriteFile(list+".casaos-paused", []byte(paused), 0o644)
+		script := "set -eu\nPATH=\"$PWD/bin:$PATH\"; export PATH\nAPT_ETC=./etc\n" + tc.env + "\n" + fragment
+		out, exit := runSh(t, dir, script)
+		if exit != 0 {
+			t.Fatalf("%s: exit %d: %s", tc.name, exit, out)
+		}
+		got, _ := os.ReadFile(list)
+		_, errPaused := os.Stat(list + ".casaos-paused")
+		if tc.back {
+			if string(got) != strings.Replace(paused, "bullseye", "bookworm", 1) || errPaused == nil {
+				t.Errorf("%s: tailscale.list = %q, the paused file is left: %v", tc.name, got, errPaused == nil)
+			}
+			// the block again changes nothing
+			if out, exit = runSh(t, dir, script); exit != 0 || out != "" {
+				t.Errorf("%s: the run again: exit %d: %s", tc.name, exit, out)
+			}
+			continue
+		}
+		byHand := "mv /etc/apt/sources.list.d/tailscale.list.casaos-paused /etc/apt/sources.list.d/tailscale.list   then:   sed -i \"s/ bullseye / bookworm /\" /etc/apt/sources.list.d/tailscale.list   then:   apt-get update"
+		if got != nil || errPaused != nil || !strings.Contains(out, "Tailscale's source stays paused") || !strings.Contains(out, byHand) {
+			t.Errorf("%s: tailscale.list = %q, the paused file: %v, said: %s", tc.name, got, errPaused, out)
+		}
+	}
+}
+
 // Only the lines of sources.list that the plan said are Docker's are put back, by their number and by what they are: a line of
 // a third party that has the name of Docker's host in its path or in its comment is not, and neither is a line that looks like
 // Docker's and that the plan did not say.

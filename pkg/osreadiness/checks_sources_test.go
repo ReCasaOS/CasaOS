@@ -44,7 +44,8 @@ func mirrorStanza(backports string) func(*fakeProbe) {
 
 const (
 	dockerLine    = "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian bullseye stable"
-	tailscaleLine = "deb [signed-by=/usr/share/keyrings/tailscale.gpg] https://pkgs.tailscale.com/stable/debian bullseye main"
+	vendorLine    = "deb [signed-by=/usr/share/keyrings/vendor.gpg] https://pkgs.example.net/stable/debian bullseye main"
+	tailscaleLine = "deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/debian bullseye main"
 )
 
 func TestSourcesCDROM(t *testing.T) {
@@ -177,13 +178,21 @@ func TestSourcesThirdParty(t *testing.T) {
 			data: D{"files": []string{"docker.list", "docker.sources"}, "docker_files": []string{"docker.list", "docker.sources"}}},
 		{name: "Docker's, with its host in capitals and a port", setup: sourcesFile("docker.list", "deb https://Download.Docker.com:443/linux/debian bullseye stable"), severity: Info,
 			data: D{"hosts": []string{"download.docker.com"}, "docker_files": []string{"docker.list"}}},
-		{name: "another has no action either", setup: sourcesFile("tailscale.list", tailscaleLine), severity: Warn, action: ActionNone, title: "Some software comes from other sources than Debian or Ubuntu"},
-		{name: "Docker's, and another: the other is what is warned of", setup: after(sourcesFile("docker.list", dockerLine), sourcesFile("tailscale.list", tailscaleLine)), severity: Warn,
-			data: D{"files": []string{"docker.list", "tailscale.list"}, "hosts": []string{"download.docker.com", "pkgs.tailscale.com"}, "docker_files": []string{"docker.list"}, "other_files": []string{"tailscale.list"}}},
-		{name: "another, not Docker's", setup: sourcesFile("tailscale.list", tailscaleLine), severity: Warn, data: D{"files": []string{"tailscale.list"}, "other_files": []string{"tailscale.list"}}},
-		{name: "a file that has Docker's line and another's is another's too", setup: sourcesFile("vendors.list", dockerLine, tailscaleLine), severity: Warn,
-			data: D{"files": []string{"vendors.list"}, "hosts": []string{"download.docker.com", "pkgs.tailscale.com"}, "docker_files": []string{"vendors.list"}, "other_files": []string{"vendors.list"}}},
-		{name: "a stanza that has Docker's address and another's is another's too", setup: sourcesFile("vendors.sources", "Types: deb", "URIs: https://download.docker.com/linux/debian https://pkgs.tailscale.com/stable/debian", "Suites: bullseye", "Components: stable"), severity: Warn,
+		// Tailscale's source is written by the installer of ReCasaOS, in a file of its own, and the upgrade puts that file back too
+		{name: "Docker's and Tailscale's are a note", setup: after(sourcesFile("docker.list", dockerLine), sourcesFile("tailscale.list", tailscaleLine)), severity: Info, title: "The package sources of Docker and Tailscale are put back after the upgrade",
+			data: D{"files": []string{"docker.list", "tailscale.list"}, "hosts": []string{"download.docker.com", "pkgs.tailscale.com"}, "docker_files": []string{"docker.list"}, "tailscale_files": []string{"tailscale.list"}}, action: ActionNone},
+		{name: "Tailscale's alone is a note", setup: sourcesFile("tailscale.list", tailscaleLine), severity: Info, title: "Tailscale's package source is put back after the upgrade", data: D{"files": []string{"tailscale.list"}, "tailscale_files": []string{"tailscale.list"}}, action: ActionNone},
+		{name: "Tailscale's, and another: the other is what is warned of", setup: after(sourcesFile("tailscale.list", tailscaleLine), sourcesFile("vendor.list", vendorLine)), severity: Warn, data: D{"tailscale_files": []string{"tailscale.list"}, "other_files": []string{"vendor.list"}}},
+		{name: "a file that has Docker's line and Tailscale's is put back by nobody", setup: sourcesFile("ours.list", dockerLine, tailscaleLine), severity: Warn, data: D{"files": []string{"ours.list"}, "other_files": []string{"ours.list"}}},
+		{name: "a line of Tailscale's in sources.list stays paused", setup: sourcesList("deb http://deb.debian.org/debian bullseye main", tailscaleLine), severity: Warn, data: D{"files": []string{"sources.list"}, "other_files": []string{"sources.list"}}},
+		{name: "an address that only looks like Tailscale's is another's", setup: sourcesFile("tailscale.list", "deb https://pkgs.tailscale.com.example.net/stable/debian bullseye main"), severity: Warn, data: D{"other_files": []string{"tailscale.list"}}},
+		{name: "another has no action either", setup: sourcesFile("vendor.list", vendorLine), severity: Warn, action: ActionNone, title: "Some software comes from other sources than Debian or Ubuntu"},
+		{name: "Docker's, and another: the other is what is warned of", setup: after(sourcesFile("docker.list", dockerLine), sourcesFile("vendor.list", vendorLine)), severity: Warn,
+			data: D{"files": []string{"docker.list", "vendor.list"}, "hosts": []string{"download.docker.com", "pkgs.example.net"}, "docker_files": []string{"docker.list"}, "other_files": []string{"vendor.list"}}},
+		{name: "another, not Docker's", setup: sourcesFile("vendor.list", vendorLine), severity: Warn, data: D{"files": []string{"vendor.list"}, "other_files": []string{"vendor.list"}}},
+		{name: "a file that has Docker's line and another's is another's too", setup: sourcesFile("vendors.list", dockerLine, vendorLine), severity: Warn,
+			data: D{"files": []string{"vendors.list"}, "hosts": []string{"download.docker.com", "pkgs.example.net"}, "docker_files": []string{"vendors.list"}, "other_files": []string{"vendors.list"}}},
+		{name: "a stanza that has Docker's address and another's is another's too", setup: sourcesFile("vendors.sources", "Types: deb", "URIs: https://download.docker.com/linux/debian https://pkgs.example.net/stable/debian", "Suites: bullseye", "Components: stable"), severity: Warn,
 			data: D{"files": []string{"vendors.sources"}, "docker_files": []string{"vendors.sources"}, "other_files": []string{"vendors.sources"}}},
 		{name: "a source that has no host is another's, and Docker's is not all there is", setup: after(sourcesFile("docker.list", dockerLine), sourcesFile("odd.list", "deb foo:bar bullseye main")), severity: Warn,
 			data: D{"files": []string{"docker.list", "odd.list"}, "docker_files": []string{"docker.list"}, "other_files": []string{"odd.list"}}},
@@ -203,7 +212,7 @@ func TestSourcesThirdParty(t *testing.T) {
 		{name: "a file that cannot be understood may hide a source that is not Debian's", setup: sourcesList("rubbish"), severity: Refuse, unknown: ReasonUnreadable},
 		// what cannot be read is sources_format's to refuse: Docker's, on what could be read, is still a note
 		{name: "Docker's is said whatever else cannot be read", setup: after(sourcesList("rubbish"), sourcesFile("docker.list", dockerLine)), severity: Info, data: D{"files": []string{"docker.list"}}},
-		{name: "another is said whatever else cannot be read", setup: after(sourcesList("rubbish"), sourcesFile("tailscale.list", tailscaleLine)), severity: Warn, data: D{"files": []string{"tailscale.list"}, "other_files": []string{"tailscale.list"}}},
+		{name: "another is said whatever else cannot be read", setup: after(sourcesList("rubbish"), sourcesFile("vendor.list", vendorLine)), severity: Warn, data: D{"files": []string{"vendor.list"}, "other_files": []string{"vendor.list"}}},
 		{name: "Ubuntu's own", setup: after(ubuntu2204, sourcesList("deb http://archive.ubuntu.com/ubuntu jammy main", "deb http://security.ubuntu.com/ubuntu jammy-security main"), sourcesFile("esm.list", "deb https://esm.ubuntu.com/infra/ubuntu jammy-infra-security main")), severity: OK},
 		{name: "a disc is not a third party", setup: sourcesList("deb cdrom:[x]/ bullseye main"), severity: OK},
 		{name: "a third party that is commented out", setup: sourcesFile("docker.list", "# "+dockerLine), severity: OK},
@@ -229,8 +238,9 @@ func TestTheDataOfThirdPartiesIsTheKeysThatApplyToTheCase(t *testing.T) {
 		keys     []string
 	}{
 		"Docker's alone":                        {sourcesFile("docker.list", dockerLine), Info, []string{"docker_files", "files", "hosts"}},
-		"another alone":                         {sourcesFile("tailscale.list", tailscaleLine), Warn, []string{"files", "hosts", "other_files"}},
-		"Docker's and another":                  {after(sourcesFile("docker.list", dockerLine), sourcesFile("tailscale.list", tailscaleLine)), Warn, []string{"docker_files", "files", "hosts", "other_files"}},
+		"Docker's and Tailscale's":              {after(sourcesFile("docker.list", dockerLine), sourcesFile("tailscale.list", tailscaleLine)), Info, []string{"docker_files", "files", "hosts", "tailscale_files"}},
+		"another alone":                         {sourcesFile("vendor.list", vendorLine), Warn, []string{"files", "hosts", "other_files"}},
+		"Docker's and another":                  {after(sourcesFile("docker.list", dockerLine), sourcesFile("vendor.list", vendorLine)), Warn, []string{"docker_files", "files", "hosts", "other_files"}},
 		"another that has no host":              {sourcesFile("odd.list", "deb foo:bar bullseye main"), Warn, []string{"files", "other_files"}},
 		"a mirror that apt has no Release of":   {sourcesFile("mirror.list", "deb http://mirror.example.edu/debian bullseye main"), Warn, []string{"files", "hosts", "other_files"}},
 		"Docker's and another that has no host": {after(sourcesFile("docker.list", dockerLine), sourcesFile("odd.list", "deb foo:bar bullseye main")), Warn, []string{"docker_files", "files", "hosts", "other_files"}},
@@ -305,12 +315,12 @@ func TestTheTextSaysDockersSourceAsANoteAndAnotherAsAWarning(t *testing.T) {
 		t.Errorf("Docker's source alone is warned of:\n%s", text)
 	}
 
-	sourcesFile("tailscale.list", tailscaleLine)(f)
+	sourcesFile("vendor.list", vendorLine)(f)
 	text = Text(Run(context.Background(), f, Options{}))
 	for _, want := range []string{
 		"Result: Ready, with things to look at.\n",
 		"WARNINGS\n[sources_third_party] Some software comes from other sources than Debian or Ubuntu\n",
-		"    other_files: tailscale.list\n",
+		"    other_files: vendor.list\n",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the text has no %q:\n%s", want, text)

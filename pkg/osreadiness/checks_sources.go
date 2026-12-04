@@ -122,6 +122,10 @@ func checkSourcesFormat(ctx context.Context, p Probe) Result {
 // puts aside and writes again for the new release. An address that merely looks like it is not Docker's.
 const dockerHost = "download.docker.com"
 
+// tailscaleHost is the host of Tailscale's own package source, which the installer of ReCasaOS writes in a file of its own
+// (tailscale.list): the upgrade puts that file aside and back too. A line of it in sources.list is not put back.
+const tailscaleHost = "pkgs.tailscale.com"
+
 func checkSourcesThirdParty(ctx context.Context, p Probe) Result {
 	set, err := sourcesOf(ctx, p)
 	if err != nil {
@@ -129,6 +133,7 @@ func checkSourcesThirdParty(ctx context.Context, p Probe) Result {
 	}
 	other := func(e sourceEntry) bool { return !e.distro() && !e.local() }
 	docker := func(e sourceEntry) bool { return other(e) && e.host() == dockerHost }
+	tailscale := func(e sourceEntry) bool { return other(e) && e.host() == tailscaleHost && e.File != "sources.list" }
 	files := filesOf(set.Entries, other)
 	if len(files) == 0 {
 		return unlessUnreadable(set, pass())
@@ -143,12 +148,33 @@ func checkSourcesThirdParty(ctx context.Context, p Probe) Result {
 	if len(hosts) > 0 {
 		data["hosts"] = sortedKeys(hosts)
 	}
-	if dockers := filesOf(set.Entries, docker); len(dockers) > 0 {
+	dockers := filesOf(set.Entries, docker)
+	if len(dockers) > 0 {
 		data["docker_files"] = dockers
 	}
 	// Docker's source is on every machine of ReCasaOS, and the upgrade rewrites it for the new release: when it is all there
 	// is, there is nothing to look at. A file that has Docker's line and another vendor's is another's too.
-	others := filesOf(set.Entries, func(e sourceEntry) bool { return other(e) && !docker(e) })
+	others := filesOf(set.Entries, func(e sourceEntry) bool { return other(e) && !docker(e) && !tailscale(e) })
+	tailscales := filesOf(set.Entries, tailscale)
+	if len(tailscales) > 0 {
+		data["tailscale_files"] = tailscales
+	}
+	// a file that has Docker's line and Tailscale's is neither's own file: the upgrade leaves it paused
+	for _, f := range tailscales {
+		if slices.Contains(dockers, f) && !slices.Contains(others, f) {
+			others = append(others, f)
+		}
+	}
+	slices.Sort(others)
+	if len(others) == 0 && len(tailscales) > 0 {
+		title := "Tailscale's package source is put back after the upgrade"
+		detail := "It is put aside for the upgrade and rewritten for the new release afterwards. Nothing to do."
+		if len(dockers) > 0 {
+			title = "The package sources of Docker and Tailscale are put back after the upgrade"
+			detail = "They are put aside for the upgrade and rewritten for the new release afterwards. Nothing to do."
+		}
+		return Result{Severity: Info, Title: title, Detail: detail, Data: data, Action: ActionNone}
+	}
 	if len(others) == 0 {
 		// no action fits: checking again never makes it go
 		return Result{
@@ -160,7 +186,7 @@ func checkSourcesThirdParty(ctx context.Context, p Probe) Result {
 	data["other_files"] = others
 	return Result{
 		Severity: Warn, Title: "Some software comes from other sources than Debian or Ubuntu",
-		Detail: "These sources are paused for the upgrade, since the next release may not exist on them. Docker's is put back, for the new release, after it. The others stay paused until you turn them on.",
+		Detail: "These sources are paused for the upgrade, since the next release may not exist on them. Docker's is put back, for the new release, after it, and so is Tailscale's when it is in a file of its own. The others stay paused until you turn them on.",
 		// no action fits: checking again never makes them go; the others stay paused until the owner turns them on
 		Data: data, Action: ActionNone,
 	}
