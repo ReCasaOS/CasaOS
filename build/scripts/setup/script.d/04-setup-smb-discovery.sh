@@ -15,6 +15,17 @@ warning() {
     echo "CasaOS SMB discovery: $1" >&2
 }
 
+# the Samba unit: smbd on Debian and Ubuntu, smb on Rocky Linux and AlmaLinux
+samba_unit() {
+    if systemctl list-unit-files smbd.service >/dev/null 2>&1; then
+        echo smbd
+    elif systemctl list-unit-files smb.service >/dev/null 2>&1; then
+        echo smb
+    else
+        echo smbd
+    fi
+}
+
 ensure_discovery_config() {
     if [[ ! -e "${DISCOVERY_CONFIG_PATH}" && -f "${DISCOVERY_CONFIG_SAMPLE}" ]]; then
         cp -p "${DISCOVERY_CONFIG_SAMPLE}" "${DISCOVERY_CONFIG_PATH}" || \
@@ -60,8 +71,10 @@ ensure_samba_mdns() {
 
     rm -f "${backup_path}"
 
-    if systemctl is-active --quiet smbd 2>/dev/null; then
-        systemctl restart smbd >/dev/null 2>&1 || warning "could not restart smbd after enabling mDNS"
+    local unit
+    unit=$(samba_unit)
+    if systemctl is-active --quiet "${unit}" 2>/dev/null; then
+        systemctl restart "${unit}" >/dev/null 2>&1 || warning "could not restart ${unit} after enabling mDNS"
     fi
 }
 
@@ -88,11 +101,13 @@ enable_wsdd() {
         return 0
     }
 
-    if systemctl is-active --quiet smbd 2>/dev/null; then
+    local unit
+    unit=$(samba_unit)
+    if systemctl is-active --quiet "${unit}" 2>/dev/null; then
         systemctl start "${DISCOVERY_SERVICE}" >/dev/null 2>&1 || \
             warning "could not start ${DISCOVERY_SERVICE}"
     else
-        warning "smbd is not active; ${DISCOVERY_SERVICE} will start with smbd"
+        warning "${unit} is not active; ${DISCOVERY_SERVICE} will start with ${unit}"
     fi
 }
 

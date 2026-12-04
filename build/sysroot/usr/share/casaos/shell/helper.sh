@@ -157,9 +157,20 @@ AutoRemoveUnuseDir() {
   done
 }
 
+# the Samba unit: smbd on Debian and Ubuntu, smb on Rocky Linux and AlmaLinux
+SambaUnit() {
+  if systemctl list-unit-files smbd.service >/dev/null 2>&1; then
+    echo smbd
+  elif systemctl list-unit-files smb.service >/dev/null 2>&1; then
+    echo smb
+  else
+    echo smbd
+  fi
+}
+
 #重载samba服务
 ReloadSamba() {
-  /etc/init.d/smbd reload
+  $sudo_cmd systemctl reload "$(SambaUnit)"
 }
 
 # $1=sda1
@@ -333,7 +344,7 @@ GetDeviceTree(){
 
 # restart samba service
 RestartSMBD(){
-  $sudo_cmd systemctl restart smbd
+  $sudo_cmd systemctl restart "$(SambaUnit)"
 }
 
 # edit user password $1:username
