@@ -716,3 +716,10 @@ func TestTheFactsOfABoxThatAnswersNothingAreAllUnknown(t *testing.T) {
 		t.Errorf("an empty box has answers: %+v", got)
 	}
 }
+
+// The toolkit job is a transient unit of the core as the Docker update is.
+func TestTheTransientUnitsNameTheToolkitJob(t *testing.T) {
+	if slices.Contains(transientUnits, "casaos-docker-update.service") && !slices.Contains(transientUnits, "casaos-nvidia-toolkit.service") {
+		t.Errorf("transientUnits names the Docker update and not the toolkit job: %v", transientUnits)
+	}
+}

@@ -514,3 +514,10 @@ func TestNvidiaToolkitIsTheSameThroughTheService(t *testing.T) {
 		t.Errorf("status = %#v", got)
 	}
 }
+
+// The toolkit job is maintenance as the Docker update is: every job of the box waits for both.
+func TestTheMaintenanceUnitsNameTheToolkitJob(t *testing.T) {
+	if slices.Contains(systemMaintenanceUnits, systemDockerUpdateUnit) && !slices.Contains(systemMaintenanceUnits, nvidiatoolkit.Unit) {
+		t.Errorf("systemMaintenanceUnits names the Docker update and not the toolkit job: %v", systemMaintenanceUnits)
+	}
+}

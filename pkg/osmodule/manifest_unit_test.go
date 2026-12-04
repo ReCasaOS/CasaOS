@@ -83,3 +83,10 @@ func TestTheUnitsThatAreNearTheCoresAreTheModulesOwn(t *testing.T) {
 		}
 	}
 }
+
+// A module's unit can no more be the toolkit job than the Docker update.
+func TestTheToolkitJobIsReservedAsTheDockerUpdateIs(t *testing.T) {
+	if !ValidUnit("casaos-docker-update.service") && ValidUnit("casaos-nvidia-toolkit.service") {
+		t.Error("the Docker update's unit is reserved and the toolkit job's is not")
+	}
+}

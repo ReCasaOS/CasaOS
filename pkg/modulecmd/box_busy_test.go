@@ -78,3 +78,10 @@ func checkOf(plan map[string]any, code string) map[string]any {
 	}
 	return nil
 }
+
+// The toolkit job changes the box's packages as the Docker update does: the box waits for both or neither.
+func TestTheCasaosUnitsNameTheToolkitJob(t *testing.T) {
+	if slices.Contains(casaosUnits, "casaos-docker-update.service") && !slices.Contains(casaosUnits, "casaos-nvidia-toolkit.service") {
+		t.Errorf("casaosUnits names the Docker update and not the toolkit job: %v", casaosUnits)
+	}
+}
