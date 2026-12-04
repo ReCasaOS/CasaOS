@@ -1,10 +1,12 @@
 #!/bin/bash
 # Checks which program the SMB discovery script runs for Windows (wsdd, or wsdd2
-# where the distribution has no wsdd) and with which arguments.
+# where the distribution has no wsdd) and with which arguments, and that the
+# setup script leaves casaos-wsdd alone on the port with what it needs open.
 
 set -u
 
 readonly script=build/sysroot/usr/share/casaos/shell/smb-discovery.sh
+readonly setup=build/scripts/setup/script.d/04-setup-smb-discovery.sh
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
@@ -39,6 +41,50 @@ run_script() {
 }
 
 route() { printf 'default via 192.168.1.1 dev %s proto dhcp metric 100\n' "$@"; }
+
+# run_setup <programs there>: the setup script's enable_wsdd and configure_firewall,
+# with a systemctl that logs and knows smbd as active, and an active ufw that logs its rules
+run_setup() {
+	rm -rf "${work}/bin"
+	mkdir -p "${work}/bin"
+	: >"${work}/log"
+	local p
+	for p in $1; do
+		stub "${p}" ':'
+	done
+	stub systemctl "echo \"systemctl \$*\" >>${work}/log; [[ \$1 == list-unit-files && \$2 != smbd.service ]] && exit 1; exit 0"
+	stub ufw "if [[ \$1 == status ]]; then echo 'Status: active'; else echo \"ufw \$*\" >>${work}/log; fi"
+	(
+		PATH="${work}/bin:/usr/bin:/bin"
+		DISCOVERY_SERVICE=casaos-wsdd.service
+		WSDD_DROPIN_DIR=${work}/dropin
+		eval "$(sed -n '/^warning() {$/,/^}$/p;/^samba_unit() {$/,/^}$/p;/^write_samba_unit_dropin() {$/,/^}$/p;/^enable_wsdd() {$/,/^}$/p;/^configure_firewall() {$/,/^}$/p' "${setup}")"
+		enable_wsdd
+		configure_firewall
+	) 2>/dev/null
+}
+at() { grep -nx "$1" "${work}/log" | head -n 1 | cut -d: -f1; }
+
+# wsdd2: ours enabled, the packages' own units disabled (Debian starts them on install), then ours restarted onto the freed port
+run_setup "wsdd2"
+enabled=$(at 'systemctl enable casaos-wsdd.service')
+off1=$(at 'systemctl disable --now wsdd.service')
+off2=$(at 'systemctl disable --now wsdd2.service')
+restarted=$(at 'systemctl restart casaos-wsdd.service')
+[[ -n ${enabled} && -n ${off1} && -n ${off2} && -n ${restarted} ]] || fail "setup, wsdd2: not enabled, both package units disabled and restarted: $(tr '\n' '|' <"${work}/log")"
+((enabled < off1 && enabled < off2 && off1 < restarted && off2 < restarted)) || fail "setup, wsdd2: wrong order: $(tr '\n' '|' <"${work}/log")"
+grep -qx 'ufw allow 3702/tcp' "${work}/log" || fail "setup, wsdd2: its metadata port 3702/tcp is not opened"
+
+# wsdd: the package's wsdd.service would hold 5357 beside ours
+run_setup "wsdd"
+[[ -n $(at 'systemctl disable --now wsdd.service') && -n $(at 'systemctl restart casaos-wsdd.service') ]] || fail "setup, wsdd: the package unit is not disabled or ours not restarted: $(tr '\n' '|' <"${work}/log")"
+! grep -qx 'ufw allow 3702/tcp' "${work}/log" || fail "setup, wsdd: 3702/tcp opened for nothing"
+grep -qx 'ufw allow 5357/tcp' "${work}/log" || fail "setup, wsdd: 5357/tcp no longer opened"
+
+# neither: ours disabled, nothing restarted
+run_setup ""
+[[ -n $(at 'systemctl disable --now casaos-wsdd.service') ]] || fail "setup, neither: ours is not disabled: $(tr '\n' '|' <"${work}/log")"
+[[ -z $(at 'systemctl restart casaos-wsdd.service') ]] || fail "setup, neither: ours was restarted"
 
 # neither program: the script ends quietly, the unit does not restart in a loop
 run_script "" "$(route eth0)"
