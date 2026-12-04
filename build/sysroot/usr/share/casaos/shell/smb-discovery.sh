@@ -87,8 +87,9 @@ find_hostname() {
 }
 
 wsdd_bin=$(command -v wsdd || true)
-if [[ -z "${wsdd_bin}" ]]; then
-    echo "CasaOS SMB discovery: wsdd is not installed; Windows discovery is disabled." >&2
+wsdd2_bin=$(command -v wsdd2 || true)
+if [[ -z "${wsdd_bin}" && -z "${wsdd2_bin}" ]]; then
+    echo "CasaOS SMB discovery: neither wsdd nor wsdd2 is installed; Windows discovery is disabled." >&2
     exit 0
 fi
 
@@ -99,9 +100,26 @@ fi
 if [[ -z "${interfaces}" ]]; then
     interfaces=$(find_fallback_interfaces || true)
 fi
+hostname_value=$(find_hostname)
+
+# wsdd2, where the distribution has no wsdd (Debian 13): WSD only (-w) like wsdd,
+# LLMNR is not ours to answer. Its -i takes one interface: the first one found.
+if [[ -z "${wsdd_bin}" ]]; then
+    wsdd2_args=(-w -G "$(find_workgroup)")
+    if [[ -n "${hostname_value}" ]]; then
+        wsdd2_args+=(-H "${hostname_value}")
+    fi
+    set -- ${interfaces}
+    if (($# > 0)); then
+        wsdd2_args+=(-i "$1")
+    fi
+    if (($# > 1)); then
+        echo "CasaOS SMB discovery: wsdd2 answers on one interface: $1; not on: ${*:2}" >&2
+    fi
+    exec "${wsdd2_bin}" "${wsdd2_args[@]}"
+fi
 
 wsdd_args=(--shortlog --workgroup "$(find_workgroup)")
-hostname_value=$(find_hostname)
 if [[ -n "${hostname_value}" ]]; then
     wsdd_args+=(--hostname "${hostname_value}")
 fi
