@@ -1,7 +1,10 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -48,17 +51,23 @@ rc=$(cat "$d/curl.rc" 2>/dev/null || echo 0)
 cp "$d/key.asc" "$out"
 `
 
-// gpg shows what gpg.colons holds, and dearmors by putting a mark in front of what it reads
+// gpg shows what gpg.colons holds (keyring.colons, when it is there, for the keyring it made), and
+// import-exports a key by putting a mark in front of it
 const fakeNTGpg = `#!/bin/sh
 d=$FAKE_DIR
 echo "gpg $*" >> "$d/calls.log"
+for last; do :; done
 case " $* " in
-*" --show-keys "*) cat "$d/gpg.colons" 2>/dev/null ;;
-*" --dearmor "*)
-	rc=$(cat "$d/dearmor.rc" 2>/dev/null || echo 0)
+*" --show-keys "*)
+	case $last in
+	*.casaos-new) [ ! -f "$d/keyring.colons" ] || { cat "$d/keyring.colons"; exit 0; } ;;
+	esac
+	cat "$d/gpg.colons" 2>/dev/null ;;
+*" --import "*)
+	rc=$(cat "$d/import.rc" 2>/dev/null || echo 0)
 	[ "$rc" -eq 0 ] || exit "$rc"
-	printf 'DEARMORED:'
-	cat ;;
+	printf 'EXPORTED:'
+	cat "$last" ;;
 esac
 exit 0
 `
@@ -343,7 +352,8 @@ func TestNvidiaToolkitScriptInstallsTheToolkit(t *testing.T) {
 	if got := b.read(b.source()); got != ntSourceLine {
 		t.Errorf("the source = %q, want %q", got, ntSourceLine)
 	}
-	if got := b.read(b.keyring()); got != "DEARMORED:"+ntKeyFile {
+	// the keyring is what gpg's import kept of the download, not the download
+	if got := b.read(b.keyring()); got != "EXPORTED:"+ntKeyFile {
 		t.Errorf("the keyring = %q", got)
 	}
 	for _, path := range []string{b.source(), b.keyring()} {
@@ -351,11 +361,12 @@ func TestNvidiaToolkitScriptInstallsTheToolkit(t *testing.T) {
 			t.Errorf("%s: %v %v, want mode 0644", path, info, err)
 		}
 	}
-	// the key is downloaded, checked, and only then dearmored
-	wantGpg := []string{"gpg --batch --show-keys --with-colons", "gpg --batch --dearmor"}
+	// the key is downloaded and checked; only then does gpg rewrite it, and what it wrote is checked again
 	gpg := r.withPrefix("gpg ")
-	if len(gpg) != 2 || !strings.HasPrefix(gpg[0], wantGpg[0]) || gpg[1] != wantGpg[1] {
-		t.Errorf("gpg calls = %q, want %q", gpg, wantGpg)
+	if len(gpg) != 3 || !strings.HasPrefix(gpg[0], "gpg --batch --show-keys --with-colons ") || !strings.HasSuffix(gpg[0], "/key") ||
+		!strings.HasPrefix(gpg[1], "gpg --batch --no-autostart --import-options import-export --import ") ||
+		gpg[2] != "gpg --batch --show-keys --with-colons "+b.keyring()+".casaos-new" {
+		t.Errorf("gpg calls = %q", gpg)
 	}
 	if curl := r.withPrefix("curl "); len(curl) != 1 || !strings.Contains(curl[0], " -fsSL ") || !strings.Contains(curl[0], "--max-time") || !strings.HasSuffix(curl[0], " https://nvidia.github.io/libnvidia-container/gpgkey") {
 		t.Errorf("curl calls = %q", curl)
@@ -463,15 +474,20 @@ func TestNvidiaToolkitScriptRefusesAKeyThatIsNotNvidias(t *testing.T) {
 	other := strings.Replace(ntNvidiaColons, "C95B321B61E88C1809C4F759DDCAE044F796ECB0", "0000000000000000000000000000000000000000", 1)
 	cases := map[string]func(b *ntBox){
 		"another fingerprint": func(b *ntBox) { b.set("gpg.colons", other) },
-		// the first fpr is NVIDIA's, and a second key would be dearmored with it
+		// the first fpr is NVIDIA's, and a second key comes with it
 		"a second key after NVIDIA's": func(b *ntBox) { b.set("gpg.colons", ntNvidiaColons+other) },
 		"gpg says nothing":            func(b *ntBox) { b.set("gpg.colons", "") },
 		"a fingerprint in lower case, of another key": func(b *ntBox) {
 			b.set("gpg.colons", strings.ToLower(other))
 		},
 		"a download that fails": func(b *ntBox) { b.set("curl.rc", "22") },
-		"a dearmor that fails":  func(b *ntBox) { b.set("dearmor.rc", "2") },
+		"an import that fails":  func(b *ntBox) { b.set("import.rc", "2") },
+		// what gpg wrote is checked as the download was
+		"a keyring of no key":       func(b *ntBox) { b.set("keyring.colons", "") },
+		"a keyring of two keys":     func(b *ntBox) { b.set("keyring.colons", ntNvidiaColons+other) },
+		"a keyring of another key":  func(b *ntBox) { b.set("keyring.colons", other) },
 	}
+	afterCheck := map[string]bool{"an import that fails": true, "a keyring of no key": true, "a keyring of two keys": true, "a keyring of another key": true}
 	for name, setup := range cases {
 		t.Run(name, func(t *testing.T) {
 			b := newNTBox(t)
@@ -484,8 +500,8 @@ func TestNvidiaToolkitScriptRefusesAKeyThatIsNotNvidias(t *testing.T) {
 			if r.called("apt-get") != 0 {
 				t.Errorf("apt-get was called: %v", r.calls)
 			}
-			if name != "a dearmor that fails" && r.called("gpg --batch --dearmor") != 0 {
-				t.Error("a key that failed its check was dearmored")
+			if !afterCheck[name] && r.called("gpg --batch --no-autostart") != 0 {
+				t.Error("a key that failed its check was imported")
 			}
 		})
 	}
@@ -697,61 +713,169 @@ func TestNvidiaToolkitScriptIsPOSIXAndLeavesDockerAlone(t *testing.T) {
 	}
 }
 
-// With the real gpg, when the system has one: a key made for the test, checked and dearmored the way the
-// job does it, and gpg's own files kept out of HOME.
-func TestNvidiaToolkitScriptChecksAKeyWithTheRealGpg(t *testing.T) {
-	b := newNTBox(t)
-	gpg, err := exec.LookPath("gpg")
-	if err != nil {
-		t.Skip("no gpg on this system")
+// ntFirstPacket is the first OpenPGP packet of a binary key: for a key, its bare public-key packet.
+func ntFirstPacket(t *testing.T, b []byte) []byte {
+	t.Helper()
+	if len(b) < 6 || b[0]&0x80 == 0 {
+		t.Fatalf("not an OpenPGP packet: % x", b[:min(len(b), 6)])
 	}
-	home := b.path("gpghome")
-	if err := os.MkdirAll(home, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { exec.Command("gpgconf", "--homedir", home, "--kill", "all").Run() })
-	gen := exec.Command(gpg, "--batch", "--homedir", home, "--pinentry-mode", "loopback", "--passphrase", "", "--quick-gen-key", "Test <test@example.invalid>", "ed25519", "sign", "never")
-	if out, err := gen.CombinedOutput(); err != nil {
-		t.Fatalf("gpg could not make a key: %v: %s", err, out)
-	}
-	armored, err := exec.Command(gpg, "--batch", "--homedir", home, "--armor", "--export").Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	colons, err := exec.Command(gpg, "--batch", "--homedir", home, "--with-colons", "--list-keys").Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var fpr string
-	for _, line := range strings.Split(string(colons), "\n") {
-		if f := strings.Split(line, ":"); len(f) > 9 && f[0] == "fpr" {
-			fpr = f[9]
-			break
+	var n int
+	if b[0]&0x40 != 0 { // new format
+		switch l := int(b[1]); {
+		case l < 192:
+			n = 2 + l
+		case l < 224:
+			n = 3 + (l-192)<<8 + int(b[2]) + 192
+		case l == 255:
+			n = 6 + int(binary.BigEndian.Uint32(b[2:6]))
+		default:
+			t.Fatal("a partial length")
+		}
+	} else {
+		switch b[0] & 3 {
+		case 0:
+			n = 2 + int(b[1])
+		case 1:
+			n = 3 + int(binary.BigEndian.Uint16(b[1:3]))
+		case 2:
+			n = 5 + int(binary.BigEndian.Uint32(b[1:5]))
+		default:
+			t.Fatal("an indeterminate length")
 		}
 	}
-	b.set("key.asc", string(armored))
-	os.Remove(b.path("bin/gpg"))
+	return b[:n]
+}
 
-	b.env["CASAOS_NT_FINGERPRINT"] = strings.Repeat("0", 40)
-	r := b.run()
-	b.checkFailed(r, nvidiatoolkit.FailKey)
-	if b.read(b.keyring()) != "<none>" {
-		t.Error("a key of another fingerprint was installed")
+// ntPacketOfTag is the first packet of that tag in a binary key (14: a public subkey).
+func ntPacketOfTag(t *testing.T, b []byte, tag byte) []byte {
+	t.Helper()
+	for len(b) > 0 {
+		p := ntFirstPacket(t, b)
+		got := (b[0] >> 2) & 0xf
+		if b[0]&0x40 != 0 {
+			got = b[0] & 0x3f
+		}
+		if got == tag {
+			return p
+		}
+		b = b[len(p):]
 	}
+	t.Fatalf("no packet of tag %d", tag)
+	return nil
+}
 
-	b.env["CASAOS_NT_FINGERPRINT"] = strings.ToLower(fpr)
-	os.Remove(b.path("calls.log"))
-	r = b.run()
-	b.checkNTRun(r)
-	if r.run.State != nvidiatoolkit.StateSucceeded {
-		t.Fatalf("run = %#v\n%s", r.run, r.log)
+// ntArmor is data as an armored public key block, with its CRC-24.
+func ntArmor(data []byte) []byte {
+	crc := uint32(0xB704CE)
+	for _, c := range data {
+		crc ^= uint32(c) << 16
+		for i := 0; i < 8; i++ {
+			crc <<= 1
+			if crc&0x1000000 != 0 {
+				crc ^= 0x1864CFB
+			}
+		}
 	}
-	shown, err := exec.Command(gpg, "--batch", "--homedir", home, "--show-keys", "--with-colons", b.keyring()).Output()
-	if err != nil || !strings.Contains(string(shown), "fpr:::::::::"+fpr+":") {
-		t.Errorf("the keyring is not the key: %v\n%s", err, shown)
+	crc &= 0xFFFFFF
+	body := base64.StdEncoding.EncodeToString(data)
+	var out strings.Builder
+	out.WriteString("-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n")
+	for len(body) > 64 {
+		out.WriteString(body[:64] + "\n")
+		body = body[64:]
 	}
-	if strings.HasPrefix(b.read(b.keyring()), "-----BEGIN") {
-		t.Error("the keyring was not dearmored")
+	out.WriteString(body + "\n=" + base64.StdEncoding.EncodeToString([]byte{byte(crc >> 16), byte(crc >> 8), byte(crc)}) + "\n-----END PGP PUBLIC KEY BLOCK-----\n")
+	return []byte(out.String())
+}
+
+// With the real gpg (the golang test image has /usr/bin/gpg: this test fails rather than skips without it):
+// keys made for the test, checked and installed the way the job does it, and gpg's own files kept out of HOME.
+// The keyring holds the one key that was checked, whatever else the download carries.
+func TestNvidiaToolkitScriptChecksAKeyWithTheRealGpg(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the job's script is for a Linux shell")
+	}
+	gpg, err := exec.LookPath("gpg")
+	if err != nil {
+		t.Fatal("no gpg on this system: the test image has one, and this test needs it")
+	}
+	home := t.TempDir()
+	t.Cleanup(func() { exec.Command("gpgconf", "--homedir", home, "--kill", "all").Run() })
+	gpgOut := func(args ...string) []byte {
+		t.Helper()
+		out, err := exec.Command(gpg, append([]string{"--batch", "--homedir", home}, args...)...).Output()
+		if err != nil {
+			t.Fatalf("gpg %v: %v", args, err)
+		}
+		return out
+	}
+	newKey := func(uid, algo string) string {
+		gpgOut("--pinentry-mode", "loopback", "--passphrase", "", "--quick-gen-key", uid, algo, "default", "never")
+		for _, line := range strings.Split(string(gpgOut("--with-colons", "--list-keys", uid)), "\n") {
+			if f := strings.Split(line, ":"); len(f) > 9 && f[0] == "fpr" {
+				return f[9]
+			}
+		}
+		t.Fatalf("no fingerprint for %s", uid)
+		return ""
+	}
+	a, other := newKey("A <a@example.invalid>", "ed25519"), newKey("B <b@example.invalid>", "future-default")
+	armoredA, binaryA, binaryB := gpgOut("--armor", "--export", a), gpgOut("--export", a), gpgOut("--export", other)
+	// the public-key packet of B alone, and B's public-subkey packet alone: neither has a signature that
+	// binds it to anything
+	bare, stray := ntFirstPacket(t, binaryB), ntPacketOfTag(t, binaryB, 14)
+	with := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+
+	for _, c := range []struct {
+		name, fingerprint string
+		download          []byte
+		failed            bool // the job refuses it; otherwise it installs a keyring of the one key a
+	}{
+		{"the key", strings.ToLower(a), armoredA, false},
+		{"another fingerprint", strings.Repeat("0", 40), armoredA, true},
+		{"a second key after it", a, with(binaryA, binaryB), true},
+		// armored, as NVIDIA serves its key: the packet rides inside the one block
+		{"a bare key packet after it", a, ntArmor(with(binaryA, bare)), false},
+		{"a bare key packet before it", a, ntArmor(with(bare, binaryA)), false},
+		{"a bare key packet after it, binary", a, with(binaryA, bare), false},
+		{"a stray subkey packet after it", a, ntArmor(with(binaryA, stray)), false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b := newNTBox(t)
+			b.set("key.asc", string(c.download))
+			os.Remove(b.path("bin/gpg"))
+			b.env["CASAOS_NT_FINGERPRINT"] = c.fingerprint
+			r := b.run()
+			if c.failed {
+				b.checkFailed(r, nvidiatoolkit.FailKey)
+				if b.read(b.keyring()) != "<none>" {
+					t.Error("a key that failed its check was installed")
+				}
+				return
+			}
+			b.checkNTRun(r)
+			if r.run.State != nvidiatoolkit.StateSucceeded {
+				// refusing a download that carries more than the key is as good
+				if r.run.ErrorCode == nvidiatoolkit.FailKey && c.name != "the key" && b.read(b.keyring()) == "<none>" {
+					t.Logf("refused:\n%s", r.run.Log)
+					return
+				}
+				t.Fatalf("run = %#v\n%s", r.run, r.log)
+			}
+			shown := string(gpgOut("--show-keys", "--with-colons", b.keyring()))
+			var n int
+			for _, line := range strings.Split(shown, "\n") {
+				if strings.HasPrefix(line, "pub:") {
+					n++
+				}
+			}
+			if n != 1 || !strings.Contains(shown, "fpr:::::::::"+a+":") || strings.Contains(shown, other) || strings.Contains(b.read(b.keyring()), string(bare)) || strings.Contains(b.read(b.keyring()), string(stray)) {
+				t.Errorf("the keyring is not the one key that was checked:\n%s", shown)
+			}
+			if strings.HasPrefix(b.read(b.keyring()), "-----BEGIN") {
+				t.Error("the keyring is not binary")
+			}
+		})
 	}
 }
 

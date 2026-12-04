@@ -106,11 +106,15 @@ if ! curl -fsSL --connect-timeout 20 --max-time 120 -o "$work/key" "$key_url"; t
 	echo "the key could not be downloaded from $key_url"
 	fail key
 fi
-shown=$(gpg --batch --show-keys --with-colons "$work/key" 2>/dev/null)
-keys=$(printf '%s\n' "$shown" | grep -c '^pub:')
-fpr=$(printf '%s\n' "$shown" | awk -F: '$1 == "fpr" { print $10; exit }' | tr 'abcdef' 'ABCDEF')
 want=$(printf '%s' "$CASAOS_NT_FINGERPRINT" | tr 'abcdef' 'ABCDEF')
-if [ "$keys" != 1 ] || [ -z "$fpr" ] || [ "$fpr" != "$want" ]; then
+# pinned_key says whether a file holds one key, and that key has the pinned fingerprint.
+pinned_key() {
+	shown=$(gpg --batch --show-keys --with-colons "$1" 2>/dev/null)
+	keys=$(printf '%s\n' "$shown" | grep -c '^pub:')
+	fpr=$(printf '%s\n' "$shown" | awk -F: '$1 == "fpr" { print $10; exit }' | tr 'abcdef' 'ABCDEF')
+	[ "$keys" = 1 ] && [ -n "$fpr" ] && [ "$fpr" = "$want" ]
+}
+if ! pinned_key "$work/key"; then
 	echo "the key downloaded from $key_url is not NVIDIA's: $keys key(s), fingerprint ${fpr:-none}, expected $want"
 	fail key
 fi
@@ -122,7 +126,14 @@ if [ -n "$had_keyring" ]; then cp -a "$keyring" "$work/keyring.prev" || fail key
 if [ -n "$had_source" ]; then cp -a "$source_file" "$work/source.prev" || fail repository; fi
 
 # Both files are made next to where they go, then moved in place: no half-written file is ever read.
-gpg --batch --dearmor < "$work/key" > "$keyring.casaos-new" || fail key
+# The keyring is what gpg parsed, not the bytes downloaded: gpg imports the key without keeping it
+# (import-export, no keyring and no agent) and writes, in binary, what its import kept; a packet that
+# rides along in the download and binds to nothing is left out. What it wrote is checked again.
+gpg --batch --no-autostart --import-options import-export --import "$work/key" > "$keyring.casaos-new" || fail key
+if ! pinned_key "$keyring.casaos-new"; then
+	echo "the keyring gpg made from the key is not NVIDIA's key alone: $keys key(s), fingerprint ${fpr:-none}"
+	fail key
+fi
 chmod 0644 "$keyring.casaos-new" || fail key
 printf 'deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://nvidia.github.io/libnvidia-container/stable/deb/%s /\n' "$CASAOS_NT_ARCH" > "$source_file.casaos-new" || fail repository
 chmod 0644 "$source_file.casaos-new" || fail repository
