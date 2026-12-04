@@ -33,12 +33,14 @@ const (
 //
 // A failure leaves the box as it was before the step that failed: the repository step puts back the
 // keyring and the source as they were (removed when this run created them, their old content when they
-// were there). A failed install leaves the repository, and a card Docker does not list leaves the toolkit
-// installed: the box is then "Docker not set", which the help page takes over.
+// were there), also when the unit is stopped during that step. A failed install leaves the repository,
+// and a card Docker does not list leaves the toolkit installed: the box is then "Docker not set", which
+// the help page takes over.
 //
 // The keyring and the source are written at the paths the environment gives (CASAOS_NT_KEYRING and
-// CASAOS_NT_SOURCE, the constants above in production), so that the tests write them under a root of
-// their own; the source names the production keyring all the same.
+// CASAOS_NT_SOURCE, the constants above in production), which the script refuses unless they are a .gpg
+// of /usr/share/keyrings and a .list of /etc/apt/sources.list.d. The tests put those folders under
+// CASAOS_NT_ROOT, which the core never sets; the source names the production keyring all the same.
 const nvidiaToolkitScript = `set -fu
 : "${CASAOS_NT_NONCE:?}" "${CASAOS_NT_LOG:?}" "${CASAOS_NT_ARCH:?}" "${CASAOS_NT_FINGERPRINT:?}" "${CASAOS_NT_KEYRING:?}" "${CASAOS_NT_SOURCE:?}"
 exec >> "$CASAOS_NT_LOG" 2>&1
@@ -97,27 +99,38 @@ amd64 | arm64) ;;
 esac
 case $CASAOS_NT_FINGERPRINT in *[!0-9A-Fa-f]*) fail guard ;; esac
 [ "${#CASAOS_NT_FINGERPRINT}" -eq 40 ] || fail guard
-case "$wait_s$poll" in *[!0-9]*) fail guard ;; esac
+for n in "$wait_s" "$poll"; do
+	case $n in '' | 0* | *[!0-9]*) echo "the wait and the poll are whole numbers of seconds above 0"; fail guard ;; esac
+done
+# The two files the job writes, and removes on a failure, as root: a .gpg in apt's keyrings and a .list in
+# its lists, nowhere else. CASAOS_NT_ROOT is a folder the tests put those under; the core never sets it.
+root=${CASAOS_NT_ROOT:-}
+case $root in '' | /*) ;; *) fail guard ;; esac
+case "$root $keyring $source_file" in *..*) fail guard ;; esac
+case $keyring in "$root"/usr/share/keyrings/?*.gpg) ;; *) fail guard ;; esac
+case ${keyring#"$root"/usr/share/keyrings/} in */*) fail guard ;; esac
+case $source_file in "$root"/etc/apt/sources.list.d/?*.list) ;; *) fail guard ;; esac
+case ${source_file#"$root"/etc/apt/sources.list.d/} in */*) fail guard ;; esac
 if ! bound 30 nvidia-smi -L >/dev/null 2>&1; then
 	echo "nvidia-smi does not answer: the NVIDIA driver does not work"
 	fail guard
 fi
-
-# 2. The repository. The key is downloaded to a folder of the run's own, and installed only when it is one
-# key and that key has the pinned fingerprint. gpg keeps its files in that folder, not in root's home.
 for tool in curl gpg; do
 	if ! command -v "$tool" >/dev/null 2>&1; then
 		echo "$tool is not installed: the key of NVIDIA's repository cannot be checked"
-		fail key
+		fail guard
 	fi
 done
+
+# 2. The repository. The key is downloaded to a folder of the run's own, and installed only when it is one
+# key and that key has the pinned fingerprint. gpg keeps its files in that folder, not in root's home.
 step=key
 work=$(mktemp -d) || fail key
 in_repo=1
 GNUPGHOME=$work/gnupg
 export GNUPGHOME
 mkdir -m 700 "$GNUPGHOME" || fail key
-if ! curl -fsSL --connect-timeout 20 --max-time 120 -o "$work/key" "$key_url"; then
+if ! curl -fsSL --proto =https --proto-redir =https --max-filesize 65536 --connect-timeout 20 --max-time 120 -o "$work/key" "$key_url"; then
 	echo "the key could not be downloaded from $key_url"
 	fail key
 fi
@@ -218,15 +231,22 @@ start=$(date +%s)
 deadline=$((start + wait_s))
 half=$((start + wait_s / 2))
 refreshed=
+said=
 while :; do
-	devices=$(bound 20 docker info --format '{{json .DiscoveredDevices}}' 2>/dev/null)
-	case $devices in
-	*nvidia.com/gpu*)
-		over=1
-		mark SUCCESS
-		exit 0
-		;;
-	esac
+	if devices=$(bound 20 docker info --format '{{json .DiscoveredDevices}}' 2>"$work/docker.err"); then
+		case $devices in
+		*nvidia.com/gpu*)
+			over=1
+			mark SUCCESS
+			exit 0
+			;;
+		esac
+	elif [ -z "$said" ]; then
+		# an engine without that field (older than 28) fails at every look: said once
+		said=1
+		echo "docker info does not answer with the devices it discovered:"
+		head -n 5 "$work/docker.err"
+	fi
 	now=$(date +%s)
 	if [ "$now" -ge "$deadline" ]; then
 		echo "Docker did not list nvidia.com/gpu among its devices within $wait_s seconds"

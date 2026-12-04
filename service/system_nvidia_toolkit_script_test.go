@@ -127,6 +127,8 @@ d=$FAKE_DIR
 echo "docker $*" >> "$d/calls.log"
 case "$*" in
 info*)
+	# an engine that has no such field (info.err: what it says)
+	if [ -f "$d/info.err" ]; then cat "$d/info.err" >&2; exit 1; fi
 	n=$(cat "$d/info.count" 2>/dev/null || echo 0)
 	n=$((n + 1))
 	echo "$n" > "$d/info.count"
@@ -172,12 +174,11 @@ func newNTBox(t *testing.T) *ntBox {
 	} {
 		writeFile(t, filepath.Join(dir, "bin", name), body, 0o755)
 	}
-	for _, sub := range []string{"tmp", "root/usr/share/keyrings", "root/etc/apt/sources.list.d", "root/etc/docker"} {
+	for _, sub := range []string{"tmp", "root/usr/share/keyrings", "root/etc/apt/sources.list.d"} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	b.set("root/etc/docker/daemon.json", `{"log-driver":"json-file"}`+"\n")
 	b.set("key.asc", ntKeyFile)
 	b.set("gpg.colons", ntNvidiaColons)
 	// Docker lists the card on its second look
@@ -262,6 +263,7 @@ func (b *ntBox) runWith(do func(*exec.Cmd) ([]byte, error)) ntRun {
 		"CASAOS_NT_FINGERPRINT": nvidiatoolkit.KeyFingerprint,
 		"CASAOS_NT_KEYRING":     b.keyring(),
 		"CASAOS_NT_SOURCE":      b.source(),
+		"CASAOS_NT_ROOT":        b.path("root"),
 		"CASAOS_NT_WAIT":        "10",
 		"CASAOS_NT_POLL":        "2",
 		"DEBIAN_FRONTEND":       "noninteractive",
@@ -346,21 +348,21 @@ func (b *ntBox) checkNTRun(r ntRun) {
 	if terminals != 1 {
 		b.t.Errorf("%d terminal markers, want one:\n%s", terminals, r.log)
 	}
+	// the fake docker and systemctl write down every call made to them: Docker's daemon and its
+	// containerd are only looked at (the script's text holds no daemon.json either: see
+	// TestNvidiaToolkitScriptIsPOSIXAndLeavesDockerAlone)
 	for _, call := range r.calls {
-		if strings.HasPrefix(call, "systemctl ") && strings.Contains(call, "docker") {
+		if strings.HasPrefix(call, "systemctl ") && (strings.Contains(call, "docker") || strings.Contains(call, "containerd")) {
 			b.t.Errorf("systemctl was asked about Docker: %q", call)
 		}
 		if strings.HasPrefix(call, "docker ") && !strings.HasPrefix(call, "docker info ") {
 			b.t.Errorf("docker was asked more than to look: %q", call)
 		}
 	}
-	if got := b.read(b.path("root/etc/docker/daemon.json")); got != `{"log-driver":"json-file"}`+"\n" {
-		b.t.Errorf("daemon.json = %q", got)
-	}
-	for _, dir := range []string{"tmp", "root/etc/docker", "root/usr/share/keyrings", "root/etc/apt/sources.list.d"} {
+	for _, dir := range []string{"tmp", "root/usr/share/keyrings", "root/etc/apt/sources.list.d"} {
 		entries, _ := os.ReadDir(b.path(dir))
 		for _, e := range entries {
-			if strings.Contains(e.Name(), "casaos") || dir == "tmp" || (dir == "root/etc/docker" && e.Name() != "daemon.json") {
+			if strings.Contains(e.Name(), "casaos") || dir == "tmp" {
 				b.t.Errorf("%s/%s was left behind", dir, e.Name())
 			}
 		}
@@ -407,7 +409,8 @@ func TestNvidiaToolkitScriptInstallsTheToolkit(t *testing.T) {
 		gpg[2] != "gpg --batch --show-keys --with-colons "+b.keyring()+".casaos-new" {
 		t.Errorf("gpg calls = %q", gpg)
 	}
-	if curl := r.withPrefix("curl "); len(curl) != 1 || !strings.Contains(curl[0], " -fsSL ") || !strings.Contains(curl[0], "--max-time") || !strings.HasSuffix(curl[0], " https://nvidia.github.io/libnvidia-container/gpgkey") {
+	// https only, redirects too, a key's size at most, and bounded in time
+	if curl := r.withPrefix("curl "); len(curl) != 1 || !strings.HasPrefix(curl[0], "curl -fsSL --proto =https --proto-redir =https --max-filesize 65536 --connect-timeout 20 --max-time 120 -o ") || !strings.HasSuffix(curl[0], " https://nvidia.github.io/libnvidia-container/gpgkey") {
 		t.Errorf("curl calls = %q", curl)
 	}
 	wantApt := []string{
@@ -483,16 +486,48 @@ func TestNvidiaToolkitScriptStopsWhenNvidiaSmiFails(t *testing.T) {
 }
 
 func TestNvidiaToolkitScriptRefusesWhatTheCoreDidNotMake(t *testing.T) {
-	for name, env := range map[string]map[string]string{
-		"another architecture":       {"CASAOS_NT_ARCH": "armhf"},
-		"an architecture and a path": {"CASAOS_NT_ARCH": "amd64 /;touch x"},
-		"a short fingerprint":        {"CASAOS_NT_FINGERPRINT": "C95B321B"},
-		"a fingerprint that is not":  {"CASAOS_NT_FINGERPRINT": strings.Repeat("Z", 40)},
-		"a wait that is not":         {"CASAOS_NT_WAIT": "1;reboot"},
+	keyrings, lists := "root/usr/share/keyrings/", "root/etc/apt/sources.list.d/"
+	for name, env := range map[string]func(b *ntBox) map[string]string{
+		"another architecture":       func(*ntBox) map[string]string { return map[string]string{"CASAOS_NT_ARCH": "armhf"} },
+		"an architecture and a path": func(*ntBox) map[string]string { return map[string]string{"CASAOS_NT_ARCH": "amd64 /;touch x"} },
+		"a short fingerprint":        func(*ntBox) map[string]string { return map[string]string{"CASAOS_NT_FINGERPRINT": "C95B321B"} },
+		"a fingerprint that is not": func(*ntBox) map[string]string {
+			return map[string]string{"CASAOS_NT_FINGERPRINT": strings.Repeat("Z", 40)}
+		},
+		"a wait that is not": func(*ntBox) map[string]string { return map[string]string{"CASAOS_NT_WAIT": "1;reboot"} },
+		"a wait of 0":        func(*ntBox) map[string]string { return map[string]string{"CASAOS_NT_WAIT": "0"} },
+		"a poll of 0":        func(*ntBox) map[string]string { return map[string]string{"CASAOS_NT_POLL": "0"} },
+		"a poll that is not": func(*ntBox) map[string]string { return map[string]string{"CASAOS_NT_POLL": "-1"} },
+		// the two files the job writes, and takes back, as root: where apt keeps its keyrings and its lists
+		"a keyring elsewhere": func(b *ntBox) map[string]string {
+			return map[string]string{"CASAOS_NT_KEYRING": b.path("root/etc/shadow.gpg")}
+		},
+		"a keyring that climbs out": func(b *ntBox) map[string]string {
+			return map[string]string{"CASAOS_NT_KEYRING": b.path(keyrings) + "../../../etc/x.gpg"}
+		},
+		"a keyring in a folder below": func(b *ntBox) map[string]string {
+			return map[string]string{"CASAOS_NT_KEYRING": b.path(keyrings) + "sub/x.gpg"}
+		},
+		"a keyring that is not a .gpg": func(b *ntBox) map[string]string {
+			return map[string]string{"CASAOS_NT_KEYRING": b.path(keyrings) + "x.asc"}
+		},
+		"a keyring out of the root": func(*ntBox) map[string]string {
+			return map[string]string{"CASAOS_NT_KEYRING": "/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg"}
+		},
+		"a list elsewhere": func(b *ntBox) map[string]string {
+			return map[string]string{"CASAOS_NT_SOURCE": b.path("root/etc/apt/x.list")}
+		},
+		"a list that climbs out": func(b *ntBox) map[string]string {
+			return map[string]string{"CASAOS_NT_SOURCE": b.path(lists) + "../x.list"}
+		},
+		"a list that is not a .list": func(b *ntBox) map[string]string {
+			return map[string]string{"CASAOS_NT_SOURCE": b.path(lists) + "x.sources"}
+		},
+		"a root that is not absolute": func(*ntBox) map[string]string { return map[string]string{"CASAOS_NT_ROOT": "root"} },
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := newNTBox(t)
-			b.env = env
+			b.env = env(b)
 			r := b.run()
 			b.checkFailed(r, nvidiatoolkit.FailGuard)
 			if r.called("nvidia-smi")+r.called("curl")+r.called("apt-get") != 0 {
@@ -593,7 +628,8 @@ func TestNvidiaToolkitScriptSaysWhichToolIsMissing(t *testing.T) {
 			b := newNTBox(t)
 			b.withoutPrograms(tool)
 			r := b.run()
-			b.checkFailed(r, nvidiatoolkit.FailKey)
+			// a box the job cannot work on: the guard's word, as for a driver that does not answer
+			b.checkFailed(r, nvidiatoolkit.FailGuard)
 			if !strings.Contains(r.run.Log, tool+" is not installed") {
 				t.Errorf("the log does not say %s is missing:\n%s", tool, r.log)
 			}
@@ -752,6 +788,20 @@ func TestNvidiaToolkitScriptSaysConfigureWhenDockerNeverSeesTheCard(t *testing.T
 	// the package stays
 	if _, err := os.Stat(b.path("installed")); err != nil || b.read(b.source()) != ntSourceLine {
 		t.Error("the toolkit or its repository was taken back")
+	}
+}
+
+// An engine without the DiscoveredDevices field: docker info fails at every look, and the job says why once.
+func TestNvidiaToolkitScriptSaysOnceWhyDockerInfoFails(t *testing.T) {
+	b := newNTBox(t)
+	b.set("info.err", "template: :1:7: executing \"\" at <.DiscoveredDevices>: can't evaluate field DiscoveredDevices in type system.Info\n")
+	r := b.run()
+	b.checkFailed(r, nvidiatoolkit.FailConfigure)
+	if n := strings.Count(r.log, "can't evaluate field DiscoveredDevices"); n != 1 {
+		t.Errorf("docker's error is in the log %d times, want once:\n%s", n, r.log)
+	}
+	if r.called("docker info") < 2 {
+		t.Errorf("docker was not asked again: %v", r.calls)
 	}
 }
 
@@ -1003,6 +1053,19 @@ func TestNvidiaToolkitArgs(t *testing.T) {
 	}
 	if nvidiatoolkit.KeyFingerprint != "C95B321B61E88C1809C4F759DDCAE044F796ECB0" || nvidiatoolkit.Unit != "casaos-nvidia-toolkit.service" {
 		t.Errorf("fingerprint %q, unit %q", nvidiatoolkit.KeyFingerprint, nvidiatoolkit.Unit)
+	}
+	// the paths the job writes as root are constants, and obey the rule the script checks again (the
+	// tests give the script paths of their own, under CASAOS_NT_ROOT, which the core never sets)
+	for path, rule := range map[string][2]string{nvidiaToolkitKeyring: {"/usr/share/keyrings/", ".gpg"}, nvidiaToolkitSource: {"/etc/apt/sources.list.d/", ".list"}} {
+		name, ok := strings.CutPrefix(path, rule[0])
+		if !ok || !strings.HasSuffix(name, rule[1]) || strings.Contains(name, "/") || strings.Contains(path, "..") || filepath.Clean(path) != path {
+			t.Errorf("%q is not a file of %s ending in %s", path, rule[0], rule[1])
+		}
+	}
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "--setenv=CASAOS_NT_ROOT") {
+			t.Error("the core sets the root that only tests use")
+		}
 	}
 	// the shell is given the script as it is written, whatever the unit's environment holds
 	env, command := systemRunCommand(t, args)
