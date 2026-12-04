@@ -80,6 +80,8 @@ func TestPropertiesOfABox(t *testing.T) {
 		"btrfs_mirror":            false,
 		"mergerfs":                false,
 		"lvm":                     false,
+		"cpu_model":               "unknown",
+		"gpu":                     "none",
 		"$process_person_profile": false,
 		"$lib":                    "recasaos-core",
 	}
