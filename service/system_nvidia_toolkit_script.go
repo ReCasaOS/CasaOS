@@ -257,7 +257,8 @@ in_repo=
 step=configure
 mark INSTALLED
 
-# 4. Wait for Docker to list the card. Half way, once, the refresh is run again, if the toolkit has it.
+# 4. Wait for Docker to list the card as AppManagement asks for it: the id nvidia.com/gpu=all, a whole JSON
+# string. Half way, once, the refresh is run again, if the toolkit has it.
 start=$(date +%s)
 deadline=$((start + wait_s))
 half=$((start + wait_s / 2))
@@ -266,7 +267,7 @@ said=
 while :; do
 	if devices=$(bound 20 docker info --format '{{json .DiscoveredDevices}}' 2>"$work/docker.err"); then
 		case $devices in
-		*nvidia.com/gpu*)
+		*'"nvidia.com/gpu=all"'*)
 			trap '' TERM INT HUP
 			over=1
 			mark SUCCESS
@@ -281,7 +282,7 @@ while :; do
 	fi
 	now=$(date +%s)
 	if [ "$now" -ge "$deadline" ]; then
-		echo "Docker did not list nvidia.com/gpu among its devices within $wait_s seconds"
+		echo "Docker did not list nvidia.com/gpu=all among its devices within $wait_s seconds"
 		fail configure
 	fi
 	if [ -z "$refreshed" ] && [ "$now" -ge "$half" ]; then

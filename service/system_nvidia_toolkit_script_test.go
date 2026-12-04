@@ -133,7 +133,10 @@ info*)
 	n=$((n + 1))
 	echo "$n" > "$d/info.count"
 	after=$(cat "$d/devices.after" 2>/dev/null || echo 1000000)
-	if [ "$n" -ge "$after" ]; then echo '[{"Source":"cdi","ID":"nvidia.com/gpu=0"},{"Source":"cdi","ID":"nvidia.com/gpu=all"}]'; else echo null; fi ;;
+	# devices.json: the devices it lists then, when not the card and its "all"
+	if [ "$n" -lt "$after" ]; then echo null
+	elif [ -f "$d/devices.json" ]; then cat "$d/devices.json"
+	else echo '[{"Source":"cdi","ID":"nvidia.com/gpu=0"},{"Source":"cdi","ID":"nvidia.com/gpu=all"}]'; fi ;;
 esac
 exit 0
 `
@@ -859,6 +862,25 @@ func TestNvidiaToolkitScriptSaysConfigureWhenDockerNeverSeesTheCard(t *testing.T
 	// the package stays
 	if _, err := os.Stat(b.path("installed")); err != nil || b.read(b.source()) != ntSourceLine {
 		t.Error("the toolkit or its repository was taken back")
+	}
+}
+
+// AppManagement asks Docker for nvidia.com/gpu=all: a spec that lists the card by its index alone, or an id
+// that only holds those words, is not what an app gets its card from.
+func TestNvidiaToolkitScriptWaitsForTheDeviceAppsAskFor(t *testing.T) {
+	for name, devices := range map[string]string{
+		"the card by its index":      `[{"Source":"cdi","ID":"nvidia.com/gpu=0"}]`,
+		"an id that holds the words": `[{"Source":"cdi","ID":"nvidia.com/gpu=all0"},{"Source":"cdi","ID":"x/nvidia.com/gpu=all"}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newNTBox(t)
+			b.set("devices.json", devices+"\n")
+			r := b.run()
+			b.checkFailed(r, nvidiatoolkit.FailConfigure)
+			if !strings.Contains(r.run.Log, "nvidia.com/gpu=all") {
+				t.Errorf("the log does not say what was waited for:\n%s", r.log)
+			}
+		})
 	}
 }
 

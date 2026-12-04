@@ -194,13 +194,15 @@ func (u *systemPackageUpdater) nvidiaPreflight(ctx context.Context) (string, []s
 	return "", nil
 }
 
-// dockerSeesNvidia says whether Docker discovered an NVIDIA device or lists the nvidia runtime. An engine
-// older than 28 has no DiscoveredDevices and fails that question: no device.
+// dockerSeesNvidia says whether Docker discovered the device AppManagement asks for (nvidia.com/gpu=all, what
+// the job waits for: a spec that lists only a card's index ends the job FAILED configure, and a retry may
+// fix it) or lists the nvidia runtime. An engine older than 28 has no DiscoveredDevices and fails that
+// question: no device.
 func (u *systemPackageUpdater) dockerSeesNvidia(ctx context.Context) bool {
 	var devices []struct{ ID string }
 	if output, err := u.command(ctx, "docker", "info", "--format", "{{json .DiscoveredDevices}}"); err == nil && json.Unmarshal(bytes.TrimSpace(output), &devices) == nil {
 		for _, device := range devices {
-			if strings.HasPrefix(device.ID, "nvidia.com/gpu=") {
+			if device.ID == "nvidia.com/gpu=all" {
 				return true
 			}
 		}

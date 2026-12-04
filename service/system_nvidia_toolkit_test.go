@@ -265,6 +265,11 @@ func TestStartNvidiaToolkitWhenItIsHalfThere(t *testing.T) {
 			b.devices = `[{"Source":"cdi","ID":"amd.com/gpu=all"}]`
 		},
 		"Docker lists the card, and no nvidia-ctk": func(b *ntStart) { b.devices = `[{"Source":"cdi","ID":"nvidia.com/gpu=all"}]` },
+		// a run that ended FAILED configure on such a spec may be retried: apps ask for nvidia.com/gpu=all
+		"nvidia-ctk, and Docker lists the card by its index alone": func(b *ntStart) {
+			delete(b.missing, "nvidia-ctk")
+			b.devices = `[{"Source":"cdi","ID":"nvidia.com/gpu=0"}]`
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := newNTStart(t)
