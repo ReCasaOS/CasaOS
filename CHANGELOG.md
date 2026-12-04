@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The update window reads every skipped release.** `GET /v1/sys/version` gives, in `change_log`, the notes of each release after the installed one up to the one offered, newest first, each heading linking to its release (CasaOS#243). Out of the release list the box already reads (30 newest, cached 20 minutes): pre-releases on the pre-release channel only, twenty releases at most, then a link to the others; the offered release's own notes when the list cannot say.
 - **Watched addresses.** The owner names up to twenty addresses and the box asks each one every minute, dashboard open or not, through the guarded client of the API widgets (no loopback, no redirect followed, 5 s).
   - an address answers when its status is 2xx or 3xx; it is down after three failed reads in a row, and up again at the first answer
   - `GET|POST /v1/sys/monitors`, `PUT|DELETE /v1/sys/monitors/{id}`: each address comes with its state, the status and the time of its last read, or why that read failed (owner only: the Gateway opens none of these to the other accounts)
