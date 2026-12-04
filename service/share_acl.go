@@ -1,6 +1,7 @@
 package service
 
 import (
+	"math"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -60,6 +61,10 @@ func FolderHasEntry(path string, uid int) bool {
 
 // accountCanWrite says whether uid:gid may enter path and make files in it, as the kernel decides it.
 var accountCanWrite = func(path string, uid, gid int) bool {
+	if uid < 0 || gid < 0 || int64(uid) > math.MaxUint32 || int64(gid) > math.MaxUint32 {
+		return false
+	}
+
 	cmd := exec.Command("test", "-w", path, "-a", "-x", path)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid), Groups: []uint32{}}}
 
