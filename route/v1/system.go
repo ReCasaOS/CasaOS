@@ -53,6 +53,9 @@ func GetSystemCheckVersion(ctx echo.Context) error {
 	}
 	// the last release, or on the pre-release channel a newer pre-release (version.prerelease)
 	need, latestVersion := version.IsNeedUpdate(service.OfferedCasaosVersion(service.MyService.Casa(), fresh))
+	if need {
+		latestVersion.ChangeLog = service.ReleaseNotesSince(version.CurrentVersion(), latestVersion)
+	}
 	data["need_update"] = need
 	data["version"] = latestVersion
 	data["channel"] = service.UpdateChannel()
