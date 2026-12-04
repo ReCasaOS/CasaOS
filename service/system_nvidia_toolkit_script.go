@@ -167,12 +167,34 @@ step=install
 mark REPOSITORY
 
 # 3. The toolkit: what apt would do, then the install. --no-remove: apt removes nothing to make room.
-# Its install starts nvidia-cdi-refresh, which writes the CDI spec; no service is restarted here.
-if ! sim=$(apt-get -s --no-remove -o Debug::NoLocking=true install nvidia-container-toolkit 2>&1); then
+# The simulation is read as the Docker update reads its own: apt may install or upgrade the four packages
+# the toolkit is made of, by those exact names, and nothing else; a removal refuses. A simulation that
+# fails says nothing, and refuses. Its install starts nvidia-cdi-refresh, which writes the CDI spec; no
+# service is restarted here.
+if ! sim=$(apt-get -s --no-remove --no-install-recommends -o Debug::NoLocking=true install nvidia-container-toolkit 2>&1); then
 	printf '%s\n' "$sim"
 	fail install
 fi
-apt-get -y --no-remove -o Dpkg::Use-Pty=0 -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=120 install nvidia-container-toolkit || fail install
+refused=
+while read -r kind pkg rest; do
+	case $kind in
+	Inst)
+		case $pkg in
+		nvidia-container-toolkit | nvidia-container-toolkit-base | libnvidia-container-tools | libnvidia-container1) ;;
+		*) refused="$refused $pkg" ;;
+		esac
+		;;
+	Remv | Purg) refused="$refused $pkg" ;;
+	esac
+done <<EOF
+$sim
+EOF
+if [ -n "$refused" ]; then
+	printf '%s\n' "$sim"
+	echo "apt would install or remove more than the toolkit:$refused"
+	fail install
+fi
+apt-get -y --no-remove --no-install-recommends -o Dpkg::Use-Pty=0 -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=120 install nvidia-container-toolkit || fail install
 step=configure
 mark INSTALLED
 

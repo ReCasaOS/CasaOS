@@ -36,6 +36,19 @@ fpr:::::::::2041629BF5352FAC178A9B1F6ED91CA3AC1160CD:
 
 const ntKeyFile = "-----BEGIN PGP PUBLIC KEY BLOCK-----\nfake\n-----END PGP PUBLIC KEY BLOCK-----\n"
 
+// what apt-get -s prints for the toolkit on a box that has none of it (1.17.8, the four packages it is made of)
+const ntSimulation = `NOTE: This is only a simulation!
+      apt-get needs root privileges for real execution.
+Inst libnvidia-container1 (1.17.8-1 https://nvidia.github.io/libnvidia-container/stable/deb/amd64  [amd64])
+Inst libnvidia-container-tools (1.17.8-1 https://nvidia.github.io/libnvidia-container/stable/deb/amd64  [amd64])
+Inst nvidia-container-toolkit-base (1.17.8-1 https://nvidia.github.io/libnvidia-container/stable/deb/amd64  [amd64])
+Inst nvidia-container-toolkit (1.17.8-1 https://nvidia.github.io/libnvidia-container/stable/deb/amd64  [amd64])
+Conf libnvidia-container1 (1.17.8-1 https://nvidia.github.io/libnvidia-container/stable/deb/amd64  [amd64])
+Conf libnvidia-container-tools (1.17.8-1 https://nvidia.github.io/libnvidia-container/stable/deb/amd64  [amd64])
+Conf nvidia-container-toolkit-base (1.17.8-1 https://nvidia.github.io/libnvidia-container/stable/deb/amd64  [amd64])
+Conf nvidia-container-toolkit (1.17.8-1 https://nvidia.github.io/libnvidia-container/stable/deb/amd64  [amd64])
+`
+
 const ntSourceLine = "deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://nvidia.github.io/libnvidia-container/stable/deb/amd64 /\n"
 
 const fakeNTCurl = `#!/bin/sh
@@ -80,7 +93,9 @@ case " $* " in
 	# an update that hangs (until it is killed) when the test says so
 	if [ -f "$d/update.block" ]; then : > "$d/update.started"; exec /bin/sleep 30; fi
 	exit "$(cat "$d/update.rc" 2>/dev/null || echo 0)" ;;
-*" -s "*) exit "$(cat "$d/sim.rc" 2>/dev/null || echo 0)" ;;
+*" -s "*)
+	cat "$d/sim.txt" 2>/dev/null
+	exit "$(cat "$d/sim.rc" 2>/dev/null || echo 0)" ;;
 esac
 # an install that hangs (until it is killed) when the test says so
 if [ -f "$d/install.block" ]; then : > "$d/install.started"; exec /bin/sleep 30; fi
@@ -156,6 +171,7 @@ func newNTBox(t *testing.T) *ntBox {
 	b.set("gpg.colons", ntNvidiaColons)
 	// Docker lists the card on its second look
 	b.set("devices.after", "2\n")
+	b.set("sim.txt", ntSimulation)
 	return b
 }
 
@@ -384,8 +400,8 @@ func TestNvidiaToolkitScriptInstallsTheToolkit(t *testing.T) {
 	}
 	wantApt := []string{
 		"apt-get -o Dir::Etc::sourcelist=" + b.source() + " -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 update",
-		"apt-get -s --no-remove -o Debug::NoLocking=true install nvidia-container-toolkit",
-		"apt-get -y --no-remove -o Dpkg::Use-Pty=0 -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=120 install nvidia-container-toolkit",
+		"apt-get -s --no-remove --no-install-recommends -o Debug::NoLocking=true install nvidia-container-toolkit",
+		"apt-get -y --no-remove --no-install-recommends -o Dpkg::Use-Pty=0 -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=120 install nvidia-container-toolkit",
 	}
 	if got := r.withPrefix("apt-get "); !reflect.DeepEqual(got, wantApt) {
 		t.Errorf("apt-get calls:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(wantApt, "\n"))
@@ -605,6 +621,40 @@ func TestNvidiaToolkitScriptLeavesARepositoryThatWasThere(t *testing.T) {
 	}
 	if got := b.read(b.keyring()); got != "OLD KEY" {
 		t.Errorf("the keyring that was there = %q", got)
+	}
+}
+
+// The simulation is read as the Docker update reads its own: the toolkit's four packages may be installed
+// or upgraded, and nothing else is installed or removed.
+func TestNvidiaToolkitScriptInstallsOnlyTheToolkit(t *testing.T) {
+	for name, c := range map[string]struct {
+		extra   string
+		refused string
+	}{
+		"another package":                   {"Inst libfoo (1.0 Debian:12/stable [amd64])\n", "libfoo"},
+		"a removal":                         {"Remv docker-ce [5:29.0.0-1]\n", "docker-ce"},
+		"a purge":                           {"Purg docker-ce [5:29.0.0-1]\n", "docker-ce"},
+		"a toolkit package of another arch": {"Inst libnvidia-container1:i386 (1.17.8-1 x [i386])\n", "libnvidia-container1:i386"},
+		"a name that holds the toolkit's":   {"Inst nvidia-container-toolkit-extra (1.0 x [amd64])\n", "nvidia-container-toolkit-extra"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newNTBox(t)
+			b.set("sim.txt", ntSimulation+c.extra)
+			r := b.run()
+			b.checkFailed(r, nvidiatoolkit.FailInstall)
+			if r.called("apt-get -y") != 0 {
+				t.Errorf("the install ran after a simulation that does more than the toolkit: %v", r.calls)
+			}
+			if !strings.Contains(r.run.Log, c.refused) {
+				t.Errorf("the log does not name %s:\n%s", c.refused, r.log)
+			}
+		})
+	}
+	// the four, upgraded in place, go through
+	b := newNTBox(t)
+	b.set("sim.txt", strings.ReplaceAll(ntSimulation, " (1.17.8-1", " [1.17.0-1] (1.17.8-1"))
+	if r := b.run(); r.run.State != nvidiatoolkit.StateSucceeded {
+		t.Errorf("an upgrade of the toolkit: run = %#v\n%s", r.run, r.log)
 	}
 }
 
