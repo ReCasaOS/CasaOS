@@ -1,0 +1,170 @@
+// Package nvidiatoolkit reads back, from its log, the job that installs the NVIDIA Container
+// Toolkit. Like the Docker update, the job reports in a log file that apt and dpkg also write to:
+// a line is the unit's word only if it has the shape of a marker and carries the run's nonce.
+package nvidiatoolkit
+
+import (
+	"strings"
+	"time"
+
+	"github.com/ReCasaOS/CasaOS/pkg/dockerpkg"
+)
+
+const (
+	Unit       = "casaos-nvidia-toolkit.service"
+	MarkPrefix = "CASAOS_NVIDIA_TOOLKIT_"
+	// KeyFingerprint is the fingerprint the repository key must have before it is installed.
+	KeyFingerprint = "" // set by the task that writes the job's script, from NVIDIA's published key
+)
+
+// Run.State
+const (
+	StateIdle       = "idle"
+	StateRunning    = "running"
+	StateFinalizing = "finalizing" // terminal marker written, unit not yet gone
+	StateSucceeded  = "succeeded"
+	StateFailed     = "failed"
+)
+
+// Run.Phase
+const (
+	PhasePreparing   = "preparing"
+	PhaseRepository  = "repository" // not reached by any marker today: the script writes none between STARTED and REPOSITORY
+	PhaseInstalling  = "installing"
+	PhaseConfiguring = "configuring"
+	PhaseReloading   = "reloading"
+)
+
+// Run.Outcome
+const (
+	OutcomeSuccess       = "success"
+	OutcomeRestartNeeded = "restart_needed"
+)
+
+// Run.ErrorCode
+const (
+	FailGuard      = "guard"
+	FailKey        = "key"
+	FailRepository = "repository"
+	FailInstall    = "install"
+	FailConfigure  = "configure"
+	FailReload     = "reload"
+	FailStart      = "start"
+	FailNoResult   = "no_result"
+)
+
+type Run struct {
+	State     string // idle | running | finalizing | succeeded | failed
+	Phase     string // preparing | repository | installing | configuring | reloading; "" once the run is over
+	Outcome   string // "" | success | restart_needed
+	ErrorCode string // guard | key | repository | install | configure | reload | start | no_result
+	Log       string // the log without the marker lines
+}
+
+// NewNonce is the Docker update's: 16 random bytes in lower case hex.
+func NewNonce() (string, error) { return dockerpkg.NewNonce() }
+
+// markerOf splits "<MarkPrefix><NAME> <nonce> [fields]" when the nonce is the run's.
+func markerOf(line, nonce string) (name string, fields []string, ok bool) {
+	rest, found := strings.CutPrefix(line, MarkPrefix)
+	if !found {
+		return "", nil, false
+	}
+	name, rest, found = strings.Cut(rest, " ")
+	if !found {
+		return "", nil, false
+	}
+	given, rest, _ := strings.Cut(rest, " ")
+	if given != nonce {
+		return "", nil, false
+	}
+	return name, strings.Fields(rest), true
+}
+
+func validFailCode(code string) bool {
+	switch code {
+	case FailGuard, FailKey, FailRepository, FailInstall, FailConfigure, FailReload, FailStart, FailNoResult:
+		return true
+	}
+	return false
+}
+
+// ParseRun rebuilds a run from its log; active says whether the unit still runs. The nonce is the
+// one on the first line, which must be a QUEUED marker; without one the run is idle. After that a
+// marker counts only with that nonce and a time as its first field; the last valid terminal wins.
+func ParseRun(log string, active bool) Run {
+	head, tail, _ := strings.Cut(log, "\n")
+	first := strings.Split(strings.TrimRight(head, "\r"), " ")
+	if len(first) != 3 || first[0] != MarkPrefix+"QUEUED" || !dockerpkg.ValidNonce(first[1]) {
+		return Run{State: StateIdle}
+	}
+	if _, err := time.Parse(time.RFC3339, first[2]); err != nil {
+		return Run{State: StateIdle}
+	}
+	nonce := first[1]
+	var run Run
+	var visible []string
+	started, phase := false, PhasePreparing
+	terminal, outcome, code := false, "", ""
+	lines := strings.Split(tail, "\n")
+	if n := len(lines); n > 0 && lines[n-1] == "" {
+		lines = lines[:n-1]
+	}
+	for _, raw := range lines {
+		line := strings.TrimRight(raw, "\r")
+		name, fields, ok := markerOf(line, nonce)
+		if ok {
+			if len(fields) == 0 {
+				ok = false
+			} else if _, err := time.Parse(time.RFC3339, fields[0]); err != nil {
+				ok = false
+			}
+		}
+		if ok {
+			switch name {
+			case "STARTED":
+				started = true
+			case "REPOSITORY":
+				phase = PhaseInstalling
+			case "INSTALLED":
+				phase = PhaseConfiguring
+			case "CONFIGURED":
+				phase = PhaseReloading
+			case "RELOADED":
+			case "SUCCESS":
+				terminal, outcome, code = true, OutcomeSuccess, ""
+			case "RESTART_NEEDED":
+				terminal, outcome, code = true, OutcomeRestartNeeded, ""
+			case "FAILED":
+				if len(fields) != 2 || !validFailCode(fields[1]) {
+					ok = false
+				} else {
+					terminal, outcome, code = true, "", fields[1]
+				}
+			default:
+				ok = false
+			}
+		}
+		if !ok {
+			visible = append(visible, line)
+		}
+	}
+	if len(visible) > 0 {
+		run.Log = strings.Join(visible, "\n") + "\n"
+	}
+	switch {
+	case terminal && active:
+		run.State, run.Outcome, run.ErrorCode = StateFinalizing, outcome, code
+	case terminal && code == "":
+		run.State, run.Outcome = StateSucceeded, outcome
+	case terminal:
+		run.State, run.ErrorCode = StateFailed, code
+	case active:
+		run.State, run.Phase = StateRunning, phase
+	case !started:
+		run.State, run.ErrorCode = StateFailed, FailStart
+	default:
+		run.State, run.ErrorCode = StateFailed, FailNoResult
+	}
+	return run
+}
