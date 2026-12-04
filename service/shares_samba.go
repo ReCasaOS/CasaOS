@@ -101,7 +101,7 @@ func sambaSection(share model2.SharesDBModel) string {
 // usable.
 //
 // smb.casa.conf is included by smb.conf, and casaos-wsdd.service declares
-// PartOf=smbd.service: a configuration smbd refuses does not merely break
+// PartOf=smbd.service (smb.service where that is Samba's unit): a configuration smbd refuses does not merely break
 // sharing, it takes network discovery down with it, and neither failure is
 // reported anywhere. Checking first is what stops one bad share from silently
 // disabling both.

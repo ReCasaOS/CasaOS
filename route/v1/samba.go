@@ -32,7 +32,7 @@ import (
 // service
 
 func GetSambaStatus(ctx echo.Context) error {
-	if status, err := systemctl.IsServiceRunning("smbd"); err != nil || !status {
+	if status, err := systemctl.IsServiceRunning(service.SambaUnitName()); err != nil || !status {
 		return ctx.JSON(http.StatusInternalServerError, model.Result{
 			Success: common_err.SERVICE_NOT_RUNNING,
 			Message: common_err.GetMsg(common_err.SERVICE_NOT_RUNNING),

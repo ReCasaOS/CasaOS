@@ -10,9 +10,41 @@ readonly DISCOVERY_CONFIG_PATH="/etc/casaos/smb-discovery.conf"
 readonly DISCOVERY_CONFIG_SAMPLE="/etc/casaos/smb-discovery.conf.sample"
 readonly CASAOS_SMB_MARKER="# Copyright (c) 2021-2022 CasaOS Inc. All rights reserved."
 readonly DISCOVERY_SERVICE="casaos-wsdd.service"
+readonly WSDD_DROPIN_DIR="${CASAOS_WSDD_DROPIN_DIR:-/etc/systemd/system/casaos-wsdd.service.d}"
 
 warning() {
     echo "CasaOS SMB discovery: $1" >&2
+}
+
+# the Samba unit: smbd on Debian and Ubuntu, smb on Rocky Linux and AlmaLinux
+samba_unit() {
+    if systemctl list-unit-files smbd.service >/dev/null 2>&1; then
+        echo smbd
+    elif systemctl list-unit-files smb.service >/dev/null 2>&1; then
+        echo smb
+    else
+        echo smbd
+    fi
+}
+
+# casaos-wsdd.service names smbd.service; where Samba's unit is smb, a drop-in
+# points it at smb.service instead. Elsewhere the drop-in must not exist.
+write_samba_unit_dropin() {
+    local dropin="${WSDD_DROPIN_DIR}/10-samba-unit.conf"
+
+    if [[ "$(samba_unit)" != smb ]]; then
+        rm -f "${dropin}"
+        return 0
+    fi
+
+    mkdir -p "${WSDD_DROPIN_DIR}" && cat >"${dropin}" <<'EOF'
+[Unit]
+Requires=
+Requires=smb.service
+PartOf=
+PartOf=smb.service
+After=smb.service
+EOF
 }
 
 ensure_discovery_config() {
@@ -60,8 +92,10 @@ ensure_samba_mdns() {
 
     rm -f "${backup_path}"
 
-    if systemctl is-active --quiet smbd 2>/dev/null; then
-        systemctl restart smbd >/dev/null 2>&1 || warning "could not restart smbd after enabling mDNS"
+    local unit
+    unit=$(samba_unit)
+    if systemctl is-active --quiet "${unit}" 2>/dev/null; then
+        systemctl restart "${unit}" >/dev/null 2>&1 || warning "could not restart ${unit} after enabling mDNS"
     fi
 }
 
@@ -82,17 +116,20 @@ enable_wsdd() {
         return 0
     fi
 
+    write_samba_unit_dropin || warning "could not write the Samba unit drop-in for ${DISCOVERY_SERVICE}"
     systemctl daemon-reload >/dev/null 2>&1 || warning "could not reload systemd"
     systemctl enable "${DISCOVERY_SERVICE}" >/dev/null 2>&1 || {
         warning "could not enable ${DISCOVERY_SERVICE}"
         return 0
     }
 
-    if systemctl is-active --quiet smbd 2>/dev/null; then
+    local unit
+    unit=$(samba_unit)
+    if systemctl is-active --quiet "${unit}" 2>/dev/null; then
         systemctl start "${DISCOVERY_SERVICE}" >/dev/null 2>&1 || \
             warning "could not start ${DISCOVERY_SERVICE}"
     else
-        warning "smbd is not active; ${DISCOVERY_SERVICE} will start with smbd"
+        warning "${unit} is not active; ${DISCOVERY_SERVICE} will start with ${unit}"
     fi
 }
 
