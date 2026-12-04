@@ -18,7 +18,7 @@ jobs:
     # Skip forks / anywhere the key is not configured instead of hard-failing.
     if: github.repository == 'ReCasaOS/CasaOS'
     steps:
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@v9
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_MODEL: gpt-4o-mini
