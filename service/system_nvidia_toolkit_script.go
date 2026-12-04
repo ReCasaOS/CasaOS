@@ -24,6 +24,9 @@ const (
 	// seconds between two looks.
 	nvidiaToolkitWait = 60
 	nvidiaToolkitPoll = 2
+	// nvidiaToolkitMaxSeconds is how long the unit may run at all: a download, apt's lock (120 s), an
+	// install and the wait above take minutes; a hung apt must not keep the box's maintenance busy.
+	nvidiaToolkitMaxSeconds = 900
 )
 
 // nvidiaToolkitScript is run as `/bin/sh -c <this>`, through systemdShellArg. It is POSIX sh, for dash:
@@ -285,8 +288,13 @@ func nvidiaToolkitArgs(nonce, logPath, arch string) ([]string, error) {
 		"--collect",
 		"--unit=" + nvidiatoolkit.Unit,
 		"--property=Type=exec",
+		// at the limit systemd stops the unit as systemctl stop does: SIGTERM to the whole unit, whose trap
+		// undoes the step under way and writes FAILED, then SIGKILL after the stop timeout (90 s by default)
+		"--property=RuntimeMaxSec=" + strconv.Itoa(nvidiaToolkitMaxSeconds),
 		"--description=CasaOS NVIDIA toolkit",
 		"--setenv=DEBIAN_FRONTEND=noninteractive",
+		// apt's install runs needrestart's hook where it is installed (Ubuntu Server): no service restarted
+		"--setenv=NEEDRESTART_SUSPEND=1",
 		"--setenv=CASAOS_NT_NONCE=" + nonce,
 		"--setenv=CASAOS_NT_LOG=" + logPath,
 		"--setenv=CASAOS_NT_ARCH=" + arch,

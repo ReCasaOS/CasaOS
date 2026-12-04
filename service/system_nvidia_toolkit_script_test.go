@@ -1038,8 +1038,13 @@ func TestNvidiaToolkitArgs(t *testing.T) {
 		"--collect",
 		"--unit=casaos-nvidia-toolkit.service",
 		"--property=Type=exec",
+		// a hung apt does not keep the box's maintenance busy for ever: systemd stops the unit as
+		// systemctl stop does (SIGTERM, whose trap undoes and writes FAILED)
+		"--property=RuntimeMaxSec=900",
 		"--description=CasaOS NVIDIA toolkit",
 		"--setenv=DEBIAN_FRONTEND=noninteractive",
+		// needrestart (Ubuntu Server) restarts no service under a job that promises none
+		"--setenv=NEEDRESTART_SUSPEND=1",
 		"--setenv=CASAOS_NT_NONCE=" + scriptNonce,
 		"--setenv=CASAOS_NT_LOG=" + logPath,
 		"--setenv=CASAOS_NT_ARCH=arm64",
