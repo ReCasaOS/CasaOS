@@ -259,3 +259,11 @@ func reason(err error) string {
 	}
 	return text
 }
+
+// Client is the guarded client of a widget, for the other reader of an address the owner
+// typed (pkg/monitors): no loopback, no proxy, no redirect followed, 5 s in all.
+func Client(insecureTLS bool) *http.Client { return newClient(insecureTLS, guard) }
+
+// Reason is why a read through Client failed, in a text that can be shown and kept: it
+// never quotes the address.
+func Reason(err error) string { return reason(err) }

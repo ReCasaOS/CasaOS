@@ -38,6 +38,7 @@ import (
 	"github.com/ReCasaOS/CasaOS/pkg/fleet"
 	"github.com/ReCasaOS/CasaOS/pkg/hoststats"
 	"github.com/ReCasaOS/CasaOS/pkg/modulecmd"
+	"github.com/ReCasaOS/CasaOS/pkg/monitors"
 	"github.com/ReCasaOS/CasaOS/pkg/share"
 	"github.com/ReCasaOS/CasaOS/pkg/sqlite"
 	"github.com/ReCasaOS/CasaOS/pkg/telemetry"
@@ -215,6 +216,11 @@ func main() {
 	// Public sharing hears the apps come and go (an uninstalled app is unshared): set before Run, the bus reads it unguarded.
 	alerts.Default.OnAppEvent = share.Default.OnAppEvent
 	go alerts.Default.Run(context.Background())
+	// The addresses the owner has the box watch: one alert when an address stops answering, resolved when it answers
+	// again. Nothing is read while an update of Docker or an upgrade of the system holds the apps down.
+	monitors.Default.Changed = alerts.Default.MonitorDown
+	monitors.Default.Paused = alerts.Default.Muted
+	go monitors.Default.Run(context.Background())
 	// The fleet: this box can be the master of the owner's other boxes, or a member of one. A member executes what its
 	// master relays through this box's own gateway, with the identity of the box's services; a master raises one alert
 	// when a box has been gone ten minutes. Set before Run, which dials at once when member.json exists. Image-managed

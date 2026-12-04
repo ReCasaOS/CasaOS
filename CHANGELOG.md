@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Watched addresses.** The owner names up to twenty addresses and the box asks each one every minute, dashboard open or not, through the guarded client of the API widgets (no loopback, no redirect followed, 5 s).
+  - an address answers when its status is 2xx or 3xx; it is down after three failed reads in a row, and up again at the first answer
+  - `GET|POST /v1/sys/monitors`, `PUT|DELETE /v1/sys/monitors/{id}`: each address comes with its state, the status and the time of its last read, or why that read failed (owner only: the Gateway opens none of these to the other accounts)
+  - a new alert category, `monitors`: one alert when an address goes down, resolved when it answers again; the message names the address by the name the owner gave it, never by its URL
+  - nothing is read while an update of Docker or an upgrade of the system holds the apps down
+  - the list is in `/var/lib/casaos/monitors.json` (root, 0600); the states are in memory, so a restart of the core starts every address anew
 - **Fleet.** A box can be the master of your other boxes. Each one joins with a code from the master and keeps an outbound WebSocket to `/v1/fleet/tunnel`: no port opens on a member, Tailscale or not. A member checks the master's certificate the usual way, or, when that fails, against the fingerprint in the code (the default self-signed certificate).
   - the master relays a fixed table of each box's own routes and nothing else, checked on both sides: version, OS, utilization, modules, health, packages and their update, the ReCasaOS update, the apps (list, start, stop, restart, update, image check) and the virtual machines (list, start, shutdown, reboot, force-off), and the backup routes the master needs (runs, schedules and running them now, verifications and their schedule, a restic destination's status and check); everything else is 403
   - the member runs them through its own gateway with the identity of its services, so the box's own refusals (an update during a backup, Docker left out) still hold
