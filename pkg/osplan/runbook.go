@@ -1500,7 +1500,8 @@ var aptBlocks = []blockSpec{
 						b.WriteString("  mv -f \"$APT_ETC/sources.list.casaos-new\" \"$APT_ETC/sources.list\"\n")
 					}
 				}
-				byHand := "  echo " + shQ("To put Docker's source back by hand, when it is published: "+dockerByHand(c)) + "\n"
+				// printf, not echo: dash's echo reads the \1 of the .sources sed as a byte
+				byHand := "  printf '%s\\n' " + shQ("To put Docker's source back by hand, when it is published: "+dockerByHand(c)) + "\n"
 				b.WriteString(c.dockerAnswers(byHand))
 			}
 			for _, pa := range c.plan.Paused {
@@ -1579,7 +1580,7 @@ func tailscaleBack(c *rbCtx, pa Paused) string {
 
 // dockerByHand is the plain commands that put Docker's paused source back by hand, for the lines of block 8 that stop, or that leave it paused: the file that
 // the hop put aside is moved back and its codename changed, a line of sources.list has its mark taken off and its codename changed. The names are the plan's
-// (apt's file names: letters, digits and a few signs), and the text has no quote that an echo in single quotes could not carry.
+// (apt's file names: letters, digits and a few signs), and the text has no quote that single quotes could not carry.
 func dockerByHand(c *rbCtx) string {
 	var parts []string
 	for _, pa := range c.plan.Paused {

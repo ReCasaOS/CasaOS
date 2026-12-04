@@ -889,18 +889,18 @@ if [ "$rc" = 0 ]; then
   fi
 elif [ "$rc" = 22 ] && { [ "$code" = 404 ] || [ "$code" = 403 ] || [ "$code" = 410 ]; }; then
   echo "Docker publishes nothing for trixie yet (download.docker.com answered the status $code for its Release file): its source stays paused."
-  echo 'To put Docker'\''s source back by hand, when it is published: mv /etc/apt/sources.list.d/docker.list.casaos-paused /etc/apt/sources.list.d/docker.list   then:   sed -i "s/ bookworm / trixie /" /etc/apt/sources.list.d/docker.list   then:   apt-get update'
+  printf '%s\n' 'To put Docker'\''s source back by hand, when it is published: mv /etc/apt/sources.list.d/docker.list.casaos-paused /etc/apt/sources.list.d/docker.list   then:   sed -i "s/ bookworm / trixie /" /etc/apt/sources.list.d/docker.list   then:   apt-get update'
 elif [ "$rc" = 22 ]; then
   echo "STOP: download.docker.com answered the error status $code, which does not say that it publishes nothing (429 and 5xx are the server's own trouble, and pass): wait a little, then run this block again. Docker's source stays paused until it has been asked."
-  echo 'To put Docker'\''s source back by hand, when it is published: mv /etc/apt/sources.list.d/docker.list.casaos-paused /etc/apt/sources.list.d/docker.list   then:   sed -i "s/ bookworm / trixie /" /etc/apt/sources.list.d/docker.list   then:   apt-get update'
+  printf '%s\n' 'To put Docker'\''s source back by hand, when it is published: mv /etc/apt/sources.list.d/docker.list.casaos-paused /etc/apt/sources.list.d/docker.list   then:   sed -i "s/ bookworm / trixie /" /etc/apt/sources.list.d/docker.list   then:   apt-get update'
   exit 1
 elif [ "$rc" = 127 ]; then
   echo "STOP: curl is not installed, so Docker's repository cannot be asked about trixie. Install it: apt-get install curl   then run this block again."
-  echo 'To put Docker'\''s source back by hand, when it is published: mv /etc/apt/sources.list.d/docker.list.casaos-paused /etc/apt/sources.list.d/docker.list   then:   sed -i "s/ bookworm / trixie /" /etc/apt/sources.list.d/docker.list   then:   apt-get update'
+  printf '%s\n' 'To put Docker'\''s source back by hand, when it is published: mv /etc/apt/sources.list.d/docker.list.casaos-paused /etc/apt/sources.list.d/docker.list   then:   sed -i "s/ bookworm / trixie /" /etc/apt/sources.list.d/docker.list   then:   apt-get update'
   exit 1
 else
   echo "STOP: curl could not reach download.docker.com (exit $rc: 6 no name, 7 no connection, 28 too slow): the network is probably not up yet. Wait a little, then run this block again. Docker's source stays paused until it has been asked."
-  echo 'To put Docker'\''s source back by hand, when it is published: mv /etc/apt/sources.list.d/docker.list.casaos-paused /etc/apt/sources.list.d/docker.list   then:   sed -i "s/ bookworm / trixie /" /etc/apt/sources.list.d/docker.list   then:   apt-get update'
+  printf '%s\n' 'To put Docker'\''s source back by hand, when it is published: mv /etc/apt/sources.list.d/docker.list.casaos-paused /etc/apt/sources.list.d/docker.list   then:   sed -i "s/ bookworm / trixie /" /etc/apt/sources.list.d/docker.list   then:   apt-get update'
   exit 1
 fi
 aptq update || echo "apt-get update did not go through (another package manager may hold the lock of the lists: apt-get update does not wait for it): run it again."
