@@ -32,14 +32,10 @@ const (
 	PhaseRepository  = "repository"
 	PhaseInstalling  = "installing"
 	PhaseConfiguring = "configuring"
-	PhaseReloading   = "reloading"
 )
 
 // Run.Outcome
-const (
-	OutcomeSuccess       = "success"
-	OutcomeRestartNeeded = "restart_needed"
-)
+const OutcomeSuccess = "success"
 
 // Run.ErrorCode
 const (
@@ -48,16 +44,17 @@ const (
 	FailRepository = "repository"
 	FailInstall    = "install"
 	FailConfigure  = "configure"
-	FailReload     = "reload"
-	FailStart      = "start"
-	FailNoResult   = "no_result"
+	// FailStart is a unit systemd could not start: the core writes it, in the log's last line.
+	FailStart = "start"
+	// FailNoResult is the reader's own: a run whose unit ended without a terminal marker. No line says it.
+	FailNoResult = "no_result"
 )
 
 type Run struct {
 	State     string `json:"state"`      // idle | running | finalizing | succeeded | failed
-	Phase     string `json:"phase"`      // preparing | repository | installing | configuring | reloading; "" once the run is over
-	Outcome   string `json:"outcome"`    // "" | success | restart_needed
-	ErrorCode string `json:"error_code"` // guard | key | repository | install | configure | reload | start | no_result
+	Phase     string `json:"phase"`      // preparing | repository | installing | configuring; "" once the run is over
+	Outcome   string `json:"outcome"`    // "" | success
+	ErrorCode string `json:"error_code"` // guard | key | repository | install | configure | start | no_result
 	Log       string `json:"log"`        // the log without the marker lines
 }
 
@@ -81,9 +78,10 @@ func markerOf(line, nonce string) (name string, fields []string, ok bool) {
 	return name, strings.Fields(rest), true
 }
 
+// validFailCode says whether a code is one a FAILED line carries: the unit's, and the core's start.
 func validFailCode(code string) bool {
 	switch code {
-	case FailGuard, FailKey, FailRepository, FailInstall, FailConfigure, FailReload, FailStart, FailNoResult:
+	case FailGuard, FailKey, FailRepository, FailInstall, FailConfigure, FailStart:
 		return true
 	}
 	return false
@@ -91,7 +89,9 @@ func validFailCode(code string) bool {
 
 // ParseRun rebuilds a run from its log; active says whether the unit still runs. The nonce is the
 // one on the first line, which must be a QUEUED marker; without one the run is idle. After that a
-// marker counts only with that nonce and a time as its first field; the last valid terminal wins.
+// marker counts only with that nonce and a time and nothing more (FAILED: and its code), as dockerpkg reads
+// its own; a phase marker counts once, which a later copy of it does not change, and the last valid terminal
+// wins. A line that is no marker (a second QUEUED among them) is the log shown.
 func ParseRun(log string, active bool) Run {
 	head, tail, _ := strings.Cut(log, "\n")
 	first := strings.Split(strings.TrimRight(head, "\r"), " ")
@@ -104,7 +104,7 @@ func ParseRun(log string, active bool) Run {
 	nonce := first[1]
 	var run Run
 	var visible []string
-	started, phase := false, PhasePreparing
+	var started, repository, installed bool
 	terminal, outcome, code := false, "", ""
 	lines := strings.Split(tail, "\n")
 	if n := len(lines); n > 0 && lines[n-1] == "" {
@@ -120,22 +120,19 @@ func ParseRun(log string, active bool) Run {
 				ok = false
 			}
 		}
+		if ok && name != "FAILED" && len(fields) != 1 {
+			ok = false
+		}
 		if ok {
 			switch name {
 			case "STARTED":
-				started, phase = true, PhaseRepository
+				started = true
 			case "REPOSITORY":
-				phase = PhaseInstalling
+				repository = true
 			case "INSTALLED":
-				phase = PhaseConfiguring
-			case "CONFIGURED":
-				phase = PhaseReloading
-			case "RELOADED":
-				phase = PhaseReloading // the final check
+				installed = true
 			case "SUCCESS":
 				terminal, outcome, code = true, OutcomeSuccess, ""
-			case "RESTART_NEEDED":
-				terminal, outcome, code = true, OutcomeRestartNeeded, ""
 			case "FAILED":
 				if len(fields) != 2 || !validFailCode(fields[1]) {
 					ok = false
@@ -152,6 +149,15 @@ func ParseRun(log string, active bool) Run {
 	}
 	if len(visible) > 0 {
 		run.Log = strings.Join(visible, "\n") + "\n"
+	}
+	phase := PhasePreparing
+	switch {
+	case installed:
+		phase = PhaseConfiguring
+	case repository:
+		phase = PhaseInstalling
+	case started:
+		phase = PhaseRepository
 	}
 	switch {
 	case terminal && active:
