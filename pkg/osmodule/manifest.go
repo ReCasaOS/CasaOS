@@ -249,7 +249,7 @@ func listOf(field string, values []string, valid func(string) bool, max int) err
 var (
 	reservedUnits = []string{
 		"casaos-update.service", "casaos-package-update.service", "casaos-docker-update.service", "casaos-os-upgrade.service", "casaos-os-upgrade-measure.service",
-		"casaos-update-modules.service",
+		"casaos-update-modules.service", "casaos-nvidia-toolkit.service",
 		"casaos.service", "casaos-gateway.service", "casaos-user-service.service", "casaos-message-bus.service", "casaos-local-storage.service", "casaos-app-management.service",
 		"rclone.service", "casaos-wsdd.service",
 		"apt-daily.service", "apt-daily-upgrade.service",

@@ -408,6 +408,10 @@ func registerHostManagement(v1SysGroup *echo.Group) {
 	// refresh token. The status is read-only and takes what the group takes.
 	v1SysGroup.POST("/docker/update", v1.StartDockerUpdate, headerTokenOnly)
 	v1SysGroup.GET("/docker/update/status", v1.GetDockerUpdateStatus)
+	// The NVIDIA Container Toolkit's install job: the start takes the token in the header, as the update
+	// of Docker. Owner only, as every route the Gateway's table does not open.
+	v1SysGroup.POST("/nvidia-toolkit/install", v1.StartNvidiaToolkit, headerTokenOnly)
+	v1SysGroup.GET("/nvidia-toolkit/status", v1.GetNvidiaToolkitStatus)
 
 	v1SysGroup.POST("/stop", v1.PostKillCasaOS)
 

@@ -81,6 +81,11 @@ type SystemService interface {
 	// OnDockerUpdateQueued sets what is called when a run of the Docker update has its log: it
 	// must return at once.
 	OnDockerUpdateQueued(queued func())
+	// StartNvidiaToolkit starts the job that installs the NVIDIA Container Toolkit. A refusal says why it
+	// did not start; an error is the box failing to start it. The status comes with both.
+	StartNvidiaToolkit(ctx context.Context) (NvidiaToolkitStatus, *NvidiaToolkitRefusal, error)
+	// NvidiaToolkitStatus says how the toolkit's job is going, or how it went.
+	NvidiaToolkitStatus(ctx context.Context) NvidiaToolkitStatus
 	// GetSystemOS is the operating system and how long its security updates last: it only reads.
 	GetSystemOS() ossupport.Report
 	// GetSystemOSReadiness is the report of whether the box could be upgraded to the next release of

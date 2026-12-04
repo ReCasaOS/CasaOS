@@ -379,7 +379,7 @@ func TestDpkgIsQuietWhenItSaysNothingAndEndsWell(t *testing.T) {
 
 func TestTheUnitsOfReCasaOSAreTheOnesTheBoxHasFilesFor(t *testing.T) {
 	f := healthyBox(t)
-	f.dir("/etc/systemd/system", "casaos-extra.timer", "casaos.service.d", "casaos-os-upgrade.service", "casaos-update.service", "casaos-package-update.service", "casaos-docker-update.service", "casaosx.conf", "mycasaos.service", "casaos-x.socket", "casaos-y.path", "casaos-z.mount", "casaos-gateway.service")
+	f.dir("/etc/systemd/system", "casaos-extra.timer", "casaos.service.d", "casaos-os-upgrade.service", "casaos-update.service", "casaos-package-update.service", "casaos-docker-update.service", "casaos-nvidia-toolkit.service", "casaosx.conf", "mycasaos.service", "casaos-x.socket", "casaos-y.path", "casaos-z.mount", "casaos-gateway.service")
 	for _, unit := range []string{"casaos-extra.timer", "casaos-x.socket", "casaos-y.path"} {
 		f.on("inactive\n", 0, argvUnit(unit)...)
 	}
@@ -394,7 +394,7 @@ func TestTheUnitsOfReCasaOSAreTheOnesTheBoxHasFilesFor(t *testing.T) {
 		t.Errorf("units = %v, want %v (the transient units of the core and the files that are not units are not asked about)", got.Units, want)
 	}
 	for _, argv := range f.asked {
-		if argv[0] == "systemctl" && len(argv) > 2 && strings.Contains(argv[2], "update") || strings.Contains(strings.Join(argv, " "), "casaos-os-upgrade") {
+		if argv[0] == "systemctl" && len(argv) > 2 && strings.Contains(argv[2], "update") || strings.Contains(strings.Join(argv, " "), "casaos-os-upgrade") || strings.Contains(strings.Join(argv, " "), "casaos-nvidia-toolkit") {
 			t.Errorf("a transient unit was asked about: %q", argv)
 		}
 	}
@@ -714,5 +714,12 @@ func TestTheFactsOfABoxThatAnswersNothingAreAllUnknown(t *testing.T) {
 	}
 	if got.Docker.State != "" || got.System != "" || got.Kernel != "" {
 		t.Errorf("an empty box has answers: %+v", got)
+	}
+}
+
+// The toolkit job is a transient unit of the core as the Docker update is.
+func TestTheTransientUnitsNameTheToolkitJob(t *testing.T) {
+	if slices.Contains(transientUnits, "casaos-docker-update.service") && !slices.Contains(transientUnits, "casaos-nvidia-toolkit.service") {
+		t.Errorf("transientUnits names the Docker update and not the toolkit job: %v", transientUnits)
 	}
 }

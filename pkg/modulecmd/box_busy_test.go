@@ -12,7 +12,7 @@ import (
 // The units that say a package manager is at work are the ones the readiness report of the upgrade asks about, and the units that update ReCasaOS itself.
 func TestEveryUnitOfAPackageManagerMakesThePlanBusy(t *testing.T) {
 	units := []string{
-		"casaos-update.service", "casaos-package-update.service", "casaos-docker-update.service", "casaos-os-upgrade.service",
+		"casaos-update.service", "casaos-package-update.service", "casaos-docker-update.service", "casaos-os-upgrade.service", "casaos-nvidia-toolkit.service",
 		"apt-daily.service", "apt-daily-upgrade.service",
 	}
 	for _, unit := range units {
@@ -77,4 +77,11 @@ func checkOf(plan map[string]any, code string) map[string]any {
 		}
 	}
 	return nil
+}
+
+// The toolkit job changes the box's packages as the Docker update does: the box waits for both or neither.
+func TestTheCasaosUnitsNameTheToolkitJob(t *testing.T) {
+	if slices.Contains(casaosUnits, "casaos-docker-update.service") && !slices.Contains(casaosUnits, "casaos-nvidia-toolkit.service") {
+		t.Errorf("casaosUnits names the Docker update and not the toolkit job: %v", casaosUnits)
+	}
 }

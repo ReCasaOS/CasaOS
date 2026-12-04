@@ -262,6 +262,58 @@ func GetDockerUpdateStatus(ctx echo.Context) error {
 	})
 }
 
+// nvidiaToolkitRefused is the data of a refusal: the status, whose error_code is the refusal's code, and
+// the names the refusal is about (the missing tools, the busy apps), never null.
+type nvidiaToolkitRefused struct {
+	service.NvidiaToolkitStatus
+	RefusalDetail []string `json:"refusal_detail"`
+}
+
+// @Summary install the NVIDIA Container Toolkit, so that Docker can give the card to apps
+// @Produce application/json
+// @Tags sys
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Failure 400 {object} model.Result "the body is not empty"
+// @Failure 409 {object} model.Result "refused: data.error_code says why, data.refusal_detail what it is about"
+// @Failure 501 {object} model.Result "this box cannot run the job"
+// @Router /sys/nvidia-toolkit/install [post]
+func StartNvidiaToolkit(ctx echo.Context) error {
+	if n, _ := io.ReadFull(ctx.Request().Body, make([]byte, 1)); n > 0 {
+		return ctx.JSON(http.StatusBadRequest, model.Result{Success: http.StatusBadRequest, Message: "the body must be empty"})
+	}
+	status, refusal, err := service.MyService.System().StartNvidiaToolkit(ctx.Request().Context())
+	switch {
+	case refusal != nil:
+		code := http.StatusConflict
+		if refusal.Code == service.NvidiaRefusalUnsupported {
+			code = http.StatusNotImplemented
+		}
+		detail := refusal.Detail
+		if detail == nil {
+			detail = []string{}
+		}
+		return ctx.JSON(code, model.Result{Success: code, Message: "the NVIDIA toolkit job did not start: " + refusal.Code, Data: nvidiaToolkitRefused{status, detail}})
+	case err != nil:
+		return ctx.JSON(http.StatusInternalServerError, model.Result{Success: http.StatusInternalServerError, Message: err.Error(), Data: status})
+	}
+	return ctx.JSON(http.StatusOK, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: status})
+}
+
+// @Summary how the job that installs the NVIDIA Container Toolkit is going, or how it went
+// @Produce application/json
+// @Tags sys
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Router /sys/nvidia-toolkit/status [get]
+func GetNvidiaToolkitStatus(ctx echo.Context) error {
+	return ctx.JSON(http.StatusOK, model.Result{
+		Success: common_err.SUCCESS,
+		Message: common_err.GetMsg(common_err.SUCCESS),
+		Data:    service.MyService.System().NvidiaToolkitStatus(ctx.Request().Context()),
+	})
+}
+
 // @Summary the operating system, and how long its security updates last
 // @Produce application/json
 // @Tags sys
