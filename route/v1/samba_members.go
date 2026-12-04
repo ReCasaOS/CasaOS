@@ -158,6 +158,10 @@ type reownPlan struct {
 	oldUID   int
 	uid, gid int
 	prune    []string
+	// acl: the share let its owner in by an ACL, so what it made inside has
+	// the folder's owner and oldGID's group, and the old owner's entries
+	acl    bool
+	oldGID int
 }
 
 // skippedReown is set when an owner change leaves the old owner's files as
@@ -222,17 +226,11 @@ func moveShareOwnership(path, from, to string) (*reownPlan, *skippedReown, error
 	}
 
 	if !owned {
-		if err := releaseShare(path, from); err != nil {
-			return nil, nil, err
-		}
+		return moveKeptFolder(path, from, to, oldUID, uid, gid)
 	}
 
 	if err := restrictShare(path, to); err != nil {
 		return nil, nil, err
-	}
-
-	if !owned {
-		return nil, &skippedReown{path: path, reason: skipNotOwned}, nil
 	}
 
 	// root's files are never handed over, and the same uid has nothing to move
@@ -245,6 +243,39 @@ func moveShareOwnership(path, from, to string) (*reownPlan, *skippedReown, error
 	}
 
 	return &reownPlan{path: path, oldUID: oldUID, uid: uid, gid: gid}, nil, nil
+}
+
+// moveKeptFolder moves a share whose folder is not the old owner's: the old
+// owner's entry goes before the new owner gets in. Where the share let its
+// owner in by an ACL, what the share made inside (its group is the old owner's)
+// is handed over the same way, entries and group; any other folder keeps its
+// files as they are.
+func moveKeptFolder(path, from, to string, oldUID, uid, gid int) (*reownPlan, *skippedReown, error) {
+	byACL := folderHasEntry(path, oldUID)
+
+	if err := releaseShare(path, from); err != nil {
+		return nil, nil, err
+	}
+
+	if err := restrictShare(path, to); err != nil {
+		return nil, nil, err
+	}
+
+	old, err := lookupUser(from)
+	if !byACL || err != nil || oldUID == uid {
+		return nil, &skippedReown{path: path, reason: skipNotOwned}, nil
+	}
+
+	oldGID, err := strconv.Atoi(old.Gid)
+	if err != nil || oldGID == 0 {
+		return nil, &skippedReown{path: path, reason: skipNotOwned}, nil
+	}
+
+	if reownRefused(path) {
+		return nil, &skippedReown{path: path, reason: skipContainers}, nil
+	}
+
+	return &reownPlan{path: path, oldUID: oldUID, oldGID: oldGID, uid: uid, gid: gid, acl: true}, nil, nil
 }
 
 // previousOwnerUID is the uid whose files an owner change hands over, and
@@ -263,15 +294,21 @@ func previousOwnerUID(from string, folderUID int) (int, bool) {
 		return folderUID, false
 	}
 
-	// the account is gone: the folder's uid is its, unless an account has it
+	// the account is gone: the folder's uid is its, if it is a share account's
+	// uid no account has now; a container's uid outside that range never is
+	if !service.InShareAccountRange(folderUID) {
+		return folderUID, false
+	}
+
 	_, err = lookupUID(strconv.Itoa(folderUID))
 
 	return folderUID, errors.As(err, new(user.UnknownUserIdError))
 }
 
 var (
-	lookupUser = user.Lookup
-	lookupUID  = user.LookupId
+	lookupUser     = user.Lookup
+	lookupUID      = user.LookupId
+	folderHasEntry = service.FolderHasEntry
 )
 
 // folderState is a share folder's owner, mode and ACL, as an undo puts it back.
@@ -302,11 +339,13 @@ var restoreFolder = func(path string, state folderState) error {
 		return err
 	}
 
-	if err := os.Chmod(path, state.mode); err != nil {
+	// the ACL before the mode: with an ACL a chmod sets the mask, and putting the entries back afterwards
+	// would leave the group's bits as the entries say rather than as they were
+	if err := service.PutFolderACL(path, state.acl); err != nil {
 		return err
 	}
 
-	return service.PutFolderACL(path, state.acl)
+	return os.Chmod(path, state.mode)
 }
 
 // reownRefused says whether a share's folder holds data of containers whose
@@ -404,7 +443,12 @@ func runReown(plan reownPlan) {
 	// cannot send it elsewhere. -xdev stays off disks mounted inside, and other
 	// shares inside are pruned. chown goes on past a file it cannot change
 	// (EPERM, a read-only mount) and --from checks the owner once more.
-	output, err := exec.Command("find", reownArgs(plan, mountPointsUnder(plan.path))...).CombinedOutput()
+	args := reownArgs(plan, mountPointsUnder(plan.path))
+	if plan.acl {
+		args = aclWalkArgs(plan, mountPointsUnder(plan.path))
+	}
+
+	output, err := exec.Command("find", args...).CombinedOutput()
 	if err != nil {
 		logger.Error("some of a share's files could not be handed to its new owner",
 			zap.String("path", plan.path), zap.String("output", strings.TrimSpace(string(output))), zap.Error(err))
@@ -432,12 +476,32 @@ func reownArgs(plan reownPlan, skip []string) []string {
 		args = append(args, ")", "-prune", "-o")
 	}
 
+	if plan.acl {
+		return args
+	}
+
 	return append(args,
 		"-uid", strconv.Itoa(plan.oldUID),
 		"-execdir", "chown", "-h",
 		fmt.Sprintf("--from=+%d", plan.oldUID),
 		fmt.Sprintf("+%d:+%d", plan.uid, plan.gid),
 		"{}", "+")
+}
+
+// aclWalkArgs are find's arguments for the walk of a share that let its owner
+// in by an ACL: on the files and folders of the old owner's group, never a
+// link (setfacl would follow it), the old owner's entries become the new
+// owner's, and then the group. The + makes chown read the ids as numbers.
+func aclWalkArgs(plan reownPlan, skip []string) []string {
+	oldU, newU := strconv.Itoa(plan.oldUID), strconv.Itoa(plan.uid)
+
+	return append(reownArgs(plan, skip),
+		"-group", strconv.Itoa(plan.oldGID), "(",
+		"(", "-type", "f", "-execdir", "setfacl", "-m", "u:"+newU+":rwX", "-x", "u:"+oldU, "{}", "+", ")",
+		"-o",
+		"(", "-type", "d", "-execdir", "setfacl", "-m", "u:"+newU+":rwx,d:u:"+newU+":rwx", "-x", "u:"+oldU+",d:u:"+oldU, "{}", "+", ")",
+		")",
+		"-execdir", "chown", "-h", fmt.Sprintf("--from=:+%d", plan.oldGID), fmt.Sprintf(":+%d", plan.gid), "{}", "+")
 }
 
 // globEscape makes a path match itself in find's -path.

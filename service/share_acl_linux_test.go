@@ -117,7 +117,7 @@ func TestShareACLKeepsTheFolderAsItIs(t *testing.T) {
 		t.Fatal("the account cannot write the folder")
 	}
 
-	// the share goes: the entries go, the app keeps its folder
+	// the share goes: the entries go, and the mask and default ACL they brought, the app keeps its folder
 	if err := ReleaseShareFromUser(path, name); err != nil {
 		t.Fatal(err)
 	}
@@ -126,22 +126,52 @@ func TestShareACLKeepsTheFolderAsItIs(t *testing.T) {
 		t.Fatalf("after: owner %d mode %o", owner, mode)
 	}
 
-	if acl := aclOf(t, path); strings.Contains(acl, ":"+strconv.Itoa(uid)+":") {
-		t.Fatalf("an entry is left:\n%s", acl)
+	if acl := aclOf(t, path); strings.Contains(acl, ":"+strconv.Itoa(uid)+":") || strings.Contains(acl, "default:") || strings.Contains(acl, "mask::") {
+		t.Fatalf("something is left:\n%s", acl)
 	}
 }
 
-// A folder a guest share left open to everyone is closed when an account protects it.
-func TestShareACLClosesAGuestFolder(t *testing.T) {
-	path := aclFolder(t, 0o777)
+// Root's folder has no app to keep it: it goes to the account, as it always has.
+func TestShareACLHandsRootsFolderToTheAccount(t *testing.T) {
+	path := aclFolder(t, 0o755)
 	name, uid := nobody(t)
 
 	if err := RestrictShareToUser(path, name); err != nil {
 		t.Fatal(err)
 	}
 
-	if owner, mode := ownerAndMode(t, path); owner != 0 || mode&0o002 != 0 {
+	if owner, mode := ownerAndMode(t, path); owner != uid || mode != 0o770 {
 		t.Fatalf("owner %d mode %o", owner, mode)
+	}
+
+	if acl := aclOf(t, path); strings.Contains(acl, ":"+strconv.Itoa(uid)+":") {
+		t.Fatalf("an entry was added:\n%s", acl)
+	}
+}
+
+// A folder a guest share left open to everyone is closed when an account protects it, its other bits kept.
+func TestShareACLClosesAGuestFolder(t *testing.T) {
+	path := aclFolder(t, 0o777)
+	if err := os.Chown(path, 4343, 4343); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(path, 0o777|os.ModeSetgid); err != nil {
+		t.Fatal(err)
+	}
+
+	name, uid := nobody(t)
+	if err := RestrictShareToUser(path, name); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if owner, mode := ownerAndMode(t, path); owner != 4343 || mode&0o002 != 0 || info.Mode()&os.ModeSetgid == 0 {
+		t.Fatalf("owner %d mode %v", owner, info.Mode())
 	}
 
 	if !accountCanWrite(path, uid, uid) {
@@ -150,9 +180,13 @@ func TestShareACLClosesAGuestFolder(t *testing.T) {
 }
 
 // Where the entry does nothing (a mergerfs pool mounted without posix_acl takes it and ignores it), the folder
-// goes to the account as before, and no entry is left behind.
+// goes to the account as before, and nothing is left behind.
 func TestShareACLFallsBackToTheOwnerWhereItDoesNotWork(t *testing.T) {
 	path := aclFolder(t, 0o755)
+	if err := os.Chown(path, 4343, 4343); err != nil {
+		t.Fatal(err)
+	}
+
 	name, uid := nobody(t)
 
 	previous := accountCanWrite
@@ -167,8 +201,8 @@ func TestShareACLFallsBackToTheOwnerWhereItDoesNotWork(t *testing.T) {
 		t.Fatalf("owner %d mode %o", owner, mode)
 	}
 
-	if acl := aclOf(t, path); strings.Contains(acl, ":"+strconv.Itoa(uid)+":") {
-		t.Fatalf("an entry is left:\n%s", acl)
+	if acl := aclOf(t, path); strings.Contains(acl, ":"+strconv.Itoa(uid)+":") || strings.Contains(acl, "default:") {
+		t.Fatalf("something is left:\n%s", acl)
 	}
 
 	// handed to the account, it goes back to root as before
@@ -184,11 +218,15 @@ func TestShareACLFallsBackToTheOwnerWhereItDoesNotWork(t *testing.T) {
 // A folder a share account was given keeps being handed over: an owner change re-owns its files.
 func TestShareACLLeavesAShareAccountsFolderToTheOwner(t *testing.T) {
 	path := aclFolder(t, 0o770)
+	if err := os.Chown(path, 4343, 4343); err != nil {
+		t.Fatal(err)
+	}
+
 	name, uid := nobody(t)
 
-	previous := ownedByShareAccount
-	ownedByShareAccount = func(string) bool { return true }
-	t.Cleanup(func() { ownedByShareAccount = previous })
+	previous := keepsItsOwner
+	keepsItsOwner = func(string) bool { return false }
+	t.Cleanup(func() { keepsItsOwner = previous })
 
 	if err := RestrictShareToUser(path, name); err != nil {
 		t.Fatal(err)
@@ -200,6 +238,23 @@ func TestShareACLLeavesAShareAccountsFolderToTheOwner(t *testing.T) {
 
 	if acl := aclOf(t, path); strings.Contains(acl, ":"+strconv.Itoa(uid)+":") {
 		t.Fatalf("an entry was added:\n%s", acl)
+	}
+}
+
+// A share account deleted from the shell leaves its uid; a container's uid outside the range is never one.
+func TestGoneShareAccountIDIsInTheRangeOnly(t *testing.T) {
+	if GoneShareAccountID(911) || GoneShareAccountID(0) {
+		t.Fatal("a uid outside the range")
+	}
+
+	for uid := 800; uid <= 899; uid++ {
+		if _, err := user.LookupId(strconv.Itoa(uid)); err != nil {
+			if !GoneShareAccountID(uid) {
+				t.Fatalf("%d has no account and is in the range", uid)
+			}
+
+			return
+		}
 	}
 }
 

@@ -2,6 +2,7 @@ package service
 
 import (
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -30,10 +31,31 @@ func grantShareACL(path string, uid, gid int) bool {
 }
 
 // revokeShareACL takes uid's entries off path, by number, which works once its account is gone. An entry that
-// is not there, or a filesystem without ACLs, is no error.
+// is not there, or a filesystem without ACLs, is no error. When no named entry is left, the mask and the
+// default ACL the grant brought go too: a default ACL left behind would overrule the app's umask in the folder.
 func revokeShareACL(path string, uid int) {
 	id := strconv.Itoa(uid)
-	_ = exec.Command("setfacl", "-x", "u:"+id+",d:u:"+id, path).Run()
+	if exec.Command("setfacl", "-x", "u:"+id+",d:u:"+id, path).Run() != nil {
+		return
+	}
+
+	if acl := FolderACL(path); acl != "" && !namedEntry.MatchString(acl) {
+		_ = exec.Command("setfacl", "-b", path).Run()
+	}
+}
+
+// namedEntry is an entry for a given user or group, by number, in what getfacl -n writes.
+var namedEntry = regexp.MustCompile(`(?m)^(default:)?(user|group):[0-9]+:`)
+
+// FolderHasEntry says whether path's ACL names uid.
+func FolderHasEntry(path string, uid int) bool {
+	for _, line := range strings.Split(FolderACL(path), "\n") {
+		if strings.HasPrefix(line, "user:"+strconv.Itoa(uid)+":") {
+			return true
+		}
+	}
+
+	return false
 }
 
 // accountCanWrite says whether uid:gid may enter path and make files in it, as the kernel decides it.

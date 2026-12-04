@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"os"
 	"os/user"
 	"strconv"
@@ -14,13 +15,13 @@ import (
 // that account: the share would authenticate correctly and then refuse every
 // write, which reads as a broken feature rather than a permissions problem.
 //
-// Where the filesystem enforces POSIX ACLs the directory keeps its owner and
-// mode, and the account gets an entry on it and on what is made in it: an app
-// that owns its folder, and takes it back when it starts, keeps working, and so
-// does the share. Elsewhere (FAT, exFAT, NTFS, a mergerfs pool mounted without
-// posix_acl) the directory goes to the account, 0770, as it always has, and so
-// does a directory a share account owns already: an owner change re-owns its
-// files.
+// A directory somebody other than root owns (an app, which takes it back when
+// it starts, or a person) keeps its owner where the filesystem enforces POSIX
+// ACLs: the account gets an entry on it and on what is made in it, so the app
+// keeps working, and so does the share. Any other directory goes to the
+// account, 0770, as it always has: root's, a share account's (an owner change
+// re-owns its files), and one on a filesystem where the entry does not work
+// (FAT, exFAT, NTFS, a mergerfs pool mounted without posix_acl).
 //
 // path must already have been through ValidateSharePath.
 func RestrictShareToUser(path, username string) error {
@@ -39,10 +40,10 @@ func RestrictShareToUser(path, username string) error {
 		return err
 	}
 
-	if !ownedByShareAccount(path) {
-		// a guest share leaves root's folder open to everyone: a protected one closes it, before the entry,
+	if keepsItsOwner(path) {
+		// a guest share leaves its folder open to everyone: a protected one closes it, before the entry,
 		// since a chmod after it would narrow the entry's mask
-		if err := closeGuestFolder(path); err != nil {
+		if err := closeToOthers(path); err != nil {
 			return err
 		}
 
@@ -64,19 +65,17 @@ func RestrictShareToUser(path, username string) error {
 // A directory handed to the account goes back to root: leaving it owned by a
 // share account would keep that account in control of the folder long after
 // the share, and the account itself, are gone. So does one whose account is
-// gone and whose owner no account has. A directory that kept its owner only
-// loses the account's entries.
+// gone and whose owner is a share account's uid no account has now. A
+// directory that kept its owner only loses the account's entries.
 func ReleaseShareFromUser(path, username string) error {
 	if _, err := ValidateSharePath(path); err != nil {
 		return err
 	}
 
-	info, err := os.Stat(path)
+	owner, err := folderOwner(path)
 	if err != nil {
 		return err
 	}
-
-	owner := int(info.Sys().(*syscall.Stat_t).Uid)
 
 	if account, err := user.Lookup(username); err == nil {
 		if uid, err := strconv.Atoi(account.Uid); err == nil && uid != owner {
@@ -84,8 +83,8 @@ func ReleaseShareFromUser(path, username string) error {
 
 			return nil
 		}
-	} else if _, err := user.LookupId(strconv.Itoa(owner)); err == nil {
-		// the account is gone and the folder is somebody's: its entry cannot be named any more
+	} else if !GoneShareAccountID(owner) {
+		// the account is gone and the folder is not a share account's: its entry cannot be named any more
 		return nil
 	}
 
@@ -96,31 +95,61 @@ func ReleaseShareFromUser(path, username string) error {
 	return os.Chmod(path, 0o755)
 }
 
-// ownedByShareAccount says whether path belongs to a share account, as a share
-// made before ACLs, or on a filesystem without them, leaves it. A variable for
-// the tests, which cannot make one.
-var ownedByShareAccount = func(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil {
+// keepsItsOwner says whether path belongs to somebody other than root and the
+// share accounts, live or gone. A variable for the tests, which cannot make a
+// share account.
+var keepsItsOwner = func(path string) bool {
+	owner, err := folderOwner(path)
+	if err != nil || owner == 0 || GoneShareAccountID(owner) {
 		return false
 	}
 
-	account, err := user.LookupId(strconv.FormatUint(uint64(info.Sys().(*syscall.Stat_t).Uid), 10))
+	account, err := user.LookupId(strconv.Itoa(owner))
 
-	return err == nil && IsSambaShareAccount(account.Username)
+	return err != nil || !IsSambaShareAccount(account.Username)
 }
 
-// closeGuestFolder takes everyone's write off a folder a guest share left as
-// root's and 0777.
-func closeGuestFolder(path string) error {
+// GoneShareAccountID says whether uid is in the range share accounts take
+// their ids from and no account has it now: a share account deleted from the
+// shell. A container's uid outside that range is never taken for one.
+func GoneShareAccountID(uid int) bool {
+	if !InShareAccountRange(uid) {
+		return false
+	}
+
+	_, err := user.LookupId(strconv.Itoa(uid))
+
+	return errors.As(err, new(user.UnknownUserIdError))
+}
+
+// InShareAccountRange says whether uid is in the range share accounts take their ids from.
+func InShareAccountRange(uid int) bool {
+	low, _ := strconv.Atoi(shareAccountIDs.min)
+	high, _ := strconv.Atoi(shareAccountIDs.max)
+
+	return uid >= low && uid <= high
+}
+
+func folderOwner(path string) (int, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+
+	return int(info.Sys().(*syscall.Stat_t).Uid), nil
+}
+
+// closeToOthers takes everyone's write off a folder, as a guest share leaves
+// it, keeping its other bits.
+func closeToOthers(path string) error {
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
 	}
 
-	if info.Sys().(*syscall.Stat_t).Uid != 0 || info.Mode().Perm() != 0o777 {
+	if info.Mode().Perm()&0o002 == 0 {
 		return nil
 	}
 
-	return os.Chmod(path, 0o755)
+	return os.Chmod(path, info.Mode()&(os.ModePerm|os.ModeSetuid|os.ModeSetgid|os.ModeSticky)&^0o002)
 }

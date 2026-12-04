@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -80,9 +82,12 @@ func sambaSection(share model2.SharesDBModel) string {
 
 	// A folder that kept its owner (an app's, see RestrictShareToUser) gets what
 	// the share makes in it under that owner, so the app can read and delete it;
-	// the account reaches it through the folder's default ACL. Where the folder is
-	// the account's, the owner is the account, as "force user" makes it anyway.
-	inheritOwner := "inherit owner = unix only\n"
+	// the account reaches it through the folder's default ACL. A folder handed
+	// to the account keeps its section as it was.
+	inheritOwner := ""
+	if shareKeptOwner(share) {
+		inheritOwner = "inherit owner = unix only\n"
+	}
 
 	writeList := ""
 	if len(writers) > 0 {
@@ -236,6 +241,20 @@ func syncGuestMapping(hasProtectedShare bool) (bool, error) {
 	}
 
 	return true, os.WriteFile(sambaConfigFile, []byte(updated), 0o644)
+}
+
+// shareKeptOwner says whether a protected share's folder belongs to somebody
+// other than its account, as a share that let it in by an ACL leaves it. A
+// variable for the tests.
+var shareKeptOwner = func(share model2.SharesDBModel) bool {
+	owner, err := folderOwner(share.Path)
+	if err != nil {
+		return false
+	}
+
+	account, err := user.Lookup(share.Username)
+
+	return err == nil && account.Uid != strconv.Itoa(owner)
 }
 
 // shareRoots are the directories a share may live under.

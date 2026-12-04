@@ -32,7 +32,9 @@ jobs:
         run: |
           command -v setfacl || { sudo apt-get update -q && sudo apt-get install -y -q acl; }
           go test -c -o "$RUNNER_TEMP/service.test" ./service
-          cd service && sudo SHARE_ACL_REQUIRED=1 "$RUNNER_TEMP/service.test" -test.run 'ShareACL|FolderACL' -test.v
+          go test -c -o "$RUNNER_TEMP/route.test" ./route/v1
+          (cd service && sudo SHARE_ACL_REQUIRED=1 "$RUNNER_TEMP/service.test" -test.run 'ShareACL|FolderACL|GoneShareAccount' -test.v)
+          (cd route/v1 && sudo "$RUNNER_TEMP/route.test" -test.run 'RunReown|RestoreFolder' -test.v)
       - name: Setup script directory
         run: bash test/setup-directory.sh
       - name: Samba unit
