@@ -72,9 +72,11 @@ const (
 	// Vulnerabilities is what the scan module found in the images of the apps: a critical
 	// vulnerability that an update of the app fixes.
 	Vulnerabilities = "vulnerabilities"
+	// Monitors is an address the owner has the box watch (pkg/monitors): it stopped answering.
+	Monitors = "monitors"
 )
 
-var categories = []string{Backups, Disks, Updates, Apps, Resources, Fleet, AppUpdates, Cleanup, Vulnerabilities}
+var categories = []string{Backups, Disks, Updates, Apps, Resources, Fleet, AppUpdates, Cleanup, Vulnerabilities, Monitors}
 
 // alert is one condition: its key is what dedupe and resolution go by, its
 // sentence says what and where, and never anything more sensitive than an

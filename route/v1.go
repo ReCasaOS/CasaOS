@@ -176,6 +176,12 @@ func InitV1Router() http.Handler {
 			v1SysGroup.PUT("/widgets/:id", v1.PutAPIWidget, headerTokenOnly)
 			v1SysGroup.DELETE("/widgets/:id", v1.DeleteAPIWidget, headerTokenOnly)
 			v1SysGroup.GET("/widgets/:id/card", v1.GetAPIWidgetCard)
+			// The addresses the box watches, each with what its last read said (owner only, as the
+			// feeds). A change takes the access token in the header, as a widget's does.
+			v1SysGroup.GET("/monitors", v1.GetMonitors)
+			v1SysGroup.POST("/monitors", v1.PostMonitor, headerTokenOnly)
+			v1SysGroup.PUT("/monitors/:id", v1.PutMonitor, headerTokenOnly)
+			v1SysGroup.DELETE("/monitors/:id", v1.DeleteMonitor, headerTokenOnly)
 		}
 		v1PortGroup := v1Group.Group("/port")
 		v1PortGroup.Use()
