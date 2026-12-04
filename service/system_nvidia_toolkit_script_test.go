@@ -558,8 +558,7 @@ func TestNvidiaToolkitScriptRefusesAKeyThatIsNotNvidias(t *testing.T) {
 		"a fingerprint in lower case, of another key": func(b *ntBox) {
 			b.set("gpg.colons", strings.ToLower(other))
 		},
-		"a download that fails": func(b *ntBox) { b.set("curl.rc", "22") },
-		"an import that fails":  func(b *ntBox) { b.set("import.rc", "2") },
+		"an import that fails": func(b *ntBox) { b.set("import.rc", "2") },
 		// what gpg wrote is checked as the download was
 		"a keyring of no key":      func(b *ntBox) { b.set("keyring.colons", "") },
 		"a keyring of two keys":    func(b *ntBox) { b.set("keyring.colons", ntNvidiaColons+other) },
@@ -646,6 +645,11 @@ func TestNvidiaToolkitScriptTakesBackANewRepositoryItCouldNotUse(t *testing.T) {
 		says  string
 	}{
 		"the index fails": {func(b *ntBox) { b.set("update.rc", "100") }, ""},
+		// no Internet, a captive portal, a wrong clock: the source cannot be reached, which says nothing of the key
+		"a download that fails": {func(b *ntBox) { b.set("curl.rc", "22") }, "the key could not be downloaded"},
+		"no temporary folder": {func(b *ntBox) {
+			writeFile(b.t, b.path("bin/mktemp"), "#!/bin/sh\nexit 1\n", 0o755)
+		}, ""},
 		// another source of the same repository with another key: apt then refuses every source
 		"apt refuses the sources": {func(b *ntBox) { b.set("policy.rc", "100") }, "apt cannot read the box's sources"},
 		// apt-get update says 0 when a download fails: what tells is that apt does not know the package

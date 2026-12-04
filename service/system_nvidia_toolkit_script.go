@@ -128,15 +128,17 @@ done
 
 # 2. The repository. The key is downloaded to a folder of the run's own, and installed only when it is one
 # key and that key has the pinned fingerprint. gpg keeps its files in that folder, not in root's home.
-step=key
-work=$(mktemp -d) || fail key
+# Only the key itself says key (not the pinned one, not one key, a keyring gpg cannot make): a download
+# that fails, or a file that cannot be written, is the repository that cannot be reached or set up.
+step=repository
+work=$(mktemp -d) || fail repository
 in_repo=1
 GNUPGHOME=$work/gnupg
 export GNUPGHOME
-mkdir -m 700 "$GNUPGHOME" || fail key
+mkdir -m 700 "$GNUPGHOME" || fail repository
 if ! curl -fsSL --proto =https --proto-redir =https --max-filesize 65536 --connect-timeout 20 --max-time 120 -o "$work/key" "$key_url"; then
 	echo "the key could not be downloaded from $key_url"
-	fail key
+	fail repository
 fi
 want=$(printf '%s' "$CASAOS_NT_FINGERPRINT" | tr 'abcdef' 'ABCDEF')
 # pinned_key says whether a file holds one key, and that key has the pinned fingerprint.
@@ -150,12 +152,11 @@ if ! pinned_key "$work/key"; then
 	echo "the key downloaded from $key_url is not NVIDIA's: $keys key(s), fingerprint ${fpr:-none}, expected $want"
 	fail key
 fi
-step=repository
 
 # What is there now is what a failure puts back.
 [ ! -e "$keyring" ] || had_keyring=1
 [ ! -e "$source_file" ] || had_source=1
-if [ -n "$had_keyring" ]; then cp -a "$keyring" "$work/keyring.prev" || fail key; fi
+if [ -n "$had_keyring" ]; then cp -a "$keyring" "$work/keyring.prev" || fail repository; fi
 if [ -n "$had_source" ]; then cp -a "$source_file" "$work/source.prev" || fail repository; fi
 
 # Both files are made next to where they go, then moved in place: no half-written file is ever read.
@@ -167,11 +168,11 @@ if ! pinned_key "$keyring.casaos-new"; then
 	echo "the keyring gpg made from the key is not NVIDIA's key alone: $keys key(s), fingerprint ${fpr:-none}"
 	fail key
 fi
-chmod 0644 "$keyring.casaos-new" || fail key
+chmod 0644 "$keyring.casaos-new" || fail repository
 printf 'deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://nvidia.github.io/libnvidia-container/stable/deb/%s /\n' "$CASAOS_NT_ARCH" > "$source_file.casaos-new" || fail repository
 chmod 0644 "$source_file.casaos-new" || fail repository
 undo=1
-mv -f "$keyring.casaos-new" "$keyring" || fail key
+mv -f "$keyring.casaos-new" "$keyring" || fail repository
 mv -f "$source_file.casaos-new" "$source_file" || fail repository
 
 # The index of this .list file alone. apt-get update says 0 when a download fails, so what tells is
