@@ -4,7 +4,7 @@ import "regexp"
 
 // Modules is what the statistics read of the module list.
 type Modules struct {
-	Known     map[string]bool   // every module a catalogue lists (shipped or online)
+	Known     map[string]bool   // every module a catalogue lists (shipped or online); nil when no catalogue could be read
 	Installed map[string]string // installed modules a catalogue lists: name -> version
 	Catalogue string            // the online catalogue's serial, or the word for why none was read
 }

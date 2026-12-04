@@ -44,7 +44,7 @@ func moduleFailedProperties(name string, marker map[string]string) map[string]an
 
 // sendModulesFailed sends the module-failed markers, by name, at most moduleFailedPerPass of them,
 // and deletes each once sent. A name out of rule, something that is not a file, or a module no
-// catalogue lists is deleted unsent; while the list cannot be read, the others wait.
+// catalogue lists is deleted unsent; while the list or every catalogue cannot be read, the others wait.
 func (t *Telemetry) sendModulesFailed(ctx context.Context, id string, properties map[string]any) {
 	dir := t.path(moduleFailedDir)
 	entries, err := os.ReadDir(dir)
@@ -53,7 +53,7 @@ func (t *Telemetry) sendModulesFailed(ctx context.Context, id string, properties
 	}
 	var list *Modules
 	if t.ListModules != nil {
-		if modules, err := t.ListModules(); err == nil {
+		if modules, err := t.ListModules(); err == nil && modules.Known != nil {
 			list = &modules
 		}
 	}

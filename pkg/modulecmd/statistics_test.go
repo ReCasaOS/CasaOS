@@ -28,6 +28,26 @@ func TestListResultStatistics(t *testing.T) {
 	}
 }
 
+func TestListResultStatisticsWithoutACatalogue(t *testing.T) {
+	v := "v0.5.0"
+	installed := []ListModule{{Name: "gone", Installed: &Installed{Version: &v}}}
+	for name, info := range map[string]CatalogueInfo{
+		"none read":                {Error: "none", Online: &OnlineInfo{Error: "none"}},
+		"an image's, invalid":      {Error: "invalid"},
+		"the release's unreadable": {Error: "unreadable", Online: &OnlineInfo{Error: "off"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if known, _, _ := (ListResult{Catalogue: info, Modules: installed}).Statistics(); known != nil {
+				t.Fatalf("known = %v, want nil: no catalogue was read", known)
+			}
+		})
+	}
+	online := ListResult{Catalogue: CatalogueInfo{Error: "none", Online: &OnlineInfo{OK: true, Serial: 3}}, Modules: []ListModule{{Name: "mcp", Catalogue: true, Source: "online"}}}
+	if known, _, _ := online.Statistics(); !known["mcp"] {
+		t.Fatalf("known = %v: the online catalogue was read", known)
+	}
+}
+
 func TestListResultStatisticsCatalogueWord(t *testing.T) {
 	cases := []struct {
 		name   string

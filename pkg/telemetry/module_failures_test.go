@@ -92,6 +92,23 @@ func TestFailedModulesWaitWhenTheListCannotBeRead(t *testing.T) {
 	}
 }
 
+func TestFailedModulesWaitWhenNoCatalogueWasRead(t *testing.T) {
+	c, endpoint := newCapture(t, http.StatusOK)
+	tel, root := fixture(t, endpoint)
+	tel.ListModules = func() (Modules, error) { return Modules{Catalogue: "none"}, nil } // Known nil: no catalogue read
+	saveState(t, tel, counted)
+	moduleMarker(t, root, "mcp", mcpFailed)
+
+	tel.Check(context.Background())
+
+	if len(c.all()) != 0 {
+		t.Fatalf("events = %v, want none", c.events())
+	}
+	if !exists(t, root, moduleFailedDir+"/mcp") {
+		t.Fatal("the marker was deleted although no catalogue could be read")
+	}
+}
+
 func TestFailedModuleNamesOutOfRule(t *testing.T) {
 	c, endpoint := newCapture(t, http.StatusOK)
 	tel, root := fixture(t, endpoint)
