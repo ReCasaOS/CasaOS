@@ -71,8 +71,22 @@ undo_repository() {
 	undo=
 }
 
-fail() { undo_repository; mark FAILED "$1"; exit 1; }
-trap 'rm -rf "$work"' EXIT
+# step is the code of the step under way: what a run that ends without its terminal marker failed at.
+step=guard
+over=
+fail() { over=1; undo_repository; mark FAILED "$1"; exit 1; }
+# A run that ends any other way (the unit stopped, a shell error) undoes the step under way and says so;
+# dash runs the EXIT trap on exit, not on a signal, so a signal is made an exit.
+finish() {
+	if [ -z "$over" ]; then
+		over=1
+		undo_repository
+		mark FAILED "$step"
+	fi
+	rm -rf "$work"
+}
+trap finish EXIT
+trap 'exit 1' TERM INT HUP
 
 mark STARTED
 
@@ -97,6 +111,7 @@ for tool in curl gpg; do
 		fail key
 	fi
 done
+step=key
 work=$(mktemp -d) || fail key
 in_repo=1
 GNUPGHOME=$work/gnupg
@@ -118,6 +133,7 @@ if ! pinned_key "$work/key"; then
 	echo "the key downloaded from $key_url is not NVIDIA's: $keys key(s), fingerprint ${fpr:-none}, expected $want"
 	fail key
 fi
+step=repository
 
 # What is there now is what a failure puts back.
 [ ! -e "$keyring" ] || had_keyring=1
@@ -147,6 +163,7 @@ apt-get -o Dir::Etc::sourcelist="$source_file" -o Dir::Etc::sourceparts=- -o APT
 apt-cache policy nvidia-container-toolkit >/dev/null || fail repository
 undo=
 in_repo=
+step=install
 mark REPOSITORY
 
 # 3. The toolkit: what apt would do, then the install. --no-remove: apt removes nothing to make room.
@@ -156,6 +173,7 @@ if ! sim=$(apt-get -s --no-remove -o Debug::NoLocking=true install nvidia-contai
 	fail install
 fi
 apt-get -y --no-remove -o Dpkg::Use-Pty=0 -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=120 install nvidia-container-toolkit || fail install
+step=configure
 mark INSTALLED
 
 # 4. Wait for Docker to list the card. Half way, once, the refresh is run again, if the toolkit has it.
@@ -167,6 +185,7 @@ while :; do
 	devices=$(bound 20 docker info --format '{{json .DiscoveredDevices}}' 2>/dev/null)
 	case $devices in
 	*nvidia.com/gpu*)
+		over=1
 		mark SUCCESS
 		exit 0
 		;;

@@ -76,9 +76,14 @@ const fakeNTAptGet = `#!/bin/sh
 d=$FAKE_DIR
 echo "apt-get $*" >> "$d/calls.log"
 case " $* " in
-*" update ") exit "$(cat "$d/update.rc" 2>/dev/null || echo 0)" ;;
+*" update ")
+	# an update that hangs (until it is killed) when the test says so
+	if [ -f "$d/update.block" ]; then : > "$d/update.started"; exec /bin/sleep 30; fi
+	exit "$(cat "$d/update.rc" 2>/dev/null || echo 0)" ;;
 *" -s "*) exit "$(cat "$d/sim.rc" 2>/dev/null || echo 0)" ;;
 esac
+# an install that hangs (until it is killed) when the test says so
+if [ -f "$d/install.block" ]; then : > "$d/install.started"; exec /bin/sleep 30; fi
 rc=$(cat "$d/install.rc" 2>/dev/null || echo 0)
 [ "$rc" -ne 0 ] || : > "$d/installed"
 exit "$rc"
@@ -211,6 +216,12 @@ const ntQueued = "2026-10-09T09:59:00Z"
 // argument the core gives it, after what systemd does to the words of a command.
 func (b *ntBox) run() ntRun {
 	b.t.Helper()
+	return b.runWith(func(cmd *exec.Cmd) ([]byte, error) { return cmd.CombinedOutput() })
+}
+
+// runWith is run, with the command run by do (which may stop it on the way).
+func (b *ntBox) runWith(do func(*exec.Cmd) ([]byte, error)) ntRun {
+	b.t.Helper()
 	writeFile(b.t, b.logPath(), nvidiatoolkit.MarkPrefix+"QUEUED "+scriptNonce+" "+ntQueued+"\n", 0o644)
 	env := map[string]string{
 		"PATH":                  filepath.Join(b.dir, "bin") + ":/usr/bin:/bin",
@@ -244,7 +255,7 @@ func (b *ntBox) run() ntRun {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Env = environ
 	cmd.Dir = b.dir
-	out, err := cmd.CombinedOutput()
+	out, err := do(cmd)
 	var result ntRun
 	var exitErr *exec.ExitError
 	switch {
@@ -483,9 +494,9 @@ func TestNvidiaToolkitScriptRefusesAKeyThatIsNotNvidias(t *testing.T) {
 		"a download that fails": func(b *ntBox) { b.set("curl.rc", "22") },
 		"an import that fails":  func(b *ntBox) { b.set("import.rc", "2") },
 		// what gpg wrote is checked as the download was
-		"a keyring of no key":       func(b *ntBox) { b.set("keyring.colons", "") },
-		"a keyring of two keys":     func(b *ntBox) { b.set("keyring.colons", ntNvidiaColons+other) },
-		"a keyring of another key":  func(b *ntBox) { b.set("keyring.colons", other) },
+		"a keyring of no key":      func(b *ntBox) { b.set("keyring.colons", "") },
+		"a keyring of two keys":    func(b *ntBox) { b.set("keyring.colons", ntNvidiaColons+other) },
+		"a keyring of another key": func(b *ntBox) { b.set("keyring.colons", other) },
 	}
 	afterCheck := map[string]bool{"an import that fails": true, "a keyring of no key": true, "a keyring of two keys": true, "a keyring of another key": true}
 	for name, setup := range cases {
