@@ -26,10 +26,11 @@ func TestParseRun(t *testing.T) {
 		want   Run
 	}{
 		{"empty", "", false, Run{State: "idle"}},
-		{"started", logOf(q, s), true, Run{State: "running", Phase: "preparing"}},
-		{"repository", logOf(q, s, mk("REPOSITORY", nonce)), true, Run{State: "running", Phase: "installing"}},
+		{"started", logOf(q, s), true, Run{State: "running", Phase: "repository"}},
+		{"repository done", logOf(q, s, mk("REPOSITORY", nonce)), true, Run{State: "running", Phase: "installing"}},
 		{"installed", logOf(q, s, mk("REPOSITORY", nonce), mk("INSTALLED", nonce)), true, Run{State: "running", Phase: "configuring"}},
 		{"configured", logOf(q, s, mk("INSTALLED", nonce), mk("CONFIGURED", nonce)), true, Run{State: "running", Phase: "reloading"}},
+		{"reloaded, active", logOf(q, s, mk("INSTALLED", nonce), mk("CONFIGURED", nonce), mk("RELOADED", nonce)), true, Run{State: "running", Phase: "reloading"}},
 		{"success", logOf(q, s, mk("RELOADED", nonce), mk("SUCCESS", nonce)), false, Run{State: "succeeded", Outcome: "success"}},
 		{"restart needed", logOf(q, s, mk("RESTART_NEEDED", nonce)), false, Run{State: "succeeded", Outcome: "restart_needed"}},
 		{"finalizing", logOf(q, s, mk("SUCCESS", nonce)), true, Run{State: "finalizing", Outcome: "success"}},

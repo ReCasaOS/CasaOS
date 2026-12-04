@@ -21,7 +21,7 @@ const (
 const (
 	StateIdle       = "idle"
 	StateRunning    = "running"
-	StateFinalizing = "finalizing" // terminal marker written, unit not yet gone
+	StateFinalizing = "finalizing" // a terminal marker was seen while the unit is still active (dockerpkg has no such state: this reader's own)
 	StateSucceeded  = "succeeded"
 	StateFailed     = "failed"
 )
@@ -29,7 +29,7 @@ const (
 // Run.Phase
 const (
 	PhasePreparing   = "preparing"
-	PhaseRepository  = "repository" // not reached by any marker today: the script writes none between STARTED and REPOSITORY
+	PhaseRepository  = "repository"
 	PhaseInstalling  = "installing"
 	PhaseConfiguring = "configuring"
 	PhaseReloading   = "reloading"
@@ -123,7 +123,7 @@ func ParseRun(log string, active bool) Run {
 		if ok {
 			switch name {
 			case "STARTED":
-				started = true
+				started, phase = true, PhaseRepository
 			case "REPOSITORY":
 				phase = PhaseInstalling
 			case "INSTALLED":
@@ -131,6 +131,7 @@ func ParseRun(log string, active bool) Run {
 			case "CONFIGURED":
 				phase = PhaseReloading
 			case "RELOADED":
+				phase = PhaseReloading // the final check
 			case "SUCCESS":
 				terminal, outcome, code = true, OutcomeSuccess, ""
 			case "RESTART_NEEDED":
