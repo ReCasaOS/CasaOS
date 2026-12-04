@@ -365,6 +365,10 @@ func runRemove(ctx context.Context, env Env, c command) (code int) {
 	if err := j.openLog(KindRemove); err != nil {
 		return refuseEarly(env, c.name, CodeLogUnwritable)
 	}
+	if v := installedVersion(env, c.name); v != nil {
+		j.from = *v
+	}
+	j.to = "none"
 	defer j.close()
 	defer j.recoverRun(&code, func() string { return "-" })
 	// what an earlier run that was killed left in the area of the download is nobody's now: this run has the lock

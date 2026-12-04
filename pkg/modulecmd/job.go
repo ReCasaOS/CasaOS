@@ -53,6 +53,8 @@ type job struct {
 	keptBackup string
 	// left are the paths a restore left as they were found: not the old file and not the new one
 	left []string
+	// kind is the verb of the run (openLog), from and to the versions it goes from and to ("none" for no version), for the marker of a failure
+	kind, from, to string
 }
 
 func newJob(env Env, name string) *job {
@@ -71,6 +73,7 @@ const maxQueuedLine = 256
 // and the rest is cut away behind it. The markers of the run are the same for an install and a remove, and the queued line is the one place where the log says which of them it is; it is
 // kept and not written again, so that the log is never without it.
 func (j *job) openLog(kind string) error {
+	j.kind = kind
 	dir := j.env.Roots.logs()
 	if err := makeDirs(dir, 0o755); err != nil {
 		return err
@@ -143,6 +146,9 @@ func (j *job) marker(step, phase string) {
 }
 
 func (j *job) result(kind, step, code, undo string) {
+	if kind == "failed" {
+		j.leaveFailedMarker(step, undo)
+	}
 	if step == "" {
 		step = "-"
 	}
@@ -150,6 +156,20 @@ func (j *job) result(kind, step, code, undo string) {
 		code = "-"
 	}
 	j.say("%s %s %s %s %s %s %s %s", resultMarker, j.nonce, j.name, kind, step, code, undo, j.now())
+}
+
+// leaveFailedMarker leaves the marker the anonymous statistics send for a run that failed, before its RESULT line, which stays the last: a marker that
+// cannot be written is said and changes nothing of the run.
+func (j *job) leaveFailedMarker(step, undo string) {
+	if step == "-" {
+		step = ""
+	}
+	if undo == "" || undo == "-" {
+		undo = "none"
+	}
+	if err := WriteFailedMarker(j.env.Roots.Path(FailedMarkerDir), j.name, j.kind, j.from, j.to, step, undo); err != nil {
+		j.say("the anonymous statistics will not hear of this failure: %v", err)
+	}
 }
 
 // toolWriter takes what the commands print into the log, line by line behind "| ", cut at maxToolOutput, with nothing but printable ASCII.

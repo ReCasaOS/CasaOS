@@ -300,7 +300,7 @@ func (f *fixture) tree() map[string]string {
 
 // bookkeeping are the files the assistant keeps on a box besides the module's: its log and its lock.
 func bookkeeping(p string) bool {
-	return p == "/var/log/casaos/module-"+testName+".log" || p == "/var/lib/casaos/modules/.lock"
+	return p == "/var/log/casaos/module-"+testName+".log" || p == "/var/lib/casaos/modules/.lock" || p == FailedMarkerDir+"/"+testName
 }
 
 func (f *fixture) treeWithoutBookkeeping() map[string]string {

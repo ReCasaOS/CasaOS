@@ -259,6 +259,7 @@ func runInstall(ctx context.Context, env Env, c command) (code int) {
 	entry, _ := cat.Find(c.name)
 	asset, _ := entry.Asset(env.Arch)
 	in = &install{job: j, ctx: ctx, entry: entry, asset: asset, packages: osmodule.PackagesFor(entry.Manifest, env.Arch)}
+	j.from, j.to = "none", entry.Tag
 	defer in.closeArchive()
 	return in.steps()
 }

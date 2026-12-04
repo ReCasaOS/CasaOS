@@ -123,6 +123,9 @@ func checkGrammar(t *testing.T, f *fixture, exit int, remove, early bool, logBef
 			t.Errorf("a success:\n%s", out)
 		}
 	}
+	if !early {
+		checkFailedMarker(t, f, kind, step, undo, remove)
+	}
 	// what is on the screen is in the log too, when the run had the log; a run refused before it had the lock leaves the log of whoever has it alone
 	now, _ := os.ReadFile(f.path("/var/log/casaos/module-virt.log"))
 	switch {

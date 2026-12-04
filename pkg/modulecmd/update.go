@@ -171,6 +171,7 @@ func runUpdate(ctx context.Context, env Env, c command) (code int) {
 		install:     &install{job: j, ctx: ctx, entry: entry, asset: asset, packages: packages, noUpgrade: true},
 		oldManifest: st.Manifest, oldTag: st.Tag, oldList: oldList, oldDirs: oldDirs, merged: merged,
 	}
+	j.from, j.to = st.Tag, entry.Tag
 	defer u.closeArchive()
 	return u.steps()
 }
