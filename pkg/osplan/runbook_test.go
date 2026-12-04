@@ -1543,3 +1543,20 @@ func TestTheRunbookCapIsPinnedToTheByte(t *testing.T) {
 		t.Errorf("a text of one byte over the limit: err %v", err)
 	}
 }
+
+// The commands that put Docker's source back by hand have a \1 when the file is a .sources: dash's echo would print it as a byte, printf prints it as it is.
+func TestDockersSourceIsToldByHandThroughPrintf(t *testing.T) {
+	p := *realPlan(t)
+	p.Paused = append(slices.Clone(p.Paused), Paused{File: "docker.sources", Hosts: []string{"https://download.docker.com"}, Docker: true})
+	rb, err := BuildRunbook(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := blockOf(t, rb.Text, "after")
+	if !strings.Contains(code, `/ bookworm\1/" /etc/apt/sources.list.d/docker.sources`) {
+		t.Fatalf("the .sources file is not told by hand with its own sed: %s", code)
+	}
+	if n := strings.Count(code, `printf '%s\n' 'To put Docker'\''s source back by hand`); n == 0 || strings.Contains(code, `echo 'To put Docker`) {
+		t.Errorf("Docker's commands by hand do not all go through printf (%d do): %s", n, code)
+	}
+}
