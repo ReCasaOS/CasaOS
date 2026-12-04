@@ -49,6 +49,43 @@ fake_systemctl none
 got=$(eval "$(sed -n '/^samba_unit() {$/,/^}$/p' "${discovery}")"; samba_unit)
 [[ ${got} == smbd ]] || fail "no unit: discovery script chose ${got}, wanted smbd"
 
+# The wsdd drop-in: written for smb only, removed otherwise.
+dropin_dir=${work}/dropin
+dropin=${dropin_dir}/10-samba-unit.conf
+run_dropin() {
+	(
+		WSDD_DROPIN_DIR=${dropin_dir}
+		eval "$(sed -n '/^samba_unit() {$/,/^}$/p;/^write_samba_unit_dropin() {$/,/^}$/p' "${discovery}")"
+		write_samba_unit_dropin
+	)
+}
+want_dropin=$'[Unit]
+Requires=
+Requires=smb.service
+PartOf=
+PartOf=smb.service
+After=smb.service'
+
+rm -rf "${dropin_dir}"
+fake_systemctl smb
+run_dropin || fail "drop-in function failed with smb"
+[[ $(cat "${dropin}" 2>/dev/null) == "${want_dropin}" ]] || fail "smb: drop-in is not the expected one"
+
+fake_systemctl smbd
+run_dropin || fail "drop-in function failed with smbd"
+[[ ! -e ${dropin} ]] || fail "smbd: the old drop-in was not removed"
+run_dropin
+[[ ! -e ${dropin} ]] || fail "smbd: a drop-in was written"
+
+mkdir -p "${dropin_dir}"
+cat >"${work}/bin/systemctl" <<'EOF2'
+#!/bin/bash
+[[ $1 == list-unit-files ]] && { echo "$2 enabled"; exit 0; }
+exit 0
+EOF2
+run_dropin
+[[ ! -e ${dropin} ]] || fail "both units: a drop-in was written (smbd must win)"
+
 ! grep -q 'init.d' "${helper}" || fail "helper.sh still calls /etc/init.d"
 
 echo "ok: helper.sh and the discovery script follow the Samba unit"
