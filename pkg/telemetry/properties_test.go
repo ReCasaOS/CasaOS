@@ -75,6 +75,11 @@ func TestPropertiesOfABox(t *testing.T) {
 		"raid":                    true,
 		"update_channel":          "release",
 		"auto_update":             false,
+		"data_fs":                 "unknown",
+		"zfs":                     false,
+		"btrfs_mirror":            false,
+		"mergerfs":                false,
+		"lvm":                     false,
 		"$process_person_profile": false,
 		"$lib":                    "recasaos-core",
 	}

@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -24,7 +25,7 @@ const unknown = "unknown"
 // dashboard shows both build it here: what the owner sees is what is sent.
 func (t *Telemetry) Properties() map[string]any {
 	disks, size := t.disks()
-	return map[string]any{
+	properties := map[string]any{
 		"distribution":            t.fileValue(common.FORK_RELEASE_FILE),
 		"core":                    "v" + common.VERSION,
 		"arch":                    arch(runtime.GOARCH, buildSettings()),
@@ -44,6 +45,8 @@ func (t *Telemetry) Properties() map[string]any {
 		"$process_person_profile": false,
 		"$lib":                    "recasaos-core",
 	}
+	maps.Copy(properties, t.storage())
+	return properties
 }
 
 // fileValue is a file's trimmed content, or "unknown" when it is absent or empty.
