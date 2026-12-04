@@ -13,7 +13,7 @@ func TestListResultStatistics(t *testing.T) {
 			{Name: "mcp", Catalogue: true, Source: "online", Installed: &Installed{Version: &v}},
 			{Name: "virt", Catalogue: true, Source: "shipped"},
 			{Name: "image-one", Catalogue: true, Installed: &Installed{}}, // the image provider sets no Source; nil version
-			{Name: "gone", Installed: &Installed{Version: &v}},          // installed, and no catalogue has it
+			{Name: "gone", Installed: &Installed{Version: &v}},            // installed, and no catalogue has it
 		},
 	}
 	known, installed, catalogue := res.Statistics()
