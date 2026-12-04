@@ -104,9 +104,20 @@ rc=$(cat "$d/install.rc" 2>/dev/null || echo 0)
 exit "$rc"
 `
 
+// what apt-cache policy says of the toolkit once NVIDIA's index is there ($ARCH: the box's)
+const ntPolicy = `nvidia-container-toolkit:
+  Installed: (none)
+  Candidate: 1.17.8-1
+  Version table:
+     1.17.8-1 500
+        500 https://nvidia.github.io/libnvidia-container/stable/deb/$ARCH  Packages
+`
+
+// apt-cache says policy.txt, or ntPolicy for the job's architecture; it writes down the locale it ran in
 const fakeNTAptCache = `#!/bin/sh
 d=$FAKE_DIR
-echo "apt-cache $*" >> "$d/calls.log"
+echo "apt-cache $* (LC_ALL=${LC_ALL:-})" >> "$d/calls.log"
+if [ -f "$d/policy.txt" ]; then cat "$d/policy.txt"; else sed "s/[$]ARCH/$CASAOS_NT_ARCH/" "$d/policy.default"; fi
 exit "$(cat "$d/policy.rc" 2>/dev/null || echo 0)"
 `
 
@@ -172,6 +183,7 @@ func newNTBox(t *testing.T) *ntBox {
 	// Docker lists the card on its second look
 	b.set("devices.after", "2\n")
 	b.set("sim.txt", ntSimulation)
+	b.set("policy.default", ntPolicy)
 	return b
 }
 
@@ -406,6 +418,10 @@ func TestNvidiaToolkitScriptInstallsTheToolkit(t *testing.T) {
 	if got := r.withPrefix("apt-get "); !reflect.DeepEqual(got, wantApt) {
 		t.Errorf("apt-get calls:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(wantApt, "\n"))
 	}
+	// apt is asked whether it knows the toolkit from NVIDIA's index, in the locale whose words the job reads
+	if got := r.withPrefix("apt-cache "); len(got) != 1 || got[0] != "apt-cache policy nvidia-container-toolkit (LC_ALL=C)" {
+		t.Errorf("apt-cache calls = %q", got)
+	}
 	for _, call := range r.calls {
 		if strings.Contains(call, "--allow-") {
 			t.Errorf("a call that lets apt past a check: %q", call)
@@ -589,16 +605,32 @@ func TestNvidiaToolkitScriptSaysWhichToolIsMissing(t *testing.T) {
 }
 
 func TestNvidiaToolkitScriptTakesBackANewRepositoryItCouldNotUse(t *testing.T) {
-	for name, setup := range map[string]func(b *ntBox){
-		"the index fails": func(b *ntBox) { b.set("update.rc", "100") },
+	for name, c := range map[string]struct {
+		setup func(b *ntBox)
+		says  string
+	}{
+		"the index fails": {func(b *ntBox) { b.set("update.rc", "100") }, ""},
 		// another source of the same repository with another key: apt then refuses every source
-		"apt refuses the sources": func(b *ntBox) { b.set("policy.rc", "100") },
+		"apt refuses the sources": {func(b *ntBox) { b.set("policy.rc", "100") }, "apt cannot read the box's sources"},
+		// apt-get update says 0 when a download fails: what tells is that apt does not know the package
+		"the index did not download": {func(b *ntBox) {
+			b.set("policy.txt", "nvidia-container-toolkit:\n  Installed: (none)\n  Candidate: (none)\n  Version table:\n")
+		}, "apt does not know nvidia-container-toolkit from NVIDIA's repository"},
+		"apt knows it from another repository only": {func(b *ntBox) {
+			b.set("policy.txt", "nvidia-container-toolkit:\n  Installed: (none)\n  Candidate: 1.17.8-1\n  Version table:\n     1.17.8-1 500\n        500 http://mirror.example/debian bookworm/main amd64 Packages\n")
+		}, "apt does not know nvidia-container-toolkit from NVIDIA's repository"},
+		"apt knows it from NVIDIA's repository for another architecture": {func(b *ntBox) {
+			b.set("policy.txt", strings.ReplaceAll(ntPolicy, "$ARCH", "arm64"))
+		}, "apt does not know nvidia-container-toolkit from NVIDIA's repository"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := newNTBox(t)
-			setup(b)
+			c.setup(b)
 			r := b.run()
 			b.checkFailed(r, nvidiatoolkit.FailRepository)
+			if !strings.Contains(r.run.Log, c.says) {
+				t.Errorf("the log does not say %q:\n%s", c.says, r.log)
+			}
 			if b.read(b.source()) != "<none>" || b.read(b.keyring()) != "<none>" {
 				t.Errorf("source = %q, keyring = %q: what the job wrote was left", b.read(b.source()), b.read(b.keyring()))
 			}

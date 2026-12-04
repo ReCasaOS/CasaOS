@@ -157,10 +157,25 @@ undo=1
 mv -f "$keyring.casaos-new" "$keyring" || fail key
 mv -f "$source_file.casaos-new" "$source_file" || fail repository
 
-# The index of this .list file alone; then apt must still read all the box's lists (another entry for
-# the same repository with another key makes apt refuse them all).
+# The index of this .list file alone. apt-get update says 0 when a download fails, so what tells is
+# what apt knows afterwards, asked with all the box's lists, in the C locale whose words are read here:
+# apt-cache policy must succeed (another entry for the same repository with another key makes apt refuse
+# every list), name a candidate other than (none), and list a version from NVIDIA's repository for this
+# architecture.
 apt-get -o Dir::Etc::sourcelist="$source_file" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 update || fail repository
-apt-cache policy nvidia-container-toolkit >/dev/null || fail repository
+repo_url=https://nvidia.github.io/libnvidia-container/stable/deb/$CASAOS_NT_ARCH
+if ! policy=$(LC_ALL=C apt-cache policy nvidia-container-toolkit 2>&1); then
+	printf '%s\n' "$policy"
+	echo "apt cannot read the box's sources once NVIDIA's repository is added"
+	fail repository
+fi
+candidate=$(printf '%s\n' "$policy" | awk '$1 == "Candidate:" { print $2; exit }')
+case $policy in *" $repo_url "*) ours=1 ;; *) ours= ;; esac
+if [ -z "$candidate" ] || [ "$candidate" = "(none)" ] || [ -z "$ours" ]; then
+	printf '%s\n' "$policy"
+	echo "apt does not know nvidia-container-toolkit from NVIDIA's repository ($repo_url) after the update: its index did not download"
+	fail repository
+fi
 undo=
 in_repo=
 step=install
