@@ -12,7 +12,7 @@ import (
 // The units that say a package manager is at work are the ones the readiness report of the upgrade asks about, and the units that update ReCasaOS itself.
 func TestEveryUnitOfAPackageManagerMakesThePlanBusy(t *testing.T) {
 	units := []string{
-		"casaos-update.service", "casaos-package-update.service", "casaos-docker-update.service", "casaos-os-upgrade.service",
+		"casaos-update.service", "casaos-package-update.service", "casaos-docker-update.service", "casaos-os-upgrade.service", "casaos-nvidia-toolkit.service",
 		"apt-daily.service", "apt-daily-upgrade.service",
 	}
 	for _, unit := range units {

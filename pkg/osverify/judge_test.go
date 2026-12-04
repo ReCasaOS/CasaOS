@@ -152,7 +152,7 @@ var scenarios = []scenario{
 	{name: "the units are not known", spoil: func(w *world) { unknown(&w.after, FactUnits); w.after.Units = nil }, want: []Finding{incompleteF("units")}},
 	{name: "the units are not known and block 2 wrote none", spoil: func(w *world) { unknown(&w.after, FactUnits); w.after.Units = nil; delete(w.bk, BKCasaosUnits) }},
 	{name: "the unit of the upgrade itself, which is gone", spoil: func(w *world) {
-		w.bk[BKCasaosUnits] += "casaos-update.service active\ncasaos-package-update.service active\ncasaos-docker-update.service active\n"
+		w.bk[BKCasaosUnits] += "casaos-update.service active\ncasaos-package-update.service active\ncasaos-docker-update.service active\ncasaos-nvidia-toolkit.service active\n"
 	}},
 	{name: "a line of the units that is not a unit and a state", spoil: func(w *world) {
 		w.bk[BKCasaosUnits] += "casaos-x.service\n\n  \nthree words here\nwhat; active\n"

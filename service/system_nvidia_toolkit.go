@@ -44,6 +44,9 @@ const (
 // nvidiaSmiTimeout bounds nvidia-smi -L, which answers in a tenth of a second when the driver works.
 const nvidiaSmiTimeout = 3 * time.Second
 
+// nvidiaArchTimeout bounds dpkg --print-architecture, which reads a file.
+const nvidiaArchTimeout = 5 * time.Second
+
 // NvidiaToolkitStatus is how the job is going, or how it went. JSON: state, phase, outcome, error_code, log.
 // For a refusal, error_code is the refusal's code.
 type NvidiaToolkitStatus struct {
@@ -100,7 +103,9 @@ func (u *systemPackageUpdater) StartNvidiaToolkit(ctx context.Context) (NvidiaTo
 		return u.nvidiaRefused(NvidiaRefusalUnsupported, nil)
 	}
 	// dpkg's architecture: the one apt installs for, and that NVIDIA's source names
-	output, _ := u.command(ctx, "dpkg", "--print-architecture")
+	archCtx, cancelArch := context.WithTimeout(ctx, nvidiaArchTimeout)
+	output, _ := u.command(archCtx, "dpkg", "--print-architecture")
+	cancelArch()
 	arch := strings.TrimSpace(string(output))
 	if arch != "amd64" && arch != "arm64" {
 		return u.nvidiaRefused(NvidiaRefusalUnsupported, nil)

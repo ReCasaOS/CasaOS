@@ -24,6 +24,7 @@ type ntStart struct {
 	missing  map[string]bool
 	smiErr   error
 	smiLeft  time.Duration // what was left of the context nvidia-smi was given
+	archLeft time.Duration // and dpkg --print-architecture
 	cdi      string
 	cdiErr   error
 	devices  string
@@ -61,6 +62,9 @@ func newNTStart(t *testing.T) *ntStart {
 			}
 			return []byte("inactive\n"), nil
 		case call == "dpkg --print-architecture":
+			if deadline, ok := ctx.Deadline(); ok {
+				b.archLeft = time.Until(deadline)
+			}
 			return []byte(b.arch + "\n"), nil
 		case call == "nvidia-smi -L":
 			if deadline, ok := ctx.Deadline(); ok {
@@ -280,6 +284,9 @@ func TestStartNvidiaToolkitGivesNvidiaSmiThreeSeconds(t *testing.T) {
 	if b.smiLeft <= 2*time.Second || b.smiLeft > 3*time.Second {
 		t.Errorf("nvidia-smi had %v", b.smiLeft)
 	}
+	if b.archLeft <= 4*time.Second || b.archLeft > 5*time.Second {
+		t.Errorf("dpkg --print-architecture had %v", b.archLeft)
+	}
 }
 
 // A second start right after the first, before systemd has taken the unit up: the log says a run is
@@ -302,13 +309,16 @@ func TestStartNvidiaToolkitTwiceInARow(t *testing.T) {
 
 // Something starts while the slow guards run: the start looks again once it has the lock.
 func TestStartNvidiaToolkitLooksAgainAfterTheSlowPart(t *testing.T) {
-	for name, unit := range map[string]string{"the job": nvidiatoolkit.Unit, "the update of Docker": systemDockerUpdateUnit} {
+	for name, c := range map[string]struct{ unit, code string }{
+		"the job":              {nvidiatoolkit.Unit, "running"},
+		"the update of Docker": {systemDockerUpdateUnit, "maintenance"},
+	} {
 		t.Run(name, func(t *testing.T) {
 			b := newNTStart(t)
-			b.updater.appOperations = func(context.Context) ([]string, error) { b.active[unit] = true; return nil, nil }
+			b.updater.appOperations = func(context.Context) ([]string, error) { b.active[c.unit] = true; return nil, nil }
 			_, refusal, err := b.updater.StartNvidiaToolkit(context.Background())
-			if err != nil || refusal == nil || b.count != 0 || b.log(t) != "<none>" {
-				t.Fatalf("error = %v, refusal = %#v, started %d", err, refusal, b.count)
+			if err != nil || refusal == nil || refusal.Code != c.code || b.count != 0 || b.log(t) != "<none>" {
+				t.Fatalf("error = %v, refusal = %#v, started %d, want %s", err, refusal, b.count, c.code)
 			}
 		})
 	}
@@ -411,7 +421,56 @@ func TestNvidiaToolkitStatus(t *testing.T) {
 			if got := b.updater.NvidiaToolkitStatus(context.Background()); got.Run != c.want {
 				t.Errorf("status = %#v\nwant     %#v", got.Run, c.want)
 			}
+			// the page polls the status every 2 s: it asks systemd about the unit and nothing else
+			for _, call := range b.calls {
+				if call != "systemctl show "+nvidiatoolkit.Unit+" --property=ActiveState --value" {
+					t.Errorf("the status ran %q", call)
+				}
+			}
 		})
+	}
+}
+
+// A first line that is not the core's QUEUED is no run: idle, and a start goes ahead. A valid QUEUED
+// followed by lines that are no markers is a run that said nothing.
+func TestNvidiaToolkitStatusOfALogThatIsNotARun(t *testing.T) {
+	for name, log := range map[string]string{
+		"garbage":            "garbage\n" + ntMark("SUCCESS") + "\n",
+		"a QUEUED, no nonce": nvidiatoolkit.MarkPrefix + "QUEUED 2026-08-13T01:00:00Z\n",
+		"a QUEUED, bad time": nvidiatoolkit.MarkPrefix + "QUEUED " + ntNonce + " yesterday\n",
+		"another job's":      "CASAOS_DOCKER_UPDATE_QUEUED " + ntNonce + " 2026-08-13T01:00:00Z\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newNTStart(t)
+			writeFile(t, b.updater.nvidiaToolkitLogPath(), log, 0o644)
+			logAgeOfPath(b.updater, b.updater.nvidiaToolkitLogPath(), time.Second)
+			if got := b.updater.NvidiaToolkitStatus(context.Background()); got.Run != (nvidiatoolkit.Run{State: "idle"}) {
+				t.Errorf("status = %#v", got)
+			}
+			if _, refusal, err := b.updater.StartNvidiaToolkit(context.Background()); err != nil || refusal != nil || b.count != 1 {
+				t.Errorf("error = %v, refusal = %#v, started %d", err, refusal, b.count)
+			}
+		})
+	}
+	// the core's line, then garbage and markers of another nonce: a run that never started, once quiet
+	b := newNTStart(t)
+	garbage := ntLog("\x00\x01 not a marker", nvidiatoolkit.MarkPrefix+"SUCCESS ffffffffffffffffffffffffffffffff 2026-08-13T01:01:00Z", nvidiatoolkit.MarkPrefix+"STARTED")
+	writeFile(t, b.updater.nvidiaToolkitLogPath(), garbage, 0o644)
+	logAgeOfPath(b.updater, b.updater.nvidiaToolkitLogPath(), time.Minute)
+	if got := b.updater.NvidiaToolkitStatus(context.Background()); got.State != "failed" || got.ErrorCode != "start" || !strings.Contains(got.Log, "not a marker") {
+		t.Errorf("status = %#v", got)
+	}
+}
+
+// The packages update and this job exclude each other too.
+func TestThePackagesUpdateWaitsForTheToolkitJob(t *testing.T) {
+	updater := newTestSystemPackageUpdater(t)
+	box := &aptBox{upgradeSimulation: simLibc, installSimulation: simLibc, activeUnits: map[string]bool{nvidiatoolkit.Unit: true}}
+	updater.command = box.command
+	var started bool
+	updater.start = func(string, string, ...string) ([]byte, error) { started = true; return nil, nil }
+	if _, err := updater.startUpdate(); !errors.Is(err, ErrSystemMaintenanceBusy) || started {
+		t.Fatalf("startUpdate() error = %v, started = %v", err, started)
 	}
 }
 
