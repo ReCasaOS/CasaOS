@@ -71,6 +71,10 @@ func TestSambaSectionAnonymous(t *testing.T) {
 			t.Errorf("anonymous section is missing %q:\n%s", want, section)
 		}
 	}
+
+	if strings.Contains(section, "inherit owner") {
+		t.Errorf("anonymous section changed:\n%s", section)
+	}
 }
 
 func TestSambaSectionAuthenticated(t *testing.T) {
@@ -85,6 +89,7 @@ func TestSambaSectionAuthenticated(t *testing.T) {
 		"create mask = 0660",
 		"directory mask = 0770",
 		"force user = alice",
+		"inherit owner = unix only",
 	} {
 		if !strings.Contains(section, want) {
 			t.Errorf("authenticated section is missing %q:\n%s", want, section)

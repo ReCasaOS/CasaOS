@@ -184,7 +184,9 @@ const (
 // owner's uid is its account's while it exists; the folder's owner only stands
 // in for an account deleted from the shell, and only when no account has that
 // uid. A folder that was given to somebody else since keeps its files: that
-// uid may be a person's login or a container's.
+// uid may be a person's login or a container's. Such a folder, as one that
+// kept its owner and lets the share in by an ACL is, loses the old owner's
+// entry before the new owner gets in.
 //
 // path must already have been through service.ValidateSharePath.
 func moveShareOwnership(path, from, to string) (*reownPlan, *skippedReown, error) {
@@ -192,7 +194,7 @@ func moveShareOwnership(path, from, to string) (*reownPlan, *skippedReown, error
 	case from == to:
 		return nil, nil, nil
 	case to == "":
-		return nil, nil, releaseShare(path)
+		return nil, nil, releaseShare(path, from)
 	case from == "":
 		return nil, nil, restrictShare(path, to)
 	}
@@ -217,6 +219,12 @@ func moveShareOwnership(path, from, to string) (*reownPlan, *skippedReown, error
 	gid, err := strconv.Atoi(account.Gid)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	if !owned {
+		if err := releaseShare(path, from); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	if err := restrictShare(path, to); err != nil {
@@ -266,14 +274,15 @@ var (
 	lookupUID  = user.LookupId
 )
 
-// folderState is a share folder's owner and mode, as an undo puts it back.
+// folderState is a share folder's owner, mode and ACL, as an undo puts it back.
 type folderState struct {
 	uid, gid int
 	mode     os.FileMode
+	acl      string
 }
 
-// readFolder reads a share folder's owner and mode; restoreFolder puts them
-// back by number, which works for an owner whose account is gone.
+// readFolder reads a share folder's owner, mode and ACL; restoreFolder puts
+// them back by number, which works for an owner whose account is gone.
 var readFolder = func(path string) (folderState, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -285,7 +294,7 @@ var readFolder = func(path string) (folderState, error) {
 		return folderState{}, errors.New("cannot read the owner of " + path)
 	}
 
-	return folderState{uid: int(stat.Uid), gid: int(stat.Gid), mode: info.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)}, nil
+	return folderState{uid: int(stat.Uid), gid: int(stat.Gid), mode: info.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky), acl: service.FolderACL(path)}, nil
 }
 
 var restoreFolder = func(path string, state folderState) error {
@@ -293,7 +302,11 @@ var restoreFolder = func(path string, state folderState) error {
 		return err
 	}
 
-	return os.Chmod(path, state.mode)
+	if err := os.Chmod(path, state.mode); err != nil {
+		return err
+	}
+
+	return service.PutFolderACL(path, state.acl)
 }
 
 // reownRefused says whether a share's folder holds data of containers whose

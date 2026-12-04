@@ -122,9 +122,11 @@ func sharesRig(t *testing.T, shares ...model2.SharesDBModel) (*fakeShares, *[]st
 		*log = append(*log, "own "+path+" "+name)
 		return nil
 	}
-	releaseShare = func(path string) error {
-		folderUIDs[path] = 0
-		*log = append(*log, "release "+path)
+	releaseShare = func(path, name string) error {
+		if folderUIDs[path] == uidOf(name) {
+			folderUIDs[path] = 0
+		}
+		*log = append(*log, "release "+path+" "+name)
 		return nil
 	}
 	readFolder = func(path string) (folderState, error) {
@@ -150,7 +152,7 @@ func sharesRig(t *testing.T, shares ...model2.SharesDBModel) (*fakeShares, *[]st
 		deleteShareAccount = saved[1].(func(string) error)
 		validateSharePath = saved[2].(func(string) (string, error))
 		restrictShare = saved[3].(func(string, string) error)
-		releaseShare = saved[4].(func(string) error)
+		releaseShare = saved[4].(func(string, string) error)
 		readFolder = saved[5].(func(string) (folderState, error))
 		restoreFolder = saved[6].(func(string, folderState) error)
 		isMountPoint = saved[7].(func(string) bool)
@@ -570,6 +572,32 @@ func TestAFolderGivenToAnotherAccountKeepsItsFiles(t *testing.T) {
 		if strings.HasPrefix(entry, "reown") {
 			t.Fatalf("%v", *log)
 		}
+	}
+}
+
+// a folder that kept its owner and let the share in by an ACL: the old owner's
+// entry goes before the new owner gets one, and the folder stays its owner's
+func TestAFolderThatKeptItsOwnerDropsTheOldOwnersEntryFirst(t *testing.T) {
+	_, log := sharesRig(t, protected(1, "/media/AppData/paperless/consume", alice, alice+":rw "+bob+":rw"))
+	folderUIDs["/media/AppData/paperless/consume"] = 1000
+
+	code, body := callShares(t, DeleteSambaUser, http.MethodDelete, alice, "")
+	if code != http.StatusOK {
+		t.Fatalf("%d %s", code, body)
+	}
+
+	release, own := -1, -1
+	for i, entry := range *log {
+		switch entry {
+		case "release /media/AppData/paperless/consume " + alice:
+			release = i
+		case "own /media/AppData/paperless/consume " + bob:
+			own = i
+		}
+	}
+
+	if release < 0 || own < release {
+		t.Fatalf("%v", *log)
 	}
 }
 

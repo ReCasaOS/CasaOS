@@ -78,6 +78,12 @@ func sambaSection(share model2.SharesDBModel) string {
 		}
 	}
 
+	// A folder that kept its owner (an app's, see RestrictShareToUser) gets what
+	// the share makes in it under that owner, so the app can read and delete it;
+	// the account reaches it through the folder's default ACL. Where the folder is
+	// the account's, the owner is the account, as "force user" makes it anyway.
+	inheritOwner := "inherit owner = unix only\n"
+
 	writeList := ""
 	if len(writers) > 0 {
 		writeList = "write list = " + strings.Join(writers, " ") + "\n"
@@ -94,7 +100,8 @@ func sambaSection(share model2.SharesDBModel) string {
 		"valid users = " + strings.Join(valid, " ") + "\n" +
 		"create mask = 0660\n" +
 		"directory mask = 0770\n" +
-		"force user = " + share.Username + "\n" + timeMachine + "\n"
+		"force user = " + share.Username + "\n" +
+		inheritOwner + timeMachine + "\n"
 }
 
 // validateSambaConfig asks Samba's own parser whether the generated file is
