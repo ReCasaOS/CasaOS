@@ -1,0 +1,209 @@
+package service
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strconv"
+
+	"github.com/ReCasaOS/CasaOS/pkg/dockerpkg"
+	"github.com/ReCasaOS/CasaOS/pkg/nvidiatoolkit"
+)
+
+// The unit that installs the NVIDIA Container Toolkit runs a script that is a constant, like the Docker
+// update's: what varies travels in the unit's environment (systemd-run --setenv), checked by the core and
+// again by the script. It adds NVIDIA's repository, with a key it installs only when the key has the
+// fingerprint pinned here, installs the toolkit, and waits for Docker to list the card. It never touches
+// Docker's service or its configuration: the toolkit's own nvidia-cdi-refresh writes the CDI spec, which
+// Docker reads while it runs.
+
+const (
+	nvidiaToolkitKeyring = "/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg"
+	nvidiaToolkitSource  = "/etc/apt/sources.list.d/nvidia-container-toolkit.list"
+	// nvidiaToolkitWait is how long the unit waits for Docker to list the card, nvidiaToolkitPoll the
+	// seconds between two looks.
+	nvidiaToolkitWait = 60
+	nvidiaToolkitPoll = 2
+)
+
+// nvidiaToolkitScript is run as `/bin/sh -c <this>`, through systemdShellArg. It is POSIX sh, for dash:
+// no arrays, no [[ ]], no local, no pipefail, no set -e: every command whose failure matters is tested and
+// goes to fail with its code. Every line that is the unit's word is "CASAOS_NVIDIA_TOOLKIT_<NAME> <nonce>
+// <time> [code]", one name of nvidiatoolkit.ParseRun, and the last one is the one terminal marker.
+//
+// A failure leaves the box as it was before the step that failed: the repository step puts back the
+// keyring and the source as they were (removed when this run created them, their old content when they
+// were there). A failed install leaves the repository, and a card Docker does not list leaves the toolkit
+// installed: the box is then "Docker not set", which the help page takes over.
+//
+// The keyring and the source are written at the paths the environment gives (CASAOS_NT_KEYRING and
+// CASAOS_NT_SOURCE, the constants above in production), so that the tests write them under a root of
+// their own; the source names the production keyring all the same.
+const nvidiaToolkitScript = `set -fu
+: "${CASAOS_NT_NONCE:?}" "${CASAOS_NT_LOG:?}" "${CASAOS_NT_ARCH:?}" "${CASAOS_NT_FINGERPRINT:?}" "${CASAOS_NT_KEYRING:?}" "${CASAOS_NT_SOURCE:?}"
+exec >> "$CASAOS_NT_LOG" 2>&1
+
+keyring=$CASAOS_NT_KEYRING
+source_file=$CASAOS_NT_SOURCE
+key_url=https://nvidia.github.io/libnvidia-container/gpgkey
+wait_s=${CASAOS_NT_WAIT:-60}
+poll=${CASAOS_NT_POLL:-2}
+
+work=
+in_repo=
+undo=
+had_keyring=
+had_source=
+
+ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+mark() { printf 'CASAOS_NVIDIA_TOOLKIT_%s %s %s%s\n' "$1" "$CASAOS_NT_NONCE" "$(ts)" "${2:+ $2}"; }
+# A command that can hang (a driver that does not answer, a socket whose service will not start) is bounded.
+bound() { n=$1; shift; if command -v timeout >/dev/null 2>&1; then timeout "$n" "$@"; else "$@"; fi; }
+
+# undo_repository puts the keyring and the .list file back as they were before this run, once it started to
+# write them; before that it only removes its own temporary files.
+undo_repository() {
+	[ -n "$in_repo" ] || return 0
+	rm -f "$keyring.casaos-new" "$source_file.casaos-new"
+	[ -n "$undo" ] || return 0
+	if [ -n "$had_source" ]; then mv -f "$work/source.prev" "$source_file"; else rm -f "$source_file"; fi
+	if [ -n "$had_keyring" ]; then mv -f "$work/keyring.prev" "$keyring"; else rm -f "$keyring"; fi
+	undo=
+}
+
+fail() { undo_repository; mark FAILED "$1"; exit 1; }
+trap 'rm -rf "$work"' EXIT
+
+mark STARTED
+
+# 1. The guard: what the core validated, again, and a driver that answers.
+case $CASAOS_NT_ARCH in
+amd64 | arm64) ;;
+*) echo "the architecture is not one NVIDIA's repository serves"; fail guard ;;
+esac
+case $CASAOS_NT_FINGERPRINT in *[!0-9A-Fa-f]*) fail guard ;; esac
+[ "${#CASAOS_NT_FINGERPRINT}" -eq 40 ] || fail guard
+case "$wait_s$poll" in *[!0-9]*) fail guard ;; esac
+if ! bound 30 nvidia-smi -L >/dev/null 2>&1; then
+	echo "nvidia-smi does not answer: the NVIDIA driver does not work"
+	fail guard
+fi
+
+# 2. The repository. The key is downloaded to a folder of the run's own, and installed only when it is one
+# key and that key has the pinned fingerprint. gpg keeps its files in that folder, not in root's home.
+for tool in curl gpg; do
+	if ! command -v "$tool" >/dev/null 2>&1; then
+		echo "$tool is not installed: the key of NVIDIA's repository cannot be checked"
+		fail key
+	fi
+done
+work=$(mktemp -d) || fail key
+in_repo=1
+GNUPGHOME=$work/gnupg
+export GNUPGHOME
+mkdir -m 700 "$GNUPGHOME" || fail key
+if ! curl -fsSL --connect-timeout 20 --max-time 120 -o "$work/key" "$key_url"; then
+	echo "the key could not be downloaded from $key_url"
+	fail key
+fi
+shown=$(gpg --batch --show-keys --with-colons "$work/key" 2>/dev/null)
+keys=$(printf '%s\n' "$shown" | grep -c '^pub:')
+fpr=$(printf '%s\n' "$shown" | awk -F: '$1 == "fpr" { print $10; exit }' | tr 'abcdef' 'ABCDEF')
+want=$(printf '%s' "$CASAOS_NT_FINGERPRINT" | tr 'abcdef' 'ABCDEF')
+if [ "$keys" != 1 ] || [ -z "$fpr" ] || [ "$fpr" != "$want" ]; then
+	echo "the key downloaded from $key_url is not NVIDIA's: $keys key(s), fingerprint ${fpr:-none}, expected $want"
+	fail key
+fi
+
+# What is there now is what a failure puts back.
+[ ! -e "$keyring" ] || had_keyring=1
+[ ! -e "$source_file" ] || had_source=1
+if [ -n "$had_keyring" ]; then cp -a "$keyring" "$work/keyring.prev" || fail key; fi
+if [ -n "$had_source" ]; then cp -a "$source_file" "$work/source.prev" || fail repository; fi
+
+# Both files are made next to where they go, then moved in place: no half-written file is ever read.
+gpg --batch --dearmor < "$work/key" > "$keyring.casaos-new" || fail key
+chmod 0644 "$keyring.casaos-new" || fail key
+printf 'deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://nvidia.github.io/libnvidia-container/stable/deb/%s /\n' "$CASAOS_NT_ARCH" > "$source_file.casaos-new" || fail repository
+chmod 0644 "$source_file.casaos-new" || fail repository
+undo=1
+mv -f "$keyring.casaos-new" "$keyring" || fail key
+mv -f "$source_file.casaos-new" "$source_file" || fail repository
+
+# The index of this .list file alone; then apt must still read all the box's lists (another entry for
+# the same repository with another key makes apt refuse them all).
+apt-get -o Dir::Etc::sourcelist="$source_file" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 update || fail repository
+apt-cache policy nvidia-container-toolkit >/dev/null || fail repository
+undo=
+in_repo=
+mark REPOSITORY
+
+# 3. The toolkit: what apt would do, then the install. --no-remove: apt removes nothing to make room.
+# Its install starts nvidia-cdi-refresh, which writes the CDI spec; no service is restarted here.
+if ! sim=$(apt-get -s --no-remove -o Debug::NoLocking=true install nvidia-container-toolkit 2>&1); then
+	printf '%s\n' "$sim"
+	fail install
+fi
+apt-get -y --no-remove -o Dpkg::Use-Pty=0 -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=120 install nvidia-container-toolkit || fail install
+mark INSTALLED
+
+# 4. Wait for Docker to list the card. Half way, once, the refresh is run again, if the toolkit has it.
+start=$(date +%s)
+deadline=$((start + wait_s))
+half=$((start + wait_s / 2))
+refreshed=
+while :; do
+	devices=$(bound 20 docker info --format '{{json .DiscoveredDevices}}' 2>/dev/null)
+	case $devices in
+	*nvidia.com/gpu*)
+		mark SUCCESS
+		exit 0
+		;;
+	esac
+	now=$(date +%s)
+	if [ "$now" -ge "$deadline" ]; then
+		echo "Docker did not list nvidia.com/gpu among its devices within $wait_s seconds"
+		fail configure
+	fi
+	if [ -z "$refreshed" ] && [ "$now" -ge "$half" ]; then
+		refreshed=1
+		if bound 20 systemctl cat nvidia-cdi-refresh.service >/dev/null 2>&1; then
+			bound 120 systemctl restart nvidia-cdi-refresh.service
+		fi
+	fi
+	sleep "$poll"
+done
+`
+
+// nvidiaToolkitArgs are the arguments of systemd-run that start the unit, on the model of
+// dockerUpdateArgs: everything the script needs goes in as --setenv, checked here first.
+func nvidiaToolkitArgs(nonce, logPath, arch string) ([]string, error) {
+	switch {
+	case !dockerpkg.ValidNonce(nonce):
+		return nil, errors.New("the NVIDIA toolkit job's nonce is not a nonce")
+	case !dockerUpdatePathPattern.MatchString(logPath) || filepath.Clean(logPath) != logPath:
+		return nil, fmt.Errorf("%q is not a path for the NVIDIA toolkit job's log", logPath)
+	case arch != "amd64" && arch != "arm64":
+		return nil, fmt.Errorf("%q is not an architecture of NVIDIA's repository", arch)
+	}
+	return []string{
+		"--quiet",
+		"--no-block",
+		"--collect",
+		"--unit=" + nvidiatoolkit.Unit,
+		"--property=Type=exec",
+		"--description=CasaOS NVIDIA toolkit",
+		"--setenv=DEBIAN_FRONTEND=noninteractive",
+		"--setenv=CASAOS_NT_NONCE=" + nonce,
+		"--setenv=CASAOS_NT_LOG=" + logPath,
+		"--setenv=CASAOS_NT_ARCH=" + arch,
+		"--setenv=CASAOS_NT_FINGERPRINT=" + nvidiatoolkit.KeyFingerprint,
+		"--setenv=CASAOS_NT_KEYRING=" + nvidiaToolkitKeyring,
+		"--setenv=CASAOS_NT_SOURCE=" + nvidiaToolkitSource,
+		"--setenv=CASAOS_NT_WAIT=" + strconv.Itoa(nvidiaToolkitWait),
+		"--setenv=CASAOS_NT_POLL=" + strconv.Itoa(nvidiaToolkitPoll),
+		"/bin/sh",
+		"-c",
+		systemdShellArg(nvidiaToolkitScript),
+	}, nil
+}

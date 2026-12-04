@@ -14,7 +14,7 @@ const (
 	Unit       = "casaos-nvidia-toolkit.service"
 	MarkPrefix = "CASAOS_NVIDIA_TOOLKIT_"
 	// KeyFingerprint is the fingerprint the repository key must have before it is installed.
-	KeyFingerprint = "" // set by the task that writes the job's script, from NVIDIA's published key
+	KeyFingerprint = "C95B321B61E88C1809C4F759DDCAE044F796ECB0"
 )
 
 // Run.State

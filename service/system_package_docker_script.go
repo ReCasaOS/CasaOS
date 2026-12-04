@@ -349,7 +349,13 @@ exit 0
 // --expand-environment=no` would do, but it only exists from systemd 254, and the boxes run 247,
 // 249 and 252. systemd_env_test.go holds a port of what systemd does, and checks the round trip.
 func dockerUpdateScriptArg() string {
-	return strings.ReplaceAll(dockerUpdateScript, "$", "$$")
+	return systemdShellArg(dockerUpdateScript)
+}
+
+// systemdShellArg is a script as the argument of `sh -c` in a unit's command line: every $ doubled,
+// so that systemd gives the shell the script as it was written (see dockerUpdateScriptArg).
+func systemdShellArg(script string) string {
+	return strings.ReplaceAll(script, "$", "$$")
 }
 
 var (

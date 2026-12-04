@@ -1,0 +1,812 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ReCasaOS/CasaOS/pkg/nvidiatoolkit"
+)
+
+// The toolkit job's script is run as it is, by /bin/sh, against fakes of the programs it calls (curl, gpg,
+// apt-get, apt-cache, docker, systemctl, nvidia-smi, sleep, date, timeout) on a PATH of their own. The files
+// it writes are the keyring and the source, whose paths it takes from its environment like the Docker
+// update takes apt's (CASAOS_NT_KEYRING, CASAOS_NT_SOURCE, set by nvidiaToolkitArgs to the real ones): here
+// they are under the test's own root. Its temporary files go to TMPDIR, which the test points at a folder
+// it looks at afterwards.
+
+// the key file as gpg --show-keys --with-colons prints it (NVIDIA's, measured in Task 0)
+const ntNvidiaColons = `pub:-:4096:1:DDCAE044F796ECB0:1506629681:::-:::escESC::::::23::0:
+fpr:::::::::C95B321B61E88C1809C4F759DDCAE044F796ECB0:
+uid:-::::1506629681::9BE8A38F19AEBA8F6DDE06E4BE97F2BD8F8C5AA3::NVIDIA CORPORATION (Open Source Projects) <cudatools@nvidia.com>::::::::::0:
+sub:e:2048:1:6ED91CA3AC1160CD:1568837776:1623802584:::::s::::::23:
+fpr:::::::::2041629BF5352FAC178A9B1F6ED91CA3AC1160CD:
+`
+
+const ntKeyFile = "-----BEGIN PGP PUBLIC KEY BLOCK-----\nfake\n-----END PGP PUBLIC KEY BLOCK-----\n"
+
+const ntSourceLine = "deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://nvidia.github.io/libnvidia-container/stable/deb/amd64 /\n"
+
+const fakeNTCurl = `#!/bin/sh
+d=$FAKE_DIR
+echo "curl $*" >> "$d/calls.log"
+out=
+while [ $# -gt 0 ]; do
+	case $1 in -o) out=$2; shift ;; esac
+	shift
+done
+rc=$(cat "$d/curl.rc" 2>/dev/null || echo 0)
+[ "$rc" -eq 0 ] || exit "$rc"
+cp "$d/key.asc" "$out"
+`
+
+// gpg shows what gpg.colons holds, and dearmors by putting a mark in front of what it reads
+const fakeNTGpg = `#!/bin/sh
+d=$FAKE_DIR
+echo "gpg $*" >> "$d/calls.log"
+case " $* " in
+*" --show-keys "*) cat "$d/gpg.colons" 2>/dev/null ;;
+*" --dearmor "*)
+	rc=$(cat "$d/dearmor.rc" 2>/dev/null || echo 0)
+	[ "$rc" -eq 0 ] || exit "$rc"
+	printf 'DEARMORED:'
+	cat ;;
+esac
+exit 0
+`
+
+const fakeNTAptGet = `#!/bin/sh
+d=$FAKE_DIR
+echo "apt-get $*" >> "$d/calls.log"
+case " $* " in
+*" update ") exit "$(cat "$d/update.rc" 2>/dev/null || echo 0)" ;;
+*" -s "*) exit "$(cat "$d/sim.rc" 2>/dev/null || echo 0)" ;;
+esac
+rc=$(cat "$d/install.rc" 2>/dev/null || echo 0)
+[ "$rc" -ne 0 ] || : > "$d/installed"
+exit "$rc"
+`
+
+const fakeNTAptCache = `#!/bin/sh
+d=$FAKE_DIR
+echo "apt-cache $*" >> "$d/calls.log"
+exit "$(cat "$d/policy.rc" 2>/dev/null || echo 0)"
+`
+
+// docker lists the card from its devices.after-th look on (never, without the file)
+const fakeNTDocker = `#!/bin/sh
+d=$FAKE_DIR
+echo "docker $*" >> "$d/calls.log"
+case "$*" in
+info*)
+	n=$(cat "$d/info.count" 2>/dev/null || echo 0)
+	n=$((n + 1))
+	echo "$n" > "$d/info.count"
+	after=$(cat "$d/devices.after" 2>/dev/null || echo 1000000)
+	if [ "$n" -ge "$after" ]; then echo '[{"Source":"cdi","ID":"nvidia.com/gpu=0"},{"Source":"cdi","ID":"nvidia.com/gpu=all"}]'; else echo null; fi ;;
+esac
+exit 0
+`
+
+const fakeNTSystemctl = `#!/bin/sh
+d=$FAKE_DIR
+echo "systemctl $*" >> "$d/calls.log"
+case "$1" in
+cat) exit "$(cat "$d/unit.rc" 2>/dev/null || echo 0)" ;;
+esac
+exit 0
+`
+
+const fakeNTNvidiaSmi = `#!/bin/sh
+echo "nvidia-smi $*" >> "$FAKE_DIR/calls.log"
+exit "$(cat "$FAKE_DIR/smi.rc" 2>/dev/null || echo 0)"
+`
+
+type ntBox struct {
+	t   *testing.T
+	dir string
+	env map[string]string
+}
+
+func newNTBox(t *testing.T) *ntBox {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("the job's script is for a Linux shell")
+	}
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("the job's script is run by /bin/sh, which this host does not have")
+	}
+	dir := t.TempDir()
+	b := &ntBox{t: t, dir: dir, env: map[string]string{}}
+	for name, body := range map[string]string{
+		"curl": fakeNTCurl, "gpg": fakeNTGpg, "apt-get": fakeNTAptGet, "apt-cache": fakeNTAptCache, "docker": fakeNTDocker,
+		"systemctl": fakeNTSystemctl, "nvidia-smi": fakeNTNvidiaSmi, "sleep": fakeSleep, "date": fakeDate, "timeout": fakeTimeout,
+	} {
+		writeFile(t, filepath.Join(dir, "bin", name), body, 0o755)
+	}
+	for _, sub := range []string{"tmp", "root/usr/share/keyrings", "root/etc/apt/sources.list.d", "root/etc/docker"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.set("root/etc/docker/daemon.json", `{"log-driver":"json-file"}`+"\n")
+	b.set("key.asc", ntKeyFile)
+	b.set("gpg.colons", ntNvidiaColons)
+	// Docker lists the card on its second look
+	b.set("devices.after", "2\n")
+	return b
+}
+
+func (b *ntBox) set(name, content string) {
+	b.t.Helper()
+	writeFile(b.t, filepath.Join(b.dir, name), content, 0o644)
+}
+
+func (b *ntBox) path(name string) string { return filepath.Join(b.dir, name) }
+
+func (b *ntBox) keyring() string {
+	return b.path("root/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg")
+}
+func (b *ntBox) source() string {
+	return b.path("root/etc/apt/sources.list.d/nvidia-container-toolkit.list")
+}
+func (b *ntBox) logPath() string { return b.path("nvidia-toolkit.log") }
+
+// read is the content of a file, and "<none>" for a file that is not there.
+func (b *ntBox) read(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "<none>"
+	}
+	return string(data)
+}
+
+type ntRun struct {
+	log   string
+	exit  int
+	calls []string
+	run   nvidiatoolkit.Run
+}
+
+func (r ntRun) called(prefix string) int {
+	var n int
+	for _, call := range r.calls {
+		if strings.HasPrefix(call, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func (r ntRun) withPrefix(prefix string) []string {
+	var calls []string
+	for _, call := range r.calls {
+		if strings.HasPrefix(call, prefix) {
+			calls = append(calls, call)
+		}
+	}
+	return calls
+}
+
+const ntQueued = "2026-10-09T09:59:00Z"
+
+// run writes the line the core writes first, then runs the script as systemd-run would: with the
+// argument the core gives it, after what systemd does to the words of a command.
+func (b *ntBox) run() ntRun {
+	b.t.Helper()
+	writeFile(b.t, b.logPath(), nvidiatoolkit.MarkPrefix+"QUEUED "+scriptNonce+" "+ntQueued+"\n", 0o644)
+	env := map[string]string{
+		"PATH":                  filepath.Join(b.dir, "bin") + ":/usr/bin:/bin",
+		"FAKE_DIR":              b.dir,
+		"TMPDIR":                b.path("tmp"),
+		"HOME":                  b.path("home"),
+		"CASAOS_NT_NONCE":       scriptNonce,
+		"CASAOS_NT_LOG":         b.logPath(),
+		"CASAOS_NT_ARCH":        "amd64",
+		"CASAOS_NT_FINGERPRINT": nvidiatoolkit.KeyFingerprint,
+		"CASAOS_NT_KEYRING":     b.keyring(),
+		"CASAOS_NT_SOURCE":      b.source(),
+		"CASAOS_NT_WAIT":        "10",
+		"CASAOS_NT_POLL":        "2",
+		"DEBIAN_FRONTEND":       "noninteractive",
+	}
+	for k, v := range b.env {
+		if v == unsetEnv {
+			delete(env, k)
+		} else {
+			env[k] = v
+		}
+	}
+	var environ []string
+	for k, v := range env {
+		environ = append(environ, k+"="+v)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	argv := systemdExpandArgv([]string{"/bin/sh", "-c", systemdShellArg(nvidiaToolkitScript)}, env)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Env = environ
+	cmd.Dir = b.dir
+	out, err := cmd.CombinedOutput()
+	var result ntRun
+	var exitErr *exec.ExitError
+	switch {
+	case err == nil:
+	case errors.As(err, &exitErr):
+		result.exit = exitErr.ExitCode()
+	default:
+		b.t.Fatalf("the script did not run: %v", err)
+	}
+	if ctx.Err() != nil {
+		b.t.Fatalf("the script did not end: %s", out)
+	}
+	if len(out) > 0 {
+		b.t.Logf("the unit's own output: %s", out)
+	}
+	result.log = b.read(b.logPath())
+	result.run = nvidiatoolkit.ParseRun(result.log, false)
+	calls, _ := os.ReadFile(b.path("calls.log"))
+	result.calls = strings.Split(strings.TrimSpace(string(calls)), "\n")
+	return result
+}
+
+// ntMarkers are the names of the job's marker lines after QUEUED, in the order written.
+func ntMarkers(log string) []string {
+	var kinds []string
+	for _, line := range strings.Split(log, "\n")[1:] {
+		if rest, ok := strings.CutPrefix(line, nvidiatoolkit.MarkPrefix); ok {
+			kind, _, _ := strings.Cut(rest, " ")
+			kinds = append(kinds, kind)
+		}
+	}
+	return kinds
+}
+
+// checkNTRun holds of every run that got past its environment: each marker carries the nonce and a time,
+// there is one terminal marker and it is the last line; Docker's service and its configuration are left
+// alone; no temporary file is left behind, here or next to the files the job writes.
+func (b *ntBox) checkNTRun(r ntRun) {
+	b.t.Helper()
+	lines := strings.Split(strings.TrimRight(r.log, "\n"), "\n")
+	var terminals int
+	for i, line := range lines {
+		rest, ok := strings.CutPrefix(line, nvidiatoolkit.MarkPrefix)
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) < 3 || fields[1] != scriptNonce {
+			b.t.Errorf("a marker without the nonce: %q", line)
+		} else if _, err := time.Parse(time.RFC3339, fields[2]); err != nil {
+			b.t.Errorf("a marker without a time: %q", line)
+		}
+		if fields[0] == "SUCCESS" || fields[0] == "FAILED" {
+			terminals++
+			if i != len(lines)-1 {
+				b.t.Errorf("the terminal marker %q is not the last line", line)
+			}
+		}
+	}
+	if terminals != 1 {
+		b.t.Errorf("%d terminal markers, want one:\n%s", terminals, r.log)
+	}
+	for _, call := range r.calls {
+		if strings.HasPrefix(call, "systemctl ") && strings.Contains(call, "docker") {
+			b.t.Errorf("systemctl was asked about Docker: %q", call)
+		}
+		if strings.HasPrefix(call, "docker ") && !strings.HasPrefix(call, "docker info ") {
+			b.t.Errorf("docker was asked more than to look: %q", call)
+		}
+	}
+	if got := b.read(b.path("root/etc/docker/daemon.json")); got != `{"log-driver":"json-file"}`+"\n" {
+		b.t.Errorf("daemon.json = %q", got)
+	}
+	for _, dir := range []string{"tmp", "root/etc/docker", "root/usr/share/keyrings", "root/etc/apt/sources.list.d"} {
+		entries, _ := os.ReadDir(b.path(dir))
+		for _, e := range entries {
+			if strings.Contains(e.Name(), "casaos") || dir == "tmp" || (dir == "root/etc/docker" && e.Name() != "daemon.json") {
+				b.t.Errorf("%s/%s was left behind", dir, e.Name())
+			}
+		}
+	}
+	if _, err := os.Stat(b.path("home")); err == nil {
+		b.t.Error("the job wrote in HOME")
+	}
+}
+
+func (b *ntBox) checkFailed(r ntRun, code string) {
+	b.t.Helper()
+	b.checkNTRun(r)
+	if r.exit != 1 || r.run.State != nvidiatoolkit.StateFailed || r.run.ErrorCode != code {
+		b.t.Fatalf("exit = %d, run = %#v, want failed %s\n%s", r.exit, r.run, code, r.log)
+	}
+}
+
+func TestNvidiaToolkitScriptInstallsTheToolkit(t *testing.T) {
+	b := newNTBox(t)
+	r := b.run()
+	b.checkNTRun(r)
+	if r.exit != 0 || r.run.State != nvidiatoolkit.StateSucceeded || r.run.Outcome != nvidiatoolkit.OutcomeSuccess || r.run.ErrorCode != "" {
+		t.Fatalf("exit = %d, run = %#v\n%s", r.exit, r.run, r.log)
+	}
+	if got, want := strings.Join(ntMarkers(r.log), " "), "STARTED REPOSITORY INSTALLED SUCCESS"; got != want {
+		t.Errorf("markers = %s, want %s", got, want)
+	}
+	if got := b.read(b.source()); got != ntSourceLine {
+		t.Errorf("the source = %q, want %q", got, ntSourceLine)
+	}
+	if got := b.read(b.keyring()); got != "DEARMORED:"+ntKeyFile {
+		t.Errorf("the keyring = %q", got)
+	}
+	for _, path := range []string{b.source(), b.keyring()} {
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o644 {
+			t.Errorf("%s: %v %v, want mode 0644", path, info, err)
+		}
+	}
+	// the key is downloaded, checked, and only then dearmored
+	wantGpg := []string{"gpg --batch --show-keys --with-colons", "gpg --batch --dearmor"}
+	gpg := r.withPrefix("gpg ")
+	if len(gpg) != 2 || !strings.HasPrefix(gpg[0], wantGpg[0]) || gpg[1] != wantGpg[1] {
+		t.Errorf("gpg calls = %q, want %q", gpg, wantGpg)
+	}
+	if curl := r.withPrefix("curl "); len(curl) != 1 || !strings.Contains(curl[0], " -fsSL ") || !strings.Contains(curl[0], "--max-time") || !strings.HasSuffix(curl[0], " https://nvidia.github.io/libnvidia-container/gpgkey") {
+		t.Errorf("curl calls = %q", curl)
+	}
+	wantApt := []string{
+		"apt-get -o Dir::Etc::sourcelist=" + b.source() + " -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 update",
+		"apt-get -s --no-remove -o Debug::NoLocking=true install nvidia-container-toolkit",
+		"apt-get -y --no-remove -o Dpkg::Use-Pty=0 -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=120 install nvidia-container-toolkit",
+	}
+	if got := r.withPrefix("apt-get "); !reflect.DeepEqual(got, wantApt) {
+		t.Errorf("apt-get calls:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(wantApt, "\n"))
+	}
+	for _, call := range r.calls {
+		if strings.Contains(call, "--allow-") {
+			t.Errorf("a call that lets apt past a check: %q", call)
+		}
+	}
+	// Docker saw the card on its second look: nothing was restarted
+	if n := r.called("docker info --format {{json .DiscoveredDevices}}"); n != 2 {
+		t.Errorf("docker info was asked %d times, want 2: %v", n, r.calls)
+	}
+	if n := r.called("systemctl"); n != 0 {
+		t.Errorf("systemctl was called: %v", r.withPrefix("systemctl"))
+	}
+	// every call that can hang is bounded
+	for _, call := range append(r.withPrefix("docker "), r.withPrefix("nvidia-smi ")...) {
+		if !strings.Contains(strings.Join(r.calls, "\n"), "timeout 20 "+call) && !strings.Contains(strings.Join(r.calls, "\n"), "timeout 30 "+call) {
+			t.Errorf("%q was not bounded", call)
+		}
+	}
+	// the reader follows the job's phases
+	cut := func(marker string) string {
+		i := strings.Index(r.log, nvidiatoolkit.MarkPrefix+marker)
+		end := strings.Index(r.log[i:], "\n")
+		return r.log[:i+end+1]
+	}
+	for marker, phase := range map[string]string{"STARTED": nvidiatoolkit.PhaseRepository, "REPOSITORY": nvidiatoolkit.PhaseInstalling, "INSTALLED": nvidiatoolkit.PhaseConfiguring} {
+		if got := nvidiatoolkit.ParseRun(cut(marker), true); got.State != nvidiatoolkit.StateRunning || got.Phase != phase {
+			t.Errorf("after %s: %#v, want running %s", marker, got, phase)
+		}
+	}
+}
+
+func TestNvidiaToolkitScriptWritesTheSourceOfItsArchitecture(t *testing.T) {
+	b := newNTBox(t)
+	b.env["CASAOS_NT_ARCH"] = "arm64"
+	r := b.run()
+	b.checkNTRun(r)
+	if want := strings.Replace(ntSourceLine, "/deb/amd64 ", "/deb/arm64 ", 1); b.read(b.source()) != want || r.exit != 0 {
+		t.Errorf("exit = %d, source = %q, want %q", r.exit, b.read(b.source()), want)
+	}
+}
+
+func TestNvidiaToolkitScriptStopsWhenNvidiaSmiFails(t *testing.T) {
+	b := newNTBox(t)
+	b.set("smi.rc", "9")
+	r := b.run()
+	b.checkFailed(r, nvidiatoolkit.FailGuard)
+	if got := strings.Join(ntMarkers(r.log), " "); got != "STARTED FAILED" {
+		t.Errorf("markers = %s", got)
+	}
+	if r.called("curl")+r.called("gpg")+r.called("apt-get")+r.called("docker")+r.called("systemctl") != 0 {
+		t.Errorf("the job went on past its guard: %v", r.calls)
+	}
+	if b.read(b.source()) != "<none>" || b.read(b.keyring()) != "<none>" {
+		t.Error("something was written")
+	}
+	if r.called("timeout 30 nvidia-smi -L") != 1 {
+		t.Errorf("nvidia-smi was not asked, bounded: %v", r.calls)
+	}
+}
+
+func TestNvidiaToolkitScriptRefusesWhatTheCoreDidNotMake(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"another architecture":       {"CASAOS_NT_ARCH": "armhf"},
+		"an architecture and a path": {"CASAOS_NT_ARCH": "amd64 /;touch x"},
+		"a short fingerprint":        {"CASAOS_NT_FINGERPRINT": "C95B321B"},
+		"a fingerprint that is not":  {"CASAOS_NT_FINGERPRINT": strings.Repeat("Z", 40)},
+		"a wait that is not":         {"CASAOS_NT_WAIT": "1;reboot"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newNTBox(t)
+			b.env = env
+			r := b.run()
+			b.checkFailed(r, nvidiatoolkit.FailGuard)
+			if r.called("nvidia-smi")+r.called("curl")+r.called("apt-get") != 0 {
+				t.Errorf("the job ran something: %v", r.calls)
+			}
+		})
+	}
+}
+
+func TestNvidiaToolkitScriptNeedsItsEnvironment(t *testing.T) {
+	for _, name := range []string{"CASAOS_NT_NONCE", "CASAOS_NT_LOG", "CASAOS_NT_ARCH", "CASAOS_NT_FINGERPRINT", "CASAOS_NT_KEYRING", "CASAOS_NT_SOURCE"} {
+		b := newNTBox(t)
+		b.env[name] = unsetEnv
+		r := b.run()
+		if r.exit == 0 || strings.Contains(r.log, "_STARTED") || r.calls[0] != "" {
+			t.Errorf("%s unset: exit = %d, calls = %v, log = %q", name, r.exit, r.calls, r.log)
+		}
+	}
+}
+
+func TestNvidiaToolkitScriptRefusesAKeyThatIsNotNvidias(t *testing.T) {
+	other := strings.Replace(ntNvidiaColons, "C95B321B61E88C1809C4F759DDCAE044F796ECB0", "0000000000000000000000000000000000000000", 1)
+	cases := map[string]func(b *ntBox){
+		"another fingerprint": func(b *ntBox) { b.set("gpg.colons", other) },
+		// the first fpr is NVIDIA's, and a second key would be dearmored with it
+		"a second key after NVIDIA's": func(b *ntBox) { b.set("gpg.colons", ntNvidiaColons+other) },
+		"gpg says nothing":            func(b *ntBox) { b.set("gpg.colons", "") },
+		"a fingerprint in lower case, of another key": func(b *ntBox) {
+			b.set("gpg.colons", strings.ToLower(other))
+		},
+		"a download that fails": func(b *ntBox) { b.set("curl.rc", "22") },
+		"a dearmor that fails":  func(b *ntBox) { b.set("dearmor.rc", "2") },
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			b := newNTBox(t)
+			setup(b)
+			r := b.run()
+			b.checkFailed(r, nvidiatoolkit.FailKey)
+			if b.read(b.source()) != "<none>" || b.read(b.keyring()) != "<none>" {
+				t.Errorf("source = %q, keyring = %q: a key that failed was left", b.read(b.source()), b.read(b.keyring()))
+			}
+			if r.called("apt-get") != 0 {
+				t.Errorf("apt-get was called: %v", r.calls)
+			}
+			if name != "a dearmor that fails" && r.called("gpg --batch --dearmor") != 0 {
+				t.Error("a key that failed its check was dearmored")
+			}
+		})
+	}
+}
+
+func TestNvidiaToolkitScriptTakesAFingerprintInAnyCase(t *testing.T) {
+	b := newNTBox(t)
+	b.set("gpg.colons", strings.ToLower(ntNvidiaColons))
+	r := b.run()
+	b.checkNTRun(r)
+	if r.run.State != nvidiatoolkit.StateSucceeded {
+		t.Fatalf("run = %#v\n%s", r.run, r.log)
+	}
+}
+
+// withoutPrograms gives the script a PATH that has every program of the system but those.
+func (b *ntBox) withoutPrograms(names ...string) {
+	b.t.Helper()
+	sys := b.path("sys")
+	if err := os.MkdirAll(sys, 0o755); err != nil {
+		b.t.Fatal(err)
+	}
+	skip := map[string]bool{}
+	for _, name := range names {
+		skip[name] = true
+		os.Remove(b.path("bin/" + name))
+	}
+	for _, dir := range []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin"} {
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			if skip[e.Name()] {
+				continue
+			}
+			if _, err := os.Lstat(filepath.Join(sys, e.Name())); err == nil {
+				continue
+			}
+			os.Symlink(filepath.Join(dir, e.Name()), filepath.Join(sys, e.Name()))
+		}
+	}
+	b.env["PATH"] = b.path("bin") + ":" + sys
+}
+
+func TestNvidiaToolkitScriptSaysWhichToolIsMissing(t *testing.T) {
+	for _, tool := range []string{"gpg", "curl"} {
+		t.Run(tool, func(t *testing.T) {
+			b := newNTBox(t)
+			b.withoutPrograms(tool)
+			r := b.run()
+			b.checkFailed(r, nvidiatoolkit.FailKey)
+			if !strings.Contains(r.run.Log, tool+" is not installed") {
+				t.Errorf("the log does not say %s is missing:\n%s", tool, r.log)
+			}
+			if b.read(b.source()) != "<none>" || b.read(b.keyring()) != "<none>" || r.called("apt-get") != 0 {
+				t.Errorf("the job went on without %s: %v", tool, r.calls)
+			}
+		})
+	}
+}
+
+func TestNvidiaToolkitScriptTakesBackANewRepositoryItCouldNotUse(t *testing.T) {
+	for name, setup := range map[string]func(b *ntBox){
+		"the index fails": func(b *ntBox) { b.set("update.rc", "100") },
+		// another source of the same repository with another key: apt then refuses every source
+		"apt refuses the sources": func(b *ntBox) { b.set("policy.rc", "100") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newNTBox(t)
+			setup(b)
+			r := b.run()
+			b.checkFailed(r, nvidiatoolkit.FailRepository)
+			if b.read(b.source()) != "<none>" || b.read(b.keyring()) != "<none>" {
+				t.Errorf("source = %q, keyring = %q: what the job wrote was left", b.read(b.source()), b.read(b.keyring()))
+			}
+			if r.called("apt-get -s")+r.called("apt-get -y") != 0 {
+				t.Errorf("apt-get installed after a failed repository: %v", r.calls)
+			}
+		})
+	}
+}
+
+func TestNvidiaToolkitScriptLeavesARepositoryThatWasThere(t *testing.T) {
+	b := newNTBox(t)
+	b.set("root/etc/apt/sources.list.d/nvidia-container-toolkit.list", "deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://nvidia.github.io/libnvidia-container/experimental/deb/amd64 /\n")
+	b.set("root/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg", "OLD KEY")
+	b.set("update.rc", "100")
+	r := b.run()
+	b.checkFailed(r, nvidiatoolkit.FailRepository)
+	if got := b.read(b.source()); !strings.Contains(got, "/experimental/") {
+		t.Errorf("the source that was there = %q", got)
+	}
+	if got := b.read(b.keyring()); got != "OLD KEY" {
+		t.Errorf("the keyring that was there = %q", got)
+	}
+}
+
+func TestNvidiaToolkitScriptSaysInstallWhenAptFails(t *testing.T) {
+	for name, rc := range map[string]string{"sim.rc": "the simulation fails", "install.rc": "the install fails"} {
+		t.Run(rc, func(t *testing.T) {
+			b := newNTBox(t)
+			b.set(name, "100")
+			r := b.run()
+			b.checkFailed(r, nvidiatoolkit.FailInstall)
+			if got := strings.Join(ntMarkers(r.log), " "); got != "STARTED REPOSITORY FAILED" {
+				t.Errorf("markers = %s", got)
+			}
+			// the repository went through and stays
+			if b.read(b.source()) != ntSourceLine {
+				t.Errorf("source = %q", b.read(b.source()))
+			}
+			if name == "sim.rc" && r.called("apt-get -y") != 0 {
+				t.Error("the install ran after its simulation failed")
+			}
+			if r.called("docker") != 0 {
+				t.Error("Docker was waited for after a failed install")
+			}
+		})
+	}
+}
+
+func TestNvidiaToolkitScriptSaysConfigureWhenDockerNeverSeesTheCard(t *testing.T) {
+	b := newNTBox(t)
+	os.Remove(b.path("devices.after"))
+	r := b.run()
+	b.checkFailed(r, nvidiatoolkit.FailConfigure)
+	if got := strings.Join(ntMarkers(r.log), " "); got != "STARTED REPOSITORY INSTALLED FAILED" {
+		t.Errorf("markers = %s", got)
+	}
+	if n := r.called("systemctl restart nvidia-cdi-refresh.service"); n != 1 {
+		t.Errorf("the refresh was restarted %d times, want once: %v", n, r.calls)
+	}
+	if got := r.withPrefix("systemctl"); len(got) != 2 || got[0] != "systemctl cat nvidia-cdi-refresh.service" {
+		t.Errorf("systemctl calls = %q", got)
+	}
+	// the restart came half way, and the job waited the whole time
+	clock := strings.TrimSpace(b.read(b.path("clock")))
+	var seconds int
+	if _, err := fmt.Sscan(clock, &seconds); err != nil || seconds < 10 || seconds > 12 {
+		t.Errorf("the job waited %q virtual seconds, want 10", clock)
+	}
+	restart, looks := -1, 0
+	for i, call := range r.calls {
+		if strings.HasPrefix(call, "systemctl restart") {
+			restart = i
+		}
+		if strings.HasPrefix(call, "docker info") && restart < 0 {
+			looks++
+		}
+	}
+	if looks != 4 {
+		t.Errorf("%d looks before the restart, want 4 (at 0, 2, 4 and 6 s of 10): %v", looks, r.calls)
+	}
+	if !strings.Contains(r.run.Log, "nvidia.com/gpu") {
+		t.Errorf("the log does not say what was waited for:\n%s", r.log)
+	}
+	// the package stays
+	if _, err := os.Stat(b.path("installed")); err != nil || b.read(b.source()) != ntSourceLine {
+		t.Error("the toolkit or its repository was taken back")
+	}
+}
+
+func TestNvidiaToolkitScriptRestartsNoRefreshThatIsNotThere(t *testing.T) {
+	b := newNTBox(t)
+	os.Remove(b.path("devices.after"))
+	b.set("unit.rc", "1")
+	r := b.run()
+	b.checkFailed(r, nvidiatoolkit.FailConfigure)
+	if n := r.called("systemctl restart"); n != 0 {
+		t.Errorf("a unit that is not there was restarted: %v", r.calls)
+	}
+}
+
+func TestNvidiaToolkitScriptGoesOnWhenTheRefreshShowsTheCard(t *testing.T) {
+	b := newNTBox(t)
+	// the restart comes after the fourth look (6 s of 10): the card shows on the fifth
+	b.set("devices.after", "5\n")
+	r := b.run()
+	b.checkNTRun(r)
+	if r.run.State != nvidiatoolkit.StateSucceeded || r.called("systemctl restart nvidia-cdi-refresh.service") != 1 {
+		t.Fatalf("run = %#v, calls = %v\n%s", r.run, r.calls, r.log)
+	}
+}
+
+func TestNvidiaToolkitScriptIsPOSIXAndLeavesDockerAlone(t *testing.T) {
+	for _, bashism := range []string{"[[", "<<<", "pipefail", "local ", "eval ", "function ", "declare ", "source ", "${!", "&>", "<(", "set -e"} {
+		if strings.Contains(nvidiaToolkitScript, bashism) {
+			t.Errorf("the script has %q", bashism)
+		}
+	}
+	for _, forbidden := range []string{"daemon.json", "/etc/docker", "nvidia-ctk", "--allow-", "systemctl stop", "systemctl start", "systemctl reload", "docker.service", "docker.socket", "service docker", "dockerd"} {
+		if strings.Contains(nvidiaToolkitScript, forbidden) {
+			t.Errorf("the script has %q", forbidden)
+		}
+	}
+	if n := strings.Count(nvidiaToolkitScript, "systemctl "); n != 2 || !strings.Contains(nvidiaToolkitScript, "systemctl restart nvidia-cdi-refresh.service") || !strings.Contains(nvidiaToolkitScript, "systemctl cat nvidia-cdi-refresh.service") {
+		t.Errorf("the script calls systemctl %d times, want only cat and restart of nvidia-cdi-refresh.service", n)
+	}
+	if strings.Contains(nvidiaToolkitScript, "`") || strings.Contains(nvidiaToolkitScript, "\r") {
+		t.Error("the script has a backtick or a carriage return")
+	}
+	if !strings.Contains(nvidiaToolkitScript, "signed-by="+nvidiaToolkitKeyring+"]") {
+		t.Error("the source does not name the keyring nvidiaToolkitArgs gives")
+	}
+	if runtime.GOOS == "linux" {
+		if _, err := os.Stat("/bin/sh"); err == nil {
+			if out, err := exec.Command("/bin/sh", "-n", "-c", nvidiaToolkitScript).CombinedOutput(); err != nil {
+				t.Errorf("sh -n: %v: %s", err, out)
+			}
+		}
+	}
+}
+
+// With the real gpg, when the system has one: a key made for the test, checked and dearmored the way the
+// job does it, and gpg's own files kept out of HOME.
+func TestNvidiaToolkitScriptChecksAKeyWithTheRealGpg(t *testing.T) {
+	b := newNTBox(t)
+	gpg, err := exec.LookPath("gpg")
+	if err != nil {
+		t.Skip("no gpg on this system")
+	}
+	home := b.path("gpghome")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { exec.Command("gpgconf", "--homedir", home, "--kill", "all").Run() })
+	gen := exec.Command(gpg, "--batch", "--homedir", home, "--pinentry-mode", "loopback", "--passphrase", "", "--quick-gen-key", "Test <test@example.invalid>", "ed25519", "sign", "never")
+	if out, err := gen.CombinedOutput(); err != nil {
+		t.Fatalf("gpg could not make a key: %v: %s", err, out)
+	}
+	armored, err := exec.Command(gpg, "--batch", "--homedir", home, "--armor", "--export").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	colons, err := exec.Command(gpg, "--batch", "--homedir", home, "--with-colons", "--list-keys").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fpr string
+	for _, line := range strings.Split(string(colons), "\n") {
+		if f := strings.Split(line, ":"); len(f) > 9 && f[0] == "fpr" {
+			fpr = f[9]
+			break
+		}
+	}
+	b.set("key.asc", string(armored))
+	os.Remove(b.path("bin/gpg"))
+
+	b.env["CASAOS_NT_FINGERPRINT"] = strings.Repeat("0", 40)
+	r := b.run()
+	b.checkFailed(r, nvidiatoolkit.FailKey)
+	if b.read(b.keyring()) != "<none>" {
+		t.Error("a key of another fingerprint was installed")
+	}
+
+	b.env["CASAOS_NT_FINGERPRINT"] = strings.ToLower(fpr)
+	os.Remove(b.path("calls.log"))
+	r = b.run()
+	b.checkNTRun(r)
+	if r.run.State != nvidiatoolkit.StateSucceeded {
+		t.Fatalf("run = %#v\n%s", r.run, r.log)
+	}
+	shown, err := exec.Command(gpg, "--batch", "--homedir", home, "--show-keys", "--with-colons", b.keyring()).Output()
+	if err != nil || !strings.Contains(string(shown), "fpr:::::::::"+fpr+":") {
+		t.Errorf("the keyring is not the key: %v\n%s", err, shown)
+	}
+	if strings.HasPrefix(b.read(b.keyring()), "-----BEGIN") {
+		t.Error("the keyring was not dearmored")
+	}
+}
+
+func TestNvidiaToolkitArgs(t *testing.T) {
+	logPath := "/var/log/casaos/nvidia-toolkit.log"
+	args, err := nvidiaToolkitArgs(scriptNonce, logPath, "arm64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"--quiet",
+		"--no-block",
+		"--collect",
+		"--unit=casaos-nvidia-toolkit.service",
+		"--property=Type=exec",
+		"--description=CasaOS NVIDIA toolkit",
+		"--setenv=DEBIAN_FRONTEND=noninteractive",
+		"--setenv=CASAOS_NT_NONCE=" + scriptNonce,
+		"--setenv=CASAOS_NT_LOG=" + logPath,
+		"--setenv=CASAOS_NT_ARCH=arm64",
+		"--setenv=CASAOS_NT_FINGERPRINT=C95B321B61E88C1809C4F759DDCAE044F796ECB0",
+		"--setenv=CASAOS_NT_KEYRING=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg",
+		"--setenv=CASAOS_NT_SOURCE=/etc/apt/sources.list.d/nvidia-container-toolkit.list",
+		"--setenv=CASAOS_NT_WAIT=60",
+		"--setenv=CASAOS_NT_POLL=2",
+		"/bin/sh",
+		"-c",
+		strings.ReplaceAll(nvidiaToolkitScript, "$", "$$"),
+	}
+	if !reflect.DeepEqual(args, want) {
+		t.Errorf("args:\n%q\nwant:\n%q", args, want)
+	}
+	if nvidiatoolkit.KeyFingerprint != "C95B321B61E88C1809C4F759DDCAE044F796ECB0" || nvidiatoolkit.Unit != "casaos-nvidia-toolkit.service" {
+		t.Errorf("fingerprint %q, unit %q", nvidiatoolkit.KeyFingerprint, nvidiatoolkit.Unit)
+	}
+	// the shell is given the script as it is written, whatever the unit's environment holds
+	env, command := systemRunCommand(t, args)
+	for _, name := range []string{"work", "keyring", "source_file", "fpr", "want", "poll", "wait_s", "devices", "CASAOS_NT_NONCE", "1", "10"} {
+		env[name] = "SUBSTITUTED"
+	}
+	if got := systemdExpandArgv(command, env); len(got) != 3 || got[2] != nvidiaToolkitScript {
+		t.Errorf("the shell is given a script that is not the one written:\n%s", firstDifference(nvidiaToolkitScript, got[len(got)-1]))
+	}
+
+	for name, call := range map[string][3]string{
+		"a nonce that is not":       {"xyz", logPath, "amd64"},
+		"a relative log":            {scriptNonce, "nvidia-toolkit.log", "amd64"},
+		"a log with a space":        {scriptNonce, "/var/log/casa os/nvidia-toolkit.log", "amd64"},
+		"a log that is not clean":   {scriptNonce, "/var/log/../nvidia-toolkit.log", "amd64"},
+		"another architecture":      {scriptNonce, logPath, "armhf"},
+		"no architecture":           {scriptNonce, logPath, ""},
+		"an architecture with more": {scriptNonce, logPath, "amd64 /"},
+	} {
+		if _, err := nvidiaToolkitArgs(call[0], call[1], call[2]); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+}
