@@ -274,7 +274,7 @@ func DeleteSambaShares(ctx echo.Context) error {
 	shares := service.MyService.Shares().GetSharesList()
 	for _, share := range shares {
 		if strconv.FormatUint(uint64(share.ID), 10) == id && share.Username != "" && !pathSharedElsewhere(shares, share) {
-			if err := service.ReleaseShareFromUser(share.Path); err != nil {
+			if err := service.ReleaseShareFromUser(share.Path, share.Username); err != nil {
 				return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: err.Error()})
 			}
 		}

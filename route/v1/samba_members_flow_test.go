@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strconv"
@@ -87,10 +88,10 @@ func sharesRig(t *testing.T, shares ...model2.SharesDBModel) (*fakeShares, *[]st
 	log := &[]string{}
 
 	previous := service.MyService
-	saved := []interface{}{isShareAccount, deleteShareAccount, validateSharePath, restrictShare, releaseShare, readFolder, restoreFolder, isMountPoint, reownShareContents}
+	saved := []interface{}{isShareAccount, deleteShareAccount, validateSharePath, restrictShare, releaseShare, readFolder, restoreFolder, isMountPoint, reownShareContents, folderHasEntry}
 
 	// the uid that owns each folder, as restrictShare leaves it; an account
-	// that does not exist owns its folder as uid 4242
+	// that does not exist owns its folder as uid 842, a share account's uid
 	uidOf := func(name string) int {
 		if name == "" {
 			return 0
@@ -98,7 +99,7 @@ func sharesRig(t *testing.T, shares ...model2.SharesDBModel) (*fakeShares, *[]st
 
 		account, err := user.Lookup(name)
 		if err != nil {
-			return 4242
+			return 842
 		}
 
 		uid, _ := strconv.Atoi(account.Uid)
@@ -122,9 +123,11 @@ func sharesRig(t *testing.T, shares ...model2.SharesDBModel) (*fakeShares, *[]st
 		*log = append(*log, "own "+path+" "+name)
 		return nil
 	}
-	releaseShare = func(path string) error {
-		folderUIDs[path] = 0
-		*log = append(*log, "release "+path)
+	releaseShare = func(path, name string) error {
+		if folderUIDs[path] == uidOf(name) {
+			folderUIDs[path] = 0
+		}
+		*log = append(*log, "release "+path+" "+name)
 		return nil
 	}
 	readFolder = func(path string) (folderState, error) {
@@ -136,8 +139,12 @@ func sharesRig(t *testing.T, shares ...model2.SharesDBModel) (*fakeShares, *[]st
 		return nil
 	}
 	isMountPoint = func(string) bool { return false }
+	folderHasEntry = func(string, int) bool { return false }
 	reownShareContents = func(plan reownPlan) {
 		entry := fmt.Sprintf("reown %s %d->%d", plan.path, plan.oldUID, plan.uid)
+		if plan.acl {
+			entry += fmt.Sprintf(" acl group %d", plan.oldGID)
+		}
 		if len(plan.prune) > 0 {
 			entry += " but " + strings.Join(plan.prune, ",")
 		}
@@ -150,11 +157,12 @@ func sharesRig(t *testing.T, shares ...model2.SharesDBModel) (*fakeShares, *[]st
 		deleteShareAccount = saved[1].(func(string) error)
 		validateSharePath = saved[2].(func(string) (string, error))
 		restrictShare = saved[3].(func(string, string) error)
-		releaseShare = saved[4].(func(string) error)
+		releaseShare = saved[4].(func(string, string) error)
 		readFolder = saved[5].(func(string) (folderState, error))
 		restoreFolder = saved[6].(func(string, folderState) error)
 		isMountPoint = saved[7].(func(string) bool)
 		reownShareContents = saved[8].(func(reownPlan))
+		folderHasEntry = saved[9].(func(string, int) bool)
 	})
 
 	return fake, log
@@ -447,7 +455,7 @@ func TestAShareWhoseOwnerIsGoneCanChange(t *testing.T) {
 	}
 
 	b, _ := user.Lookup(bob)
-	if (*log)[len(*log)-1] != "reown /DATA/Media 4242->"+b.Uid {
+	if (*log)[len(*log)-1] != "reown /DATA/Media 842->"+b.Uid {
 		t.Errorf("log %v", *log)
 	}
 }
@@ -573,6 +581,248 @@ func TestAFolderGivenToAnotherAccountKeepsItsFiles(t *testing.T) {
 	}
 }
 
+// a folder that kept its owner and let the share in by an ACL: the old owner's
+// entry goes before the new owner gets one, and the folder stays its owner's
+func TestAFolderThatKeptItsOwnerDropsTheOldOwnersEntryFirst(t *testing.T) {
+	_, log := sharesRig(t, protected(1, "/media/AppData/paperless/consume", alice, alice+":rw "+bob+":rw"))
+	folderUIDs["/media/AppData/paperless/consume"] = 1000
+
+	code, body := callShares(t, DeleteSambaUser, http.MethodDelete, alice, "")
+	if code != http.StatusOK {
+		t.Fatalf("%d %s", code, body)
+	}
+
+	release, own := -1, -1
+	for i, entry := range *log {
+		switch entry {
+		case "release /media/AppData/paperless/consume " + alice:
+			release = i
+		case "own /media/AppData/paperless/consume " + bob:
+			own = i
+		}
+	}
+
+	if release < 0 || own < release {
+		t.Fatalf("%v", *log)
+	}
+}
+
+// a share that let its owner in by an ACL hands the old owner's entries over to
+// the new owner, on what the share made (the old owner's group); not where
+// containers keep their data
+func TestAShareInByACLHandsTheEntriesOver(t *testing.T) {
+	a, err := user.Lookup(alice)
+	if err != nil {
+		t.Skip(err)
+	}
+
+	b, _ := user.Lookup(bob)
+
+	_, log := sharesRig(t,
+		protected(1, "/DATA/Documents", alice, alice+":rw "+bob+":rw"),
+		protected(2, "/DATA/AppData/paperless/consume", alice, alice+":rw "+bob+":rw"),
+	)
+	folderUIDs["/DATA/Documents"] = 1000
+	folderUIDs["/DATA/AppData/paperless/consume"] = 1000
+	folderHasEntry = func(string, int) bool { return true }
+
+	// a share account's own group is in the share-account range; daemon's is not
+	previous := lookupUser
+	lookupUser = func(name string) (*user.User, error) {
+		account, err := previous(name)
+		if err == nil && name == alice {
+			copied := *account
+			copied.Gid = "801"
+			account = &copied
+		}
+		return account, err
+	}
+	t.Cleanup(func() { lookupUser = previous })
+
+	code, body := callShares(t, DeleteSambaUser, http.MethodDelete, alice, "")
+	if code != http.StatusOK || !strings.Contains(body, "containers") {
+		t.Fatalf("%d %s", code, body)
+	}
+
+	want := "reown /DATA/Documents " + a.Uid + "->" + b.Uid + " acl group 801"
+	walks := []string{}
+
+	for _, entry := range *log {
+		if strings.HasPrefix(entry, "reown") {
+			walks = append(walks, entry)
+		}
+	}
+
+	if len(walks) != 1 || walks[0] != want {
+		t.Fatalf("walks %v, want [%s]", walks, want)
+	}
+}
+
+// the walk takes the old owner's group for the share's: a group outside the
+// share-account range (daemon's here) is never walked
+func TestNoACLWalkForAGroupOutsideTheRange(t *testing.T) {
+	_, log := sharesRig(t, protected(1, "/DATA/Documents", alice, alice+":rw "+bob+":rw"))
+	folderUIDs["/DATA/Documents"] = 1000
+	folderHasEntry = func(string, int) bool { return true }
+
+	code, body := callShares(t, DeleteSambaUser, http.MethodDelete, alice, "")
+	if code != http.StatusOK {
+		t.Fatalf("%d %s", code, body)
+	}
+
+	for _, entry := range *log {
+		if strings.HasPrefix(entry, "reown") {
+			t.Fatalf("%v", *log)
+		}
+	}
+}
+
+func TestACLWalkArgs(t *testing.T) {
+	got := strings.Join(aclWalkArgs(reownPlan{path: "/DATA/Documents", oldUID: 899, oldGID: 896, uid: 898, gid: 897, acl: true}, []string{"/DATA/Documents/USB"}), " ")
+	want := `-P /DATA/Documents -xdev ( -path /DATA/Documents/USB ) -prune -o -group 896 ( ` +
+		`( -type f -execdir setfacl -P -n -m u:898:rw -x u:899 {} + ) -o ` +
+		`( -type d -execdir setfacl -P -n -m u:898:rwx,d:u:898:rwx -x u:899,d:u:899 {} + ) ) ` +
+		`-execdir chown -h --from=:+896 :+897 {} +`
+	if got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+}
+
+// the real walk, as root with setfacl: what the old owner's group holds changes
+// hands, entries and group; another group's file, a link and its target stay
+func TestRunReownWithACL(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("needs root")
+	}
+
+	if _, err := exec.LookPath("setfacl"); err != nil {
+		t.Skip("needs setfacl")
+	}
+
+	root := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "target")
+	sub := filepath.Join(root, "sub")
+	mine := filepath.Join(sub, "mine")
+	theirs := filepath.Join(root, "theirs")
+	link := filepath.Join(root, "link")
+
+	os.WriteFile(outside, nil, 0o644)
+	os.MkdirAll(sub, 0o770)
+	os.WriteFile(mine, nil, 0o660)
+	os.WriteFile(theirs, nil, 0o660)
+	os.Symlink(outside, link)
+
+	run := func(args ...string) {
+		if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+			t.Skipf("%v: %s", args, out)
+		}
+	}
+
+	run("setfacl", "-m", "u:4001:rwx,d:u:4001:rwx", sub)
+	run("setfacl", "-m", "u:4001:rw", mine)
+	run("setfacl", "-m", "u:4001:rw", theirs)
+
+	for _, p := range []string{sub, mine, link, outside} {
+		os.Lchown(p, 1000, 4001)
+	}
+	os.Lchown(theirs, 1000, 999)
+
+	runReown(reownPlan{path: root, oldUID: 4001, oldGID: 4001, uid: 4002, gid: 4003, acl: true})
+
+	acl := func(p string) string {
+		out, _ := exec.Command("getfacl", "-cn", p).Output()
+		return string(out)
+	}
+
+	group := func(p string) int {
+		info, _ := os.Lstat(p)
+		return int(info.Sys().(*syscall.Stat_t).Gid)
+	}
+
+	for _, p := range []string{sub, mine} {
+		if a := acl(p); !strings.Contains(a, "user:4002:") || strings.Contains(a, "4001") {
+			t.Errorf("%s:\n%s", p, a)
+		}
+
+		if g := group(p); g != 4003 {
+			t.Errorf("%s has group %d", p, g)
+		}
+	}
+
+	if a := acl(sub); !strings.Contains(a, "default:user:4002:rwx") {
+		t.Errorf("no default entry for the new owner:\n%s", a)
+	}
+
+	if a := acl(theirs); !strings.Contains(a, "user:4001:") || group(theirs) != 999 {
+		t.Errorf("another group's file changed:\n%s", a)
+	}
+
+	if a := acl(outside); strings.Contains(a, "4002") || group(outside) != 4001 || group(link) != 4001 {
+		t.Errorf("a link or its target changed:\n%s", a)
+	}
+}
+
+// an undo puts the mode and the ACL back as they were, as root with setfacl:
+// a guest folder's 0777 without entries, and entries with their mask
+func TestRestoreFolderPutsTheModeAndTheACLBack(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("needs root")
+	}
+
+	if _, err := exec.LookPath("setfacl"); err != nil {
+		t.Skip("needs setfacl")
+	}
+
+	dir := filepath.Join(t.TempDir(), "f")
+	os.Mkdir(dir, 0o777)
+	os.Chmod(dir, 0o777)
+
+	acl := func() string {
+		out, _ := exec.Command("getfacl", "-cn", dir).Output()
+		return string(out)
+	}
+
+	set := func(args ...string) {
+		if out, err := exec.Command("setfacl", append(args, dir)...).CombinedOutput(); err != nil {
+			t.Skipf("%v: %s", args, out)
+		}
+	}
+
+	before, err := readFolder(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	os.Chmod(dir, 0o775)
+	set("-m", "u:4002:rwx,d:u:4002:rwx")
+
+	if err := restoreFolder(dir, before); err != nil {
+		t.Fatal(err)
+	}
+
+	if info, _ := os.Stat(dir); info.Mode().Perm() != 0o777 || strings.Contains(acl(), "4002") || strings.Contains(acl(), "default:") {
+		t.Fatalf("mode %o:\n%s", info.Mode().Perm(), acl())
+	}
+
+	set("-m", "u:4001:rwx,d:u:4001:rwx")
+	os.Chmod(dir, 0o770)
+
+	before, _ = readFolder(dir)
+	want := acl()
+
+	set("-x", "u:4001,d:u:4001")
+	set("-m", "u:4002:rwx")
+	os.Chmod(dir, 0o750)
+
+	if err := restoreFolder(dir, before); err != nil {
+		t.Fatal(err)
+	}
+
+	if info, _ := os.Stat(dir); info.Mode().Perm() != 0o770 || acl() != want {
+		t.Fatalf("mode %o:\n%s\nwant\n%s", info.Mode().Perm(), acl(), want)
+	}
+}
+
 // an owner deleted from the shell, and its folder's uid now an account's: no walk
 func TestAGhostOwnersFolderOfAnotherAccountKeepsItsFiles(t *testing.T) {
 	_, log := sharesRig(t, protected(1, "/DATA/Media", "gone-account-xyz", "gone-account-xyz:rw "+bob+":rw"))
@@ -659,7 +909,7 @@ func TestAFolderWhoseOwnerIsGoneIsPutBackByNumber(t *testing.T) {
 
 	callShares(t, PutSambaUserShares, http.MethodPut, bob, `[{"id":1,"read_only":true},{"id":2,"read_only":true}]`)
 
-	if folderUIDs["/DATA/A"] != 4242 || fake.shares[0].Username != "gone-account-xyz" {
+	if folderUIDs["/DATA/A"] != 842 || fake.shares[0].Username != "gone-account-xyz" {
 		t.Errorf("not put back: uid %d, %+v, %v", folderUIDs["/DATA/A"], fake.shares[0], *log)
 	}
 }

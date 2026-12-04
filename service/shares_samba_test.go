@@ -71,6 +71,29 @@ func TestSambaSectionAnonymous(t *testing.T) {
 			t.Errorf("anonymous section is missing %q:\n%s", want, section)
 		}
 	}
+
+	if strings.Contains(section, "inherit owner") {
+		t.Errorf("anonymous section changed:\n%s", section)
+	}
+}
+
+// The line goes only where the folder kept another owner than the account: a
+// folder handed to the account keeps its section as it was.
+func TestSambaSectionInheritsTheOwnerOnlyWhereTheFolderKeptIt(t *testing.T) {
+	previous := shareKeptOwner
+	t.Cleanup(func() { shareKeptOwner = previous })
+
+	share := model2.SharesDBModel{Path: "/DATA/Private", Username: "alice"}
+
+	shareKeptOwner = func(model2.SharesDBModel) bool { return false }
+	if section := sambaSection(share); strings.Contains(section, "inherit owner") {
+		t.Errorf("a folder handed to the account:\n%s", section)
+	}
+
+	shareKeptOwner = func(model2.SharesDBModel) bool { return true }
+	if section := sambaSection(share); !strings.Contains(section, "inherit owner = unix only\n") {
+		t.Errorf("a folder that kept its owner:\n%s", section)
+	}
 }
 
 func TestSambaSectionAuthenticated(t *testing.T) {
