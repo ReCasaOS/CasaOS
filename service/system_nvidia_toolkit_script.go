@@ -36,9 +36,10 @@ const (
 //
 // A failure leaves the box as it was before the step that failed: the repository step puts back the
 // keyring and the source as they were (removed when this run created them, their old content when they
-// were there), also when the unit is stopped during that step. A failed install leaves the repository,
-// and a card Docker does not list leaves the toolkit installed: the box is then "Docker not set", which
-// the help page takes over.
+// were there), also when the unit is stopped during that step. A failed install does the same when dpkg
+// has none of the toolkit's packages on the box, and leaves the repository to a package that is there; a
+// card Docker does not list leaves the toolkit installed: the box is then "Docker not set", which the help
+// page takes over.
 //
 // The keyring and the source are written at the paths the environment gives (CASAOS_NT_KEYRING and
 // CASAOS_NT_SOURCE, the constants above in production), which the script refuses unless they are a .gpg
@@ -57,6 +58,7 @@ poll=${CASAOS_NT_POLL:-2}
 work=
 in_repo=
 undo=
+installing=
 had_keyring=
 had_source=
 
@@ -65,12 +67,32 @@ mark() { printf 'CASAOS_NVIDIA_TOOLKIT_%s %s %s%s\n' "$1" "$CASAOS_NT_NONCE" "$(
 # A command that can hang (a driver that does not answer, a socket whose service will not start) is bounded.
 bound() { n=$1; shift; if command -v timeout >/dev/null 2>&1; then timeout "$n" "$@"; else "$@"; fi; }
 
+# toolkit_on_box prints, one to a line, the packages of the toolkit that dpkg has on the box in any state but
+# not installed ("n") or configuration files only ("c"): installed, unpacked, half installed or configured,
+# awaiting triggers. dpkg-query is asked for the four names alone, as held_among of the Docker update asks;
+# it says 1 for a name it does not know, so what it prints is what tells.
+toolkit_on_box() {
+	dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' nvidia-container-toolkit nvidia-container-toolkit-base libnvidia-container-tools libnvidia-container1 2>/dev/null | while read -r st pkg; do
+		case $st in ?[!nc]*) printf '%s\n' "$pkg" ;; esac
+	done
+}
+
 # undo_repository puts the keyring and the .list file back as they were before this run, once it started to
-# write them; before that it only removes its own temporary files.
+# write them; before that it only removes its own temporary files. It stays armed through the install: an
+# install that fails or is stopped takes the repository back when nothing of the toolkit got on the box, and
+# leaves it to a package that did, which needs that repository for its updates.
 undo_repository() {
 	[ -n "$in_repo" ] || return 0
 	rm -f "$keyring.casaos-new" "$source_file.casaos-new"
 	[ -n "$undo" ] || return 0
+	if [ -n "$installing" ]; then
+		on_box=$(toolkit_on_box)
+		if [ -n "$on_box" ]; then
+			echo "the toolkit's packages are on the box ($(echo $on_box)): NVIDIA's repository and key stay, for their updates"
+			undo=
+			return 0
+		fi
+	fi
 	if [ -n "$had_source" ]; then mv -f "$work/source.prev" "$source_file"; else rm -f "$source_file"; fi
 	if [ -n "$had_keyring" ]; then mv -f "$work/keyring.prev" "$keyring"; else rm -f "$keyring"; fi
 	undo=
@@ -197,16 +219,14 @@ if [ -z "$candidate" ] || [ "$candidate" = "(none)" ] || [ -z "$ours" ]; then
 	echo "apt does not know nvidia-container-toolkit from NVIDIA's repository ($repo_url) after the update: its index did not download"
 	fail repository
 fi
-undo=
-in_repo=
 step=install
 mark REPOSITORY
 
 # 3. The toolkit: what apt would do, then the install. --no-remove: apt removes nothing to make room.
 # The simulation is read as the Docker update reads its own: apt may install or upgrade the four packages
 # the toolkit is made of, by those exact names, and nothing else; a removal refuses. A simulation that
-# fails says nothing, and refuses. Its install starts nvidia-cdi-refresh, which writes the CDI spec; no
-# service is restarted here.
+# fails says nothing, and refuses; either installed nothing, and takes the repository back. Its install
+# starts nvidia-cdi-refresh, which writes the CDI spec; no service is restarted here.
 if ! sim=$(apt-get -s --no-remove --no-install-recommends -o Debug::NoLocking=true install nvidia-container-toolkit 2>&1); then
 	printf '%s\n' "$sim"
 	fail install
@@ -230,7 +250,10 @@ if [ -n "$refused" ]; then
 	echo "apt would install or remove more than the toolkit:$refused"
 	fail install
 fi
+installing=1
 apt-get -y --no-remove --no-install-recommends -o Dpkg::Use-Pty=0 -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=120 install nvidia-container-toolkit || fail install
+undo=
+in_repo=
 step=configure
 mark INSTALLED
 

@@ -84,13 +84,13 @@ func TestNvidiaToolkitScriptStoppedDuringItsUndoFinishesIt(t *testing.T) {
 	}
 }
 
+// A stop during the install with nothing of the toolkit on the box takes the repository back.
 func TestNvidiaToolkitScriptStoppedDuringTheInstallSaysInstall(t *testing.T) {
 	b := newNTBox(t)
 	b.set("install.block", "")
 	r := b.runStopped("install.started")
 	b.checkFailed(r, nvidiatoolkit.FailInstall)
-	// the repository was done: it stays
-	if b.read(b.source()) != ntSourceLine {
-		t.Errorf("source = %q", b.read(b.source()))
+	if b.read(b.source()) != "<none>" || b.read(b.keyring()) != "<none>" {
+		t.Errorf("source = %q, keyring = %q: the repository of a toolkit that is not there was left", b.read(b.source()), b.read(b.keyring()))
 	}
 }

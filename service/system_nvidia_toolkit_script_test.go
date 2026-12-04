@@ -147,6 +147,14 @@ esac
 exit 0
 `
 
+// dpkg-query says dpkg.txt (its "${db:Status-Abbrev} ${Package}" lines), and 1 without it: no such package.
+// printf and not echo: dash's echo turns the \n of its format into a line break.
+const fakeNTDpkgQuery = `#!/bin/sh
+printf '%s\n' "dpkg-query $*" >> "$FAKE_DIR/calls.log"
+[ -f "$FAKE_DIR/dpkg.txt" ] || exit 1
+cat "$FAKE_DIR/dpkg.txt"
+`
+
 const fakeNTNvidiaSmi = `#!/bin/sh
 echo "nvidia-smi $*" >> "$FAKE_DIR/calls.log"
 exit "$(cat "$FAKE_DIR/smi.rc" 2>/dev/null || echo 0)"
@@ -171,6 +179,7 @@ func newNTBox(t *testing.T) *ntBox {
 	for name, body := range map[string]string{
 		"curl": fakeNTCurl, "gpg": fakeNTGpg, "apt-get": fakeNTAptGet, "apt-cache": fakeNTAptCache, "docker": fakeNTDocker,
 		"systemctl": fakeNTSystemctl, "nvidia-smi": fakeNTNvidiaSmi, "sleep": fakeSleep, "date": fakeDate, "timeout": fakeTimeout,
+		"dpkg-query": fakeNTDpkgQuery,
 	} {
 		writeFile(t, filepath.Join(dir, "bin", name), body, 0o755)
 	}
@@ -436,6 +445,10 @@ func TestNvidiaToolkitScriptInstallsTheToolkit(t *testing.T) {
 	}
 	if n := r.called("systemctl"); n != 0 {
 		t.Errorf("systemctl was called: %v", r.withPrefix("systemctl"))
+	}
+	// dpkg is asked only when an install failed
+	if n := r.called("dpkg-query"); n != 0 {
+		t.Errorf("dpkg-query was called: %v", r.withPrefix("dpkg-query"))
 	}
 	// every call that can hang is bounded
 	for _, call := range append(r.withPrefix("docker "), r.withPrefix("nvidia-smi ")...) {
@@ -712,10 +725,15 @@ func TestNvidiaToolkitScriptInstallsOnlyTheToolkit(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			b := newNTBox(t)
 			b.set("sim.txt", ntSimulation+c.extra)
+			// a refused simulation installed nothing, whatever dpkg has of the toolkit already
+			b.set("dpkg.txt", "ii  nvidia-container-toolkit\n")
 			r := b.run()
 			b.checkFailed(r, nvidiatoolkit.FailInstall)
 			if r.called("apt-get -y") != 0 {
 				t.Errorf("the install ran after a simulation that does more than the toolkit: %v", r.calls)
+			}
+			if b.read(b.source()) != "<none>" || b.read(b.keyring()) != "<none>" {
+				t.Errorf("source = %q, keyring = %q: the repository of an install that did not run was left", b.read(b.source()), b.read(b.keyring()))
 			}
 			if !strings.Contains(r.run.Log, c.refused) {
 				t.Errorf("the log does not name %s:\n%s", c.refused, r.log)
@@ -730,25 +748,74 @@ func TestNvidiaToolkitScriptInstallsOnlyTheToolkit(t *testing.T) {
 	}
 }
 
+// An install that fails with nothing of the toolkit on the box takes NVIDIA's source and key back, as a
+// failed repository step does: a third-party source with no package is not left behind.
 func TestNvidiaToolkitScriptSaysInstallWhenAptFails(t *testing.T) {
-	for name, rc := range map[string]string{"sim.rc": "the simulation fails", "install.rc": "the install fails"} {
-		t.Run(rc, func(t *testing.T) {
+	for name, c := range map[string]struct{ rc, dpkg string }{
+		"the simulation fails": {"sim.rc", ""},
+		"the install fails":    {"install.rc", ""},
+		// what dpkg has of a package removed, or never installed, is not the toolkit on the box
+		"the install fails, dpkg knows the names": {"install.rc", "un  nvidia-container-toolkit\nrc  libnvidia-container1\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
 			b := newNTBox(t)
-			b.set(name, "100")
+			b.set(c.rc, "100")
+			if c.dpkg != "" {
+				b.set("dpkg.txt", c.dpkg)
+			}
 			r := b.run()
 			b.checkFailed(r, nvidiatoolkit.FailInstall)
 			if got := strings.Join(ntMarkers(r.log), " "); got != "STARTED REPOSITORY FAILED" {
 				t.Errorf("markers = %s", got)
 			}
-			// the repository went through and stays
-			if b.read(b.source()) != ntSourceLine {
-				t.Errorf("source = %q", b.read(b.source()))
+			if b.read(b.source()) != "<none>" || b.read(b.keyring()) != "<none>" {
+				t.Errorf("source = %q, keyring = %q: the repository of a toolkit that is not there was left", b.read(b.source()), b.read(b.keyring()))
 			}
-			if name == "sim.rc" && r.called("apt-get -y") != 0 {
+			if c.rc == "sim.rc" && r.called("apt-get -y") != 0 {
 				t.Error("the install ran after its simulation failed")
+			}
+			if c.rc == "install.rc" && r.called("dpkg-query -W -f=${db:Status-Abbrev} ${Package}\\n nvidia-container-toolkit nvidia-container-toolkit-base libnvidia-container-tools libnvidia-container1") != 1 {
+				t.Errorf("dpkg was not asked about the four packages: %v", r.withPrefix("dpkg-query"))
 			}
 			if r.called("docker") != 0 {
 				t.Error("Docker was waited for after a failed install")
+			}
+		})
+	}
+}
+
+func TestNvidiaToolkitScriptFailedInstallPutsBackTheSourceThatWasThere(t *testing.T) {
+	b := newNTBox(t)
+	b.set("root/etc/apt/sources.list.d/nvidia-container-toolkit.list", "OLD LIST\n")
+	b.set("root/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg", "OLD KEY")
+	b.set("install.rc", "100")
+	r := b.run()
+	b.checkFailed(r, nvidiatoolkit.FailInstall)
+	if b.read(b.source()) != "OLD LIST\n" || b.read(b.keyring()) != "OLD KEY" {
+		t.Errorf("source = %q, keyring = %q: not what was there", b.read(b.source()), b.read(b.keyring()))
+	}
+}
+
+// A package of the toolkit on the box, even half installed, needs its source for its updates: it stays.
+func TestNvidiaToolkitScriptFailedInstallLeavesTheSourceOfAPackageThatIsThere(t *testing.T) {
+	for name, dpkg := range map[string]string{
+		"one package unpacked":          "un  nvidia-container-toolkit\niU  libnvidia-container1\n",
+		"one package half installed":    "iHR libnvidia-container1\n",
+		"one package installed":         "ii  libnvidia-container1\n",
+		"one package half configured":   "iF  nvidia-container-toolkit-base\n",
+		"one package awaiting triggers": "iW  libnvidia-container-tools\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newNTBox(t)
+			b.set("install.rc", "100")
+			b.set("dpkg.txt", dpkg)
+			r := b.run()
+			b.checkFailed(r, nvidiatoolkit.FailInstall)
+			if b.read(b.source()) != ntSourceLine || b.read(b.keyring()) != "EXPORTED:"+ntKeyFile {
+				t.Errorf("source = %q, keyring = %q: the source of a package on the box was taken", b.read(b.source()), b.read(b.keyring()))
+			}
+			if !strings.Contains(r.run.Log, "NVIDIA's repository and key stay") {
+				t.Errorf("the log does not say the source stays:\n%s", r.log)
 			}
 		})
 	}
