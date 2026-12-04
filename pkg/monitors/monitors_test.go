@@ -14,6 +14,7 @@ import (
 
 type change struct {
 	id, name, reason string
+	since            time.Time
 	down             bool
 }
 
@@ -27,7 +28,9 @@ func newHub(t *testing.T) (*Hub, *time.Time, *[]change) {
 		return &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
 	var told []change
-	h.Changed = func(id, name, reason string, down bool) { told = append(told, change{id, name, reason, down}) }
+	h.Changed = func(id, name, reason string, since time.Time, down bool) {
+		told = append(told, change{id, name, reason, since, down})
+	}
 	return h, &now, &told
 }
 
@@ -175,7 +178,7 @@ func TestDownAfterThreeFailedReadsAndUpAtTheFirstAnswer(t *testing.T) {
 	}
 	*now = now.Add(time.Minute)
 	h.pass(context.Background())
-	if len(*told) != 1 || (*told)[0] != (change{"ab12cd34", "Immich", "the address answered 503", true}) {
+	if len(*told) != 1 || (*told)[0] != (change{"ab12cd34", "Immich", "the address answered 503", first, true}) {
 		t.Fatalf("%v", *told)
 	}
 
@@ -186,7 +189,7 @@ func TestDownAfterThreeFailedReadsAndUpAtTheFirstAnswer(t *testing.T) {
 	if v := only(t, h); v.Status != Up || v.Code != 302 || v.Error != "" || !v.Since.Equal(*now) {
 		t.Fatalf("%+v", v)
 	}
-	if len(*told) != 2 || (*told)[1] != (change{"ab12cd34", "Immich", "", false}) {
+	if len(*told) != 2 || (*told)[1] != (change{"ab12cd34", "Immich", "", first, false}) {
 		t.Fatalf("%v", *told)
 	}
 }

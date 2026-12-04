@@ -38,6 +38,8 @@ const (
 	maxName     = 60
 	maxURL      = 2048
 	every       = time.Minute
+	// the first reads wait for the apps of the box, which start with it: a reboot is not an outage
+	startGrace = 5 * time.Minute
 	// downAfter failed reads in a row make an address down: one slow answer is not an outage
 	downAfter = 3
 	// at most this many addresses are read at once: 20 addresses of 5 s each end well within the minute
@@ -113,8 +115,9 @@ type state struct {
 type Hub struct {
 	Root string
 	Now  func() time.Time
-	// Changed is told when an address goes down (with why) and when it answers again. Set before Run.
-	Changed func(id, name, reason string, down bool)
+	// Changed is told when an address goes down (with why) and when it answers again; since is the first failed
+	// read of that outage, the same in both calls. Set before Run.
+	Changed func(id, name, reason string, since time.Time, down bool)
 	// Paused says whether the reads are to be skipped now: an update of Docker stops every app. Set before Run.
 	Paused func() bool
 
@@ -297,8 +300,13 @@ func (h *Hub) Delete(id string) error {
 	return nil
 }
 
-// Run reads every address each minute, the first time a minute after the start: the apps of the box start with it.
+// Run reads every address each minute, the first time five minutes after the start.
 func (h *Hub) Run(ctx context.Context) {
+	select {
+	case <-time.After(startGrace - every):
+	case <-ctx.Done():
+		return
+	}
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
@@ -380,7 +388,7 @@ func (h *Hub) record(m Monitor, code int, millis int64, reason string) {
 		h.states[m.ID] = s
 	}
 	s.code, s.millis, s.err, s.checked = code, millis, reason, now
-	was := s.status
+	was, outage := s.status, s.since
 	if reason == "" {
 		s.failures = 0
 		if was != Up {
@@ -396,14 +404,17 @@ func (h *Hub) record(m Monitor, code int, millis int64, reason string) {
 		}
 	}
 	status := s.status
+	if status == Down {
+		outage = s.since
+	}
 	h.mu.Unlock()
 	if h.Changed == nil {
 		return
 	}
 	switch {
 	case status == Down && was != Down:
-		h.Changed(m.ID, m.Name, reason, true)
+		h.Changed(m.ID, m.Name, reason, outage, true)
 	case status == Up && was == Down:
-		h.Changed(m.ID, m.Name, "", false)
+		h.Changed(m.ID, m.Name, "", outage, false)
 	}
 }
