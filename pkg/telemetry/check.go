@@ -51,11 +51,13 @@ func startDelay() time.Duration {
 }
 
 // Check is one hourly pass:
-//  1. statistics off: delete upgraded-from, build nothing, send nothing;
+//  1. statistics off: delete upgraded-from and the failure markers, build nothing, send nothing;
 //  2. upgraded-from present: send version_changed, delete the file only once sent
 //     (a value equal to the running release, a repair re-run or an upgrade that
 //     failed before the copy, is deleted unsent: nothing changed);
-//  3. last_sent absent or heartbeatEvery old: send heartbeat, record last_sent only
+//  3. a failure marker there (update-failed, then module-failed/<name>): send it, delete
+//     it once sent (statistics off, step 1 deletes them unsent);
+//  4. last_sent absent or heartbeatEvery old: send heartbeat, record last_sent only
 //     once sent.
 //
 // A failure is logged and waits for the next check: nothing is retried sooner
@@ -71,6 +73,7 @@ func (t *Telemetry) Check(ctx context.Context) {
 		if err := os.Remove(upgradedFrom); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			logger.Info("telemetry: cannot delete upgraded-from", zap.Error(err))
 		}
+		t.dropFailures()
 		return
 	}
 
@@ -81,7 +84,7 @@ func (t *Telemetry) Check(ctx context.Context) {
 	// far off) is due, or the box would drop out of the count until then.
 	age := now.Sub(state.LastSent)
 	due := state.LastSent.IsZero() || age >= heartbeatEvery || age <= -heartbeatEvery
-	if !changed && !due {
+	if !changed && !due && !t.failuresPending() {
 		return
 	}
 
@@ -115,6 +118,7 @@ func (t *Telemetry) Check(ctx context.Context) {
 			logger.Info("telemetry: cannot delete upgraded-from", zap.Error(err))
 		}
 	}
+	t.sendUpdateFailed(ctx, state.ID, properties)
 	if due {
 		if err := t.send(ctx, "heartbeat", state.ID, properties); err != nil {
 			logger.Info("telemetry: send failed", zap.String("event", "heartbeat"), zap.Error(err))
