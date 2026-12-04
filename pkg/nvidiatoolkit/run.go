@@ -54,11 +54,11 @@ const (
 )
 
 type Run struct {
-	State     string // idle | running | finalizing | succeeded | failed
-	Phase     string // preparing | repository | installing | configuring | reloading; "" once the run is over
-	Outcome   string // "" | success | restart_needed
-	ErrorCode string // guard | key | repository | install | configure | reload | start | no_result
-	Log       string // the log without the marker lines
+	State     string `json:"state"`      // idle | running | finalizing | succeeded | failed
+	Phase     string `json:"phase"`      // preparing | repository | installing | configuring | reloading; "" once the run is over
+	Outcome   string `json:"outcome"`    // "" | success | restart_needed
+	ErrorCode string `json:"error_code"` // guard | key | repository | install | configure | reload | start | no_result
+	Log       string `json:"log"`        // the log without the marker lines
 }
 
 // NewNonce is the Docker update's: 16 random bytes in lower case hex.
