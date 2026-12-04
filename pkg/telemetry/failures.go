@@ -109,10 +109,11 @@ func removeMarker(name string) {
 // failuresPending reports whether a failure marker is waiting.
 func (t *Telemetry) failuresPending() bool {
 	_, err := os.Lstat(t.path(updateFailedFile))
-	return err == nil
+	return err == nil || t.moduleFailuresPending()
 }
 
 // dropFailures deletes the failure markers unsent: the statistics are off.
 func (t *Telemetry) dropFailures() {
 	removeMarker(t.path(updateFailedFile))
+	t.dropModuleFailures()
 }

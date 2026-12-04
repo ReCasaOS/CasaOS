@@ -1,7 +1,8 @@
 // Package telemetry sends ReCasaOS's anonymous usage statistics to PostHog's EU
 // cloud: a heartbeat at most every three hours, which counts the boxes, and a
 // version_changed event once per install or upgrade, which measures how fast
-// they update. What is sent, what never is, and the three ways to turn it off:
+// they update, and update_failed or module_failed after a run of the installer
+// or a module job that failed. What is sent, what never is, and the three ways to turn it off:
 // https://github.com/ReCasaOS/CasaOS-Install#anonymous-statistics
 //
 // Two environment variables are for the install check only, never for a box:

@@ -119,6 +119,7 @@ func (t *Telemetry) Check(ctx context.Context) {
 		}
 	}
 	t.sendUpdateFailed(ctx, state.ID, properties)
+	t.sendModulesFailed(ctx, state.ID, properties)
 	if due {
 		if err := t.send(ctx, "heartbeat", state.ID, properties); err != nil {
 			logger.Info("telemetry: send failed", zap.String("event", "heartbeat"), zap.Error(err))
