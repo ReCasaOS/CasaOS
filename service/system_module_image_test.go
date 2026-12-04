@@ -99,6 +99,7 @@ func newTestImageModules(t *testing.T, entries ...string) (*imageModules, *fakeS
 	systemd := &fakeSystemd{loaded: map[string]bool{"casaos-virt.service": true}, active: map[string]bool{}}
 	m := newImageModules(catalogue)
 	m.state = filepath.Join(dir, "state")
+	m.failedMarkers = filepath.Join(dir, "module-failed")
 	m.env = modulecmd.Env{Runner: systemd, Gateway: fakeRoutes{func(route string) bool {
 		systemd.mu.Lock()
 		defer systemd.mu.Unlock()
@@ -182,6 +183,9 @@ func TestAnInstallEnablesAndStartsTheUnitOfTheImage(t *testing.T) {
 	if !strings.Contains(strings.Join(systemd.calls, "\n"), "systemctl start casaos-virt.service") {
 		t.Errorf("calls: %v", systemd.calls)
 	}
+	if _, err := os.Stat(filepath.Join(m.failedMarkers, "virt")); err == nil {
+		t.Error("an install that succeeded left a marker for the statistics")
+	}
 	// installed now: a second plan says so
 	if plan, _ := m.PlanSystemModule("virt"); plan.Refused != osmodule.CheckInstalled {
 		t.Errorf("plan of an installed module: %+v", plan)
@@ -198,6 +202,10 @@ func TestAnInstallWhoseUnitDoesNotStartTakesTheFlagBack(t *testing.T) {
 	}
 	if m.enabled("virt") {
 		t.Error("the flag stayed: the unit would start at the next boot")
+	}
+	marker, err := os.ReadFile(filepath.Join(m.failedMarkers, "virt"))
+	if want := "kind=install\nfrom=unknown\nto=unknown\nstep=" + got.Job.Step + "\nundo=rolled_back\n"; err != nil || string(marker) != want {
+		t.Errorf("the marker for the statistics is %q (%v), want %q", marker, err, want)
 	}
 }
 

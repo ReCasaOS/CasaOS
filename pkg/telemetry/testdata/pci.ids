@@ -1,0 +1,15 @@
+#
+#	List of PCI IDs (excerpt for the tests)
+#
+1002  Advanced Micro Devices, Inc. [AMD/ATI]
+	1638  Cezanne [Radeon Vega Series / Radeon Vega Mobile Series]
+8086  Intel Corporation
+	0d26  Crystal Well Integrated Graphics Controller
+	46d1  Alder Lake-N [UHD Graphics]
+		8086 3024  UHD Graphics (made up subsystem line)
+10de  NVIDIA Corporation
+	2504  GA106 [GeForce RTX 3060 Lite Hash Rate]
+
+# List of known device classes, subclasses and programming interfaces
+C 03  Display controller
+	00  VGA compatible controller

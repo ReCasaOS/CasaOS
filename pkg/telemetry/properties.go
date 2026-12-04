@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -24,7 +25,7 @@ const unknown = "unknown"
 // dashboard shows both build it here: what the owner sees is what is sent.
 func (t *Telemetry) Properties() map[string]any {
 	disks, size := t.disks()
-	return map[string]any{
+	properties := map[string]any{
 		"distribution":            t.fileValue(common.FORK_RELEASE_FILE),
 		"core":                    "v" + common.VERSION,
 		"arch":                    arch(runtime.GOARCH, buildSettings()),
@@ -39,9 +40,23 @@ func (t *Telemetry) Properties() map[string]any {
 		"disks":                   disks,
 		"storage_tb":              storageTB(size),
 		"raid":                    t.raid(),
+		"update_channel":          t.updateChannel(),
+		"auto_update":             t.autoUpdate(),
 		"$process_person_profile": false,
 		"$lib":                    "recasaos-core",
 	}
+	maps.Copy(properties, t.storage())
+	maps.Copy(properties, t.modules())
+	properties["cpu_model"] = t.cpuModel()
+	ids, names := t.gpus()
+	properties["gpu"] = "none"
+	if len(ids) > 0 {
+		properties["gpu"] = strings.Join(ids, "+")
+	}
+	if len(names) > 0 {
+		properties["gpu_name"] = strings.Join(names, "+")
+	}
+	return properties
 }
 
 // fileValue is a file's trimmed content, or "unknown" when it is absent or empty.

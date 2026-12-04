@@ -349,7 +349,7 @@ func (b *realBox) dirs() []string {
 		if slices.Contains([]string{"/var", "/var/lib", "/var/lib/casaos", "/var/log"}, rel) {
 			return nil
 		}
-		for _, own := range []string{"/stub", "/dl", "/var/log/casaos", "/var/lib/casaos/modules", "/etc/casaos/modules"} {
+		for _, own := range []string{"/stub", "/dl", "/var/log/casaos", "/var/lib/casaos/modules", "/etc/casaos/modules", FailedMarkerDir} {
 			if rel == own || strings.HasPrefix(rel, own+"/") {
 				return nil
 			}

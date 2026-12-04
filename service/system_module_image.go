@@ -46,6 +46,8 @@ const (
 type imageModules struct {
 	catalogue string // the catalogue's path
 	state     string // where the flags and the jobs are
+	// failedMarkers is where a job that failed leaves its marker for the anonymous statistics (modulecmd.FailedMarkerDir)
+	failedMarkers string
 	// env: Runner (systemctl, found through PATH: imageRunner) and Gateway (the route), the module
 	// assistant's own for the rest
 	env modulecmd.Env
@@ -71,7 +73,7 @@ func newImageModules(catalogue string) *imageModules {
 	// it); an image-built host has it elsewhere (NixOS: /run/current-system/sw/bin), and nothing is unpacked here
 	env.Runner = imageRunner{}
 	return &imageModules{
-		catalogue: catalogue, state: imageModuleState, env: env, owner: 0, now: time.Now,
+		catalogue: catalogue, state: imageModuleState, failedMarkers: modulecmd.FailedMarkerDir, env: env, owner: 0, now: time.Now,
 		routeWait: time.Minute, routeTick: time.Second, unitWait: 2 * time.Minute, pid: os.Getpid(),
 	}
 }
@@ -317,6 +319,16 @@ func (m *imageModules) start(name, kind string, run func(job *modulecmd.Job)) (S
 		defer m.jobs.Done()
 		done := job
 		run(&done)
+		if done.State == modulecmd.JobFailed {
+			undo := done.Undo
+			if undo == "" {
+				undo = "none"
+			}
+			// the image says no versions of its own: the statistics get the failure without them
+			if err := modulecmd.WriteFailedMarker(m.failedMarkers, name, kind, "unknown", "unknown", done.Step, undo); err != nil {
+				logger.Info("the failure of a module of the image is not left for the statistics", zap.String("module", name), zap.Error(err))
+			}
+		}
 		done.EndedAt = m.stamp()
 		m.mu.Lock()
 		defer m.mu.Unlock()

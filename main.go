@@ -174,6 +174,15 @@ func main() {
 	// The installer's --no-telemetry leaves a marker: fold it into
 	// telemetry.json before the API serves and before the first check. If it
 	// cannot be folded, the checks do not start: an opt-out is never lost.
+	// the statistics read the installed modules from the list the Modules page shows
+	telemetry.Default.ListModules = func() (telemetry.Modules, error) {
+		list, err := service.MyService.System().ListSystemModules()
+		if err != nil {
+			return telemetry.Modules{}, err
+		}
+		known, installed, catalogue := list.Statistics()
+		return telemetry.Modules{Known: known, Installed: installed, Catalogue: catalogue}, nil
+	}
 	if err := telemetry.Default.ApplyOffMarker(); err != nil {
 		logger.Error("anonymous statistics stay off: cannot apply the telemetry-off marker", zap.Error(err))
 	} else {
