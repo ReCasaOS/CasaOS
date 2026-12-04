@@ -1,7 +1,6 @@
 package service
 
 import (
-	"math"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -12,13 +11,12 @@ import (
 // grantShareACL gives uid an entry on path, for the folder and for what will be made in it, and says whether
 // it works. setfacl succeeds on a mergerfs pool mounted without posix_acl and the entry does nothing there, so
 // the account is made to try the folder; when it cannot get in, the entry is taken away again.
-func grantShareACL(path string, uid, gid int) bool {
+func grantShareACL(path, uid, gid string) bool {
 	if _, err := exec.LookPath("setfacl"); err != nil {
 		return false
 	}
 
-	id := strconv.Itoa(uid)
-	if exec.Command("setfacl", "-P", "-m", "u:"+id+":rwx,d:u:"+id+":rwx", path).Run() != nil {
+	if exec.Command("setfacl", "-P", "-m", "u:"+uid+":rwx,d:u:"+uid+":rwx", path).Run() != nil {
 		return false
 	}
 
@@ -34,9 +32,8 @@ func grantShareACL(path string, uid, gid int) bool {
 // revokeShareACL takes uid's entries off path, by number, which works once its account is gone. An entry that
 // is not there, or a filesystem without ACLs, is no error. When no named entry is left, the mask and the
 // default ACL the grant brought go too: a default ACL left behind would overrule the app's umask in the folder.
-func revokeShareACL(path string, uid int) {
-	id := strconv.Itoa(uid)
-	if exec.Command("setfacl", "-P", "-x", "u:"+id+",d:u:"+id, path).Run() != nil {
+func revokeShareACL(path, uid string) {
+	if exec.Command("setfacl", "-P", "-x", "u:"+uid+",d:u:"+uid, path).Run() != nil {
 		return
 	}
 
@@ -59,14 +56,21 @@ func FolderHasEntry(path string, uid int) bool {
 	return false
 }
 
-// accountCanWrite says whether uid:gid may enter path and make files in it, as the kernel decides it.
-var accountCanWrite = func(path string, uid, gid int) bool {
-	if uid < 0 || gid < 0 || int64(uid) > math.MaxUint32 || int64(gid) > math.MaxUint32 {
+// accountCanWrite says whether uid:gid, as an account's ids read, may enter path and make files in it, as the
+// kernel decides it.
+var accountCanWrite = func(path, uid, gid string) bool {
+	u, err := strconv.ParseUint(uid, 10, 32)
+	if err != nil {
+		return false
+	}
+
+	g, err := strconv.ParseUint(gid, 10, 32)
+	if err != nil {
 		return false
 	}
 
 	cmd := exec.Command("test", "-w", path, "-a", "-x", path)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid), Groups: []uint32{}}}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(u), Gid: uint32(g), Groups: []uint32{}}}
 
 	return cmd.Run() == nil
 }

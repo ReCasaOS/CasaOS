@@ -113,7 +113,7 @@ func TestShareACLKeepsTheFolderAsItIs(t *testing.T) {
 		t.Fatalf("no entry for the account:\n%s", acl)
 	}
 
-	if !accountCanWrite(path, uid, uid) {
+	if !accountCanWrite(path, strconv.Itoa(uid), strconv.Itoa(uid)) {
 		t.Fatal("the account cannot write the folder")
 	}
 
@@ -174,7 +174,7 @@ func TestShareACLClosesAGuestFolder(t *testing.T) {
 		t.Fatalf("owner %d mode %v", owner, info.Mode())
 	}
 
-	if !accountCanWrite(path, uid, uid) {
+	if !accountCanWrite(path, strconv.Itoa(uid), strconv.Itoa(uid)) {
 		t.Fatal("the account cannot write the folder")
 	}
 }
@@ -190,7 +190,7 @@ func TestShareACLFallsBackToTheOwnerWhereItDoesNotWork(t *testing.T) {
 	name, uid := nobody(t)
 
 	previous := accountCanWrite
-	accountCanWrite = func(string, int, int) bool { return false }
+	accountCanWrite = func(string, string, string) bool { return false }
 	t.Cleanup(func() { accountCanWrite = previous })
 
 	if err := RestrictShareToUser(path, name); err != nil {

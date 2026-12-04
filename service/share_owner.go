@@ -47,7 +47,7 @@ func RestrictShareToUser(path, username string) error {
 			return err
 		}
 
-		if grantShareACL(path, uid, gid) {
+		if grantShareACL(path, account.Uid, account.Gid) {
 			return nil
 		}
 	}
@@ -79,7 +79,7 @@ func ReleaseShareFromUser(path, username string) error {
 
 	if account, err := user.Lookup(username); err == nil {
 		if uid, err := strconv.Atoi(account.Uid); err == nil && uid != owner {
-			revokeShareACL(path, uid)
+			revokeShareACL(path, account.Uid)
 
 			return nil
 		}
