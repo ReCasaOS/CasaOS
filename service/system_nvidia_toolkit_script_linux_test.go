@@ -68,6 +68,22 @@ func TestNvidiaToolkitScriptStoppedDuringTheRepositoryPutsBackWhatWasThere(t *te
 	}
 }
 
+// A stop that lands in fail's own undo (here, while it moves the old source back) does not cut it short:
+// the source is put back and the run still ends with its FAILED marker.
+func TestNvidiaToolkitScriptStoppedDuringItsUndoFinishesIt(t *testing.T) {
+	b := newNTBox(t)
+	b.set("root/etc/apt/sources.list.d/nvidia-container-toolkit.list", "OLD LIST\n")
+	b.set("root/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg", "OLD KEY")
+	b.set("update.rc", "100")
+	// mv takes a second over the source it puts back, and says when it started (/bin/sleep: not the fake)
+	writeFile(t, b.path("bin/mv"), "#!/bin/sh\ncase $2 in */source.prev) : > \"$FAKE_DIR/undo.started\"; /bin/sleep 1 ;; esac\nexec /bin/mv \"$@\"\n", 0o755)
+	r := b.runStopped("undo.started")
+	b.checkFailed(r, nvidiatoolkit.FailRepository)
+	if b.read(b.source()) != "OLD LIST\n" || b.read(b.keyring()) != "OLD KEY" {
+		t.Errorf("source = %q, keyring = %q: the undo was cut short", b.read(b.source()), b.read(b.keyring()))
+	}
+}
+
 func TestNvidiaToolkitScriptStoppedDuringTheInstallSaysInstall(t *testing.T) {
 	b := newNTBox(t)
 	b.set("install.block", "")

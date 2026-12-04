@@ -76,10 +76,14 @@ undo_repository() {
 # step is the code of the step under way: what a run that ends without its terminal marker failed at.
 step=guard
 over=
-fail() { over=1; undo_repository; mark FAILED "$1"; exit 1; }
+# fail, finish and the success branch first ignore the signals: once over is set, a signal would exit
+# with the undo half done and no terminal marker written. An ignored signal stays ignored in the commands
+# they run.
+fail() { trap '' TERM INT HUP; over=1; undo_repository; mark FAILED "$1"; exit 1; }
 # A run that ends any other way (the unit stopped, a shell error) undoes the step under way and says so;
 # dash runs the EXIT trap on exit, not on a signal, so a signal is made an exit.
 finish() {
+	trap '' TERM INT HUP
 	if [ -z "$over" ]; then
 		over=1
 		undo_repository
@@ -236,6 +240,7 @@ while :; do
 	if devices=$(bound 20 docker info --format '{{json .DiscoveredDevices}}' 2>"$work/docker.err"); then
 		case $devices in
 		*nvidia.com/gpu*)
+			trap '' TERM INT HUP
 			over=1
 			mark SUCCESS
 			exit 0
