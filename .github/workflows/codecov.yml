@@ -32,5 +32,7 @@ jobs:
         run: bash test/setup-directory.sh
       - name: Samba unit
         run: bash test/samba-unit.sh
+      - name: SMB discovery
+        run: bash test/smb-discovery.sh
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v3

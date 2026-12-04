@@ -1,6 +1,6 @@
 [Unit]
 Description=CasaOS SMB Web Service Discovery
-Documentation=https://github.com/christgau/wsdd
+Documentation=https://github.com/christgau/wsdd man:wsdd2(8)
 Wants=network-online.target
 After=network-online.target smbd.service
 Requires=smbd.service

@@ -110,9 +110,9 @@ enable_avahi() {
 }
 
 enable_wsdd() {
-    if ! command -v wsdd >/dev/null 2>&1; then
+    if ! command -v wsdd >/dev/null 2>&1 && ! command -v wsdd2 >/dev/null 2>&1; then
         systemctl disable --now "${DISCOVERY_SERVICE}" >/dev/null 2>&1 || true
-        warning "wsdd is unavailable; Windows SMB discovery is disabled"
+        warning "wsdd and wsdd2 are unavailable; Windows SMB discovery is disabled"
         return 0
     fi
 
@@ -123,10 +123,16 @@ enable_wsdd() {
         return 0
     }
 
+    # The wsdd and wsdd2 packages start their own unit on install, on the port ours
+    # answers on: ours stays the only one, and is restarted onto the freed port.
     local unit
+    for unit in wsdd.service wsdd2.service; do
+        systemctl disable --now "${unit}" >/dev/null 2>&1 || true
+    done
+
     unit=$(samba_unit)
     if systemctl is-active --quiet "${unit}" 2>/dev/null; then
-        systemctl start "${DISCOVERY_SERVICE}" >/dev/null 2>&1 || \
+        systemctl restart "${DISCOVERY_SERVICE}" >/dev/null 2>&1 || \
             warning "could not start ${DISCOVERY_SERVICE}"
     else
         warning "${unit} is not active; ${DISCOVERY_SERVICE} will start with ${unit}"
@@ -134,10 +140,13 @@ enable_wsdd() {
 }
 
 configure_firewall() {
-    local rule zone
+    local rule zone rules="5353/udp 3702/udp 5357/tcp"
+
+    # wsdd serves its metadata on 5357/tcp, wsdd2 on 3702/tcp
+    command -v wsdd >/dev/null 2>&1 || rules="${rules} 3702/tcp"
 
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
-        for rule in 5353/udp 3702/udp 5357/tcp; do
+        for rule in ${rules}; do
             if ! ufw status 2>/dev/null | grep -Fq "${rule}"; then
                 ufw allow "${rule}" >/dev/null 2>&1 || warning "could not add UFW rule for ${rule}"
             fi
@@ -151,7 +160,7 @@ configure_firewall() {
             return 0
         fi
 
-        for rule in 5353/udp 3702/udp 5357/tcp; do
+        for rule in ${rules}; do
             firewall-cmd --quiet --permanent --zone="${zone}" --add-port="${rule}" || \
                 warning "could not add firewalld rule for ${rule}"
         done
