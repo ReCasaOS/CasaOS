@@ -626,12 +626,25 @@ func TestAShareInByACLHandsTheEntriesOver(t *testing.T) {
 	folderUIDs["/DATA/AppData/paperless/consume"] = 1000
 	folderHasEntry = func(string, int) bool { return true }
 
+	// a share account's own group is in the share-account range; daemon's is not
+	previous := lookupUser
+	lookupUser = func(name string) (*user.User, error) {
+		account, err := previous(name)
+		if err == nil && name == alice {
+			copied := *account
+			copied.Gid = "801"
+			account = &copied
+		}
+		return account, err
+	}
+	t.Cleanup(func() { lookupUser = previous })
+
 	code, body := callShares(t, DeleteSambaUser, http.MethodDelete, alice, "")
 	if code != http.StatusOK || !strings.Contains(body, "containers") {
 		t.Fatalf("%d %s", code, body)
 	}
 
-	want := "reown /DATA/Documents " + a.Uid + "->" + b.Uid + " acl group " + a.Gid
+	want := "reown /DATA/Documents " + a.Uid + "->" + b.Uid + " acl group 801"
 	walks := []string{}
 
 	for _, entry := range *log {
@@ -645,11 +658,30 @@ func TestAShareInByACLHandsTheEntriesOver(t *testing.T) {
 	}
 }
 
+// the walk takes the old owner's group for the share's: a group outside the
+// share-account range (daemon's here) is never walked
+func TestNoACLWalkForAGroupOutsideTheRange(t *testing.T) {
+	_, log := sharesRig(t, protected(1, "/DATA/Documents", alice, alice+":rw "+bob+":rw"))
+	folderUIDs["/DATA/Documents"] = 1000
+	folderHasEntry = func(string, int) bool { return true }
+
+	code, body := callShares(t, DeleteSambaUser, http.MethodDelete, alice, "")
+	if code != http.StatusOK {
+		t.Fatalf("%d %s", code, body)
+	}
+
+	for _, entry := range *log {
+		if strings.HasPrefix(entry, "reown") {
+			t.Fatalf("%v", *log)
+		}
+	}
+}
+
 func TestACLWalkArgs(t *testing.T) {
 	got := strings.Join(aclWalkArgs(reownPlan{path: "/DATA/Documents", oldUID: 899, oldGID: 896, uid: 898, gid: 897, acl: true}, []string{"/DATA/Documents/USB"}), " ")
 	want := `-P /DATA/Documents -xdev ( -path /DATA/Documents/USB ) -prune -o -group 896 ( ` +
-		`( -type f -execdir setfacl -m u:898:rwX -x u:899 {} + ) -o ` +
-		`( -type d -execdir setfacl -m u:898:rwx,d:u:898:rwx -x u:899,d:u:899 {} + ) ) ` +
+		`( -type f -execdir setfacl -P -n -m u:898:rw -x u:899 {} + ) -o ` +
+		`( -type d -execdir setfacl -P -n -m u:898:rwx,d:u:898:rwx -x u:899,d:u:899 {} + ) ) ` +
 		`-execdir chown -h --from=:+896 :+897 {} +`
 	if got != want {
 		t.Errorf("got  %q\nwant %q", got, want)

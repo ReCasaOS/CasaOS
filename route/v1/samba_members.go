@@ -266,8 +266,9 @@ func moveKeptFolder(path, from, to string, oldUID, uid, gid int) (*reownPlan, *s
 		return nil, &skippedReown{path: path, reason: skipNotOwned}, nil
 	}
 
+	// the walk takes the old owner's group for the share's: only a share account's own group is one
 	oldGID, err := strconv.Atoi(old.Gid)
-	if err != nil || oldGID == 0 {
+	if err != nil || !service.InShareAccountRange(oldGID) {
 		return nil, &skippedReown{path: path, reason: skipNotOwned}, nil
 	}
 
@@ -490,16 +491,18 @@ func reownArgs(plan reownPlan, skip []string) []string {
 
 // aclWalkArgs are find's arguments for the walk of a share that let its owner
 // in by an ACL: on the files and folders of the old owner's group, never a
-// link (setfacl would follow it), the old owner's entries become the new
-// owner's, and then the group. The + makes chown read the ids as numbers.
+// link, the old owner's entries become the new owner's, and then the group.
+// setfacl -P leaves a link put there since find looked alone; -n keeps the
+// masks, so a file gets rw and its group nothing it did not have. The + makes
+// chown read the ids as numbers.
 func aclWalkArgs(plan reownPlan, skip []string) []string {
 	oldU, newU := strconv.Itoa(plan.oldUID), strconv.Itoa(plan.uid)
 
 	return append(reownArgs(plan, skip),
 		"-group", strconv.Itoa(plan.oldGID), "(",
-		"(", "-type", "f", "-execdir", "setfacl", "-m", "u:"+newU+":rwX", "-x", "u:"+oldU, "{}", "+", ")",
+		"(", "-type", "f", "-execdir", "setfacl", "-P", "-n", "-m", "u:"+newU+":rw", "-x", "u:"+oldU, "{}", "+", ")",
 		"-o",
-		"(", "-type", "d", "-execdir", "setfacl", "-m", "u:"+newU+":rwx,d:u:"+newU+":rwx", "-x", "u:"+oldU+",d:u:"+oldU, "{}", "+", ")",
+		"(", "-type", "d", "-execdir", "setfacl", "-P", "-n", "-m", "u:"+newU+":rwx,d:u:"+newU+":rwx", "-x", "u:"+oldU+",d:u:"+oldU, "{}", "+", ")",
 		")",
 		"-execdir", "chown", "-h", fmt.Sprintf("--from=:+%d", plan.oldGID), fmt.Sprintf(":+%d", plan.gid), "{}", "+")
 }

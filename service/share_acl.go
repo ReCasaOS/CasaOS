@@ -18,7 +18,7 @@ func grantShareACL(path string, uid, gid int) bool {
 	}
 
 	id := strconv.Itoa(uid)
-	if exec.Command("setfacl", "-m", "u:"+id+":rwx,d:u:"+id+":rwx", path).Run() != nil {
+	if exec.Command("setfacl", "-P", "-m", "u:"+id+":rwx,d:u:"+id+":rwx", path).Run() != nil {
 		return false
 	}
 
@@ -36,12 +36,12 @@ func grantShareACL(path string, uid, gid int) bool {
 // default ACL the grant brought go too: a default ACL left behind would overrule the app's umask in the folder.
 func revokeShareACL(path string, uid int) {
 	id := strconv.Itoa(uid)
-	if exec.Command("setfacl", "-x", "u:"+id+",d:u:"+id, path).Run() != nil {
+	if exec.Command("setfacl", "-P", "-x", "u:"+id+",d:u:"+id, path).Run() != nil {
 		return
 	}
 
 	if acl := FolderACL(path); acl != "" && !namedEntry.MatchString(acl) {
-		_ = exec.Command("setfacl", "-b", path).Run()
+		_ = exec.Command("setfacl", "-P", "-b", path).Run()
 	}
 }
 
@@ -88,7 +88,7 @@ func PutFolderACL(path, acl string) error {
 		return nil
 	}
 
-	cleared := exec.Command("setfacl", "-b", path).Run()
+	cleared := exec.Command("setfacl", "-P", "-b", path).Run()
 	if !hasEntries(acl) {
 		return nil
 	}
@@ -97,7 +97,7 @@ func PutFolderACL(path, acl string) error {
 		return cleared
 	}
 
-	cmd := exec.Command("setfacl", "--set-file=-", path)
+	cmd := exec.Command("setfacl", "-P", "--set-file=-", path)
 	cmd.Stdin = strings.NewReader(acl)
 
 	return cmd.Run()
