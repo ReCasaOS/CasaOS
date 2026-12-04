@@ -73,6 +73,8 @@ func TestPropertiesOfABox(t *testing.T) {
 		"disks":                   1,
 		"storage_tb":              "2-4",
 		"raid":                    true,
+		"update_channel":          "release",
+		"auto_update":             false,
 		"$process_person_profile": false,
 		"$lib":                    "recasaos-core",
 	}

@@ -39,6 +39,8 @@ func (t *Telemetry) Properties() map[string]any {
 		"disks":                   disks,
 		"storage_tb":              storageTB(size),
 		"raid":                    t.raid(),
+		"update_channel":          t.updateChannel(),
+		"auto_update":             t.autoUpdate(),
 		"$process_person_profile": false,
 		"$lib":                    "recasaos-core",
 	}
