@@ -82,6 +82,7 @@ func TestPropertiesOfABox(t *testing.T) {
 		"lvm":                     false,
 		"cpu_model":               "unknown",
 		"gpu":                     "none",
+		"modules_catalogue":       "unknown",
 		"$process_person_profile": false,
 		"$lib":                    "recasaos-core",
 	}

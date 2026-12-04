@@ -46,6 +46,8 @@ type Telemetry struct {
 	Now      func() time.Time
 	// Command runs a program and returns its standard output: systemd-detect-virt.
 	Command func(name string, args ...string) ([]byte, error)
+	// ListModules gives the module list; main sets it, and nil leaves the modules out.
+	ListModules func() (Modules, error)
 
 	client *http.Client
 	mu     sync.Mutex // serialises the read-modify-writes of telemetry.json

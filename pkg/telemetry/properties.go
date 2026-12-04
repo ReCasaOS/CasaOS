@@ -46,6 +46,7 @@ func (t *Telemetry) Properties() map[string]any {
 		"$lib":                    "recasaos-core",
 	}
 	maps.Copy(properties, t.storage())
+	maps.Copy(properties, t.modules())
 	properties["cpu_model"] = t.cpuModel()
 	ids, names := t.gpus()
 	properties["gpu"] = "none"
