@@ -28,5 +28,7 @@ jobs:
         run: go generate
       - name: Run coverage
         run: go test -race -failfast -coverprofile=coverage.txt -covermode=atomic -v ./...
+      - name: Setup script directory
+        run: bash test/setup-directory.sh
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v3
