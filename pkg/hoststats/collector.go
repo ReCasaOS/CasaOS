@@ -2,6 +2,7 @@
 package hoststats
 
 import (
+	"fmt"
 	"sort"
 	"time"
 
@@ -33,6 +34,13 @@ type Reading struct {
 	Nets                map[string]NetCounters // physical interfaces only
 	Disk                *DiskCounters          // nil: unreadable
 	Volumes             []Volume               // nil: unreadable or none
+	GPUs                []GPU                  // nil: none
+}
+
+// GPU is one graphics card's figures; nil is not measured, never 0. Only Index 0 and 1 are recorded.
+type GPU struct {
+	Index                     int
+	Load, Memory, Temperature *float64 // percent, percent of the card's memory, °C
 }
 
 // Collector keeps the previous Reading to compute rates. Not safe for concurrent use.
@@ -59,6 +67,17 @@ func (c *Collector) Sample(r Reading) stats.Sample {
 	for _, v := range r.Volumes {
 		if v.MountPoint == "/" && v.Size > 0 && v.Used <= v.Size {
 			s["fs/free_percent:/"] = float64(v.Size-v.Used) / float64(v.Size) * 100
+		}
+	}
+
+	for _, g := range r.GPUs {
+		if g.Index < 0 || g.Index > 1 {
+			continue
+		}
+		for name, v := range map[string]*float64{"load": g.Load, "memory": g.Memory, "temperature": g.Temperature} {
+			if v != nil {
+				s[fmt.Sprintf("gpu/%s:%d", name, g.Index)] = *v
+			}
 		}
 	}
 
@@ -96,7 +115,7 @@ func (c *Collector) Sample(r Reading) stats.Sample {
 }
 
 // The store allows 48 series per item and never frees one: 12 fixed keys,
-// 3 per interface and 1 for the root filesystem, so at most 12 + 8*3 + 1 = 37.
+// 3 per interface and 1 for the root filesystem, 3 per card (load, memory, temperature) for at most 2 cards, so at most 12 + 8*3 + 1 + 2*3 = 43.
 const (
 	maxNets    = 8
 	maxKeyLen  = 63

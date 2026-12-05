@@ -60,6 +60,7 @@ func SendAllHardwareStatusBySocket() {
 	body["sys_mem"] = memInfo
 
 	body["sys_cpu"] = cpuData
+	v1.AddGPU(body, "sys_gpu")
 
 	body["sys_net"] = newNet
 	systemTempMap := service.MyService.Notify().GetSystemTempMap()

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -36,6 +37,7 @@ import (
 	"github.com/ReCasaOS/CasaOS/pkg/config"
 	"github.com/ReCasaOS/CasaOS/pkg/fileroots"
 	"github.com/ReCasaOS/CasaOS/pkg/fleet"
+	"github.com/ReCasaOS/CasaOS/pkg/gpustats"
 	"github.com/ReCasaOS/CasaOS/pkg/hoststats"
 	"github.com/ReCasaOS/CasaOS/pkg/modulecmd"
 	"github.com/ReCasaOS/CasaOS/pkg/monitors"
@@ -343,6 +345,8 @@ func main() {
 		logger.Error("add crontab error", zap.Error(err))
 	}
 
+	// The 5 s cron job reads it, so it exists before the cron starts; its goroutine starts later with statsCtx.
+	gpustats.Default = gpustats.New(gpustats.Config{NameOf: cachedPCIName()})
 	crontab.Start()
 	defer crontab.Stop()
 
@@ -410,6 +414,9 @@ func main() {
 	// sampler's context ends first and the service is closed after it, never while it ticks.
 	statsCtx, stopStats := context.WithCancel(context.Background())
 	defer stopStats()
+	// The graphics cards are read in the service's own goroutine; the sampler and the live event only
+	// ask for its last reading. It runs even when the host statistics are off: the event uses it too.
+	go gpustats.Default.Run(statsCtx)
 	if svc, err := hoststats.New(hostStatsConfig()); err != nil {
 		logger.Error("host statistics are off", zap.Error(err))
 	} else {
@@ -478,6 +485,36 @@ func main() {
 // stopHostStats ends the sampler and closes the service; a no-op while the statistics are off.
 var stopHostStats atomic.Pointer[func()]
 
+// cachedPCIName looks a card up in pci.ids once: the service asks at each read.
+func cachedPCIName() func(vendor, device string) string {
+	var names sync.Map
+	return func(vendor, device string) string {
+		if n, ok := names.Load(vendor + device); ok {
+			return n.(string)
+		}
+		n := telemetry.Default.PCIName(vendor, device)
+		names.Store(vendor+device, n)
+		return n
+	}
+}
+
+// hostGPUs hands the history the cards that are read (state ok); a figure not measured stays nil.
+func hostGPUs() []hoststats.GPU {
+	var out []hoststats.GPU
+	for _, c := range gpustats.Default.Latest() {
+		if c.State != gpustats.StateOK {
+			continue
+		}
+		g := hoststats.GPU{Index: c.Index, Load: c.Load, Temperature: c.Temperature}
+		if c.MemoryUsed != nil && c.MemoryTotal != nil && *c.MemoryTotal > 0 {
+			v := *c.MemoryUsed / *c.MemoryTotal * 100
+			g.Memory = &v
+		}
+		out = append(out, g)
+	}
+	return out
+}
+
 // hostStatsConfig wires the host's statistics to this core: the same interfaces as
 // /v1/sys/utilization, the storages the dashboard lists, the alerts and the message bus.
 func hostStatsConfig() hoststats.Config {
@@ -485,6 +522,7 @@ func hostStatsConfig() hoststats.Config {
 		Dir:   hoststats.DirForDBPath(config.AppInfo.DBPath),
 		Clock: stats.SystemClock{},
 		Source: &hoststats.SystemSource{
+			GPUs:       hostGPUs,
 			Interfaces: func() []string { return service.MyService.System().GetNet(true) },
 			Volumes: func(ctx context.Context) ([]hoststats.Volume, error) {
 				list, err := alerts.StorageVolumes(ctx, config.CommonInfo.RuntimePath)

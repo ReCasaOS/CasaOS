@@ -220,6 +220,7 @@ func TestTheWorstCaseStaysUnder48Series(t *testing.T) {
 		r.Nets, r.Volumes = nets, vols
 		r.CPU = CPUTimes{1, 4}
 		r.Disk = &DiskCounters{}
+		r.GPUs = []GPU{{Index: 0, Load: f(1), Memory: f(2), Temperature: f(3)}, {Index: 1, Load: f(1), Memory: f(2), Temperature: f(3)}, {Index: 2, Load: f(1)}}
 	}
 	c.Sample(reading(t0, mut))
 	s := c.Sample(reading(t0.Add(time.Second), func(r *Reading) {
@@ -238,7 +239,7 @@ func TestTheWorstCaseStaysUnder48Series(t *testing.T) {
 	if fs != 1 || !has(s, "fs/free_percent:/") {
 		t.Fatalf("got %d mounts", fs)
 	}
-	if len(s) > 48 || len(s) != 12+24+1 {
+	if len(s) > 48 || len(s) != 12+24+1+6 {
 		t.Fatalf("series = %d", len(s))
 	}
 }
@@ -274,5 +275,40 @@ func TestABackwardDiskCounterDropsOnlyThatRate(t *testing.T) {
 	s := c.Sample(reading(t0.Add(time.Second), func(r *Reading) { r.Disk = &DiskCounters{ReadBytes: 100, WriteBytes: 50} }))
 	if has(s, "disk/read") || s["disk/write"] != 50 {
 		t.Fatalf("got %v", s)
+	}
+}
+
+func f(v float64) *float64 { return &v }
+
+func TestGPUFiguresBecomeSeriesForCardsZeroAndOne(t *testing.T) {
+	var c Collector
+	s := c.Sample(reading(t0, func(r *Reading) {
+		r.GPUs = []GPU{
+			{Index: 0, Load: f(10), Memory: f(20), Temperature: f(30)},
+			{Index: 1, Load: f(0), Temperature: f(50)},
+			{Index: 2, Load: f(99), Memory: f(99), Temperature: f(99)},
+		}
+	}))
+	want := map[string]float64{"gpu/load:0": 10, "gpu/memory:0": 20, "gpu/temperature:0": 30, "gpu/load:1": 0, "gpu/temperature:1": 50}
+	n := 0
+	for k, v := range s {
+		if strings.HasPrefix(k, "gpu/") {
+			n++
+			if w, ok := want[k]; !ok || w != v {
+				t.Errorf("%s = %v", k, v)
+			}
+		}
+	}
+	if n != len(want) {
+		t.Fatalf("got %d gpu keys: %v", n, s)
+	}
+}
+
+func TestNoGPUNoGPUKey(t *testing.T) {
+	var c Collector
+	for k := range c.Sample(reading(t0, nil)) {
+		if strings.HasPrefix(k, "gpu/") {
+			t.Fatalf("unexpected %s", k)
+		}
 	}
 }

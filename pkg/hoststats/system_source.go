@@ -22,6 +22,7 @@ type SystemSource struct {
 	Interfaces func() []string                             // the same filter as /v1/sys/utilization
 	Volumes    func(ctx context.Context) ([]Volume, error) // nil: none
 	IsPhysical func(name string) bool                      // /sys/block/<name>/device exists; nil: every block device
+	GPUs       func() []GPU                                // nil: none; must not block
 	ListEvery  time.Duration
 
 	blockDir  string        // tests; default /sys/block
@@ -175,6 +176,9 @@ func (s *SystemSource) Read(ctx context.Context) (Reading, error) {
 			}
 			r.Disk = d
 		}
+	}
+	if s.GPUs != nil {
+		r.GPUs = s.GPUs()
 	}
 	return r, nil
 }
