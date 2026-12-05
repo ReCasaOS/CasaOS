@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func mkdev(t *testing.T, dir, addr, class, vendor, device, driver string) {
+func mkPCIDev(t *testing.T, dir, addr, class, vendor, device, driver string) {
 	t.Helper()
 	d := filepath.Join(dir, addr)
 	if err := os.MkdirAll(d, 0o755); err != nil {
@@ -28,12 +28,12 @@ func mkdev(t *testing.T, dir, addr, class, vendor, device, driver string) {
 
 func TestPciCards(t *testing.T) {
 	dir := t.TempDir()
-	mkdev(t, dir, "0000:09:00.0", "0x038000", "0x1002", "0x73bf", "amdgpu")
-	mkdev(t, dir, "0000:08:00.0", "0x030000", "0x10de", "0x2206", "nvidia")
-	mkdev(t, dir, "0000:00:02.0", "0x030000", "0x8086", "0x9a49", "i915")
-	mkdev(t, dir, "0000:03:00.0", "0x020000", "0x10de", "0x1234", "")
-	mkdev(t, dir, "0000:0a:00.0", "0x030000", "0x10de", "0x2207", "vfio-pci")
-	mkdev(t, dir, "0000:0b:00.0", "0x030000", "0x1002", "0x1111", "amdgpu")
+	mkPCIDev(t, dir, "0000:09:00.0", "0x038000", "0x1002", "0x73bf", "amdgpu")
+	mkPCIDev(t, dir, "0000:08:00.0", "0x030000", "0x10de", "0x2206", "nvidia")
+	mkPCIDev(t, dir, "0000:00:02.0", "0x030000", "0x8086", "0x9a49", "i915")
+	mkPCIDev(t, dir, "0000:03:00.0", "0x020000", "0x10de", "0x1234", "")
+	mkPCIDev(t, dir, "0000:0a:00.0", "0x030000", "0x10de", "0x2207", "vfio-pci")
+	mkPCIDev(t, dir, "0000:0b:00.0", "0x030000", "0x1002", "0x1111", "amdgpu")
 	reserved := filepath.Join(dir, "reserved.txt")
 	if err := os.WriteFile(reserved, []byte("\n  0000:0b:00.0  \n\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -63,7 +63,7 @@ func TestPciCards(t *testing.T) {
 
 func TestPciCardsNoReservedFile(t *testing.T) {
 	dir := t.TempDir()
-	mkdev(t, dir, "0000:08:00.0", "0x030000", "0x10de", "0x2206", "nvidia")
+	mkPCIDev(t, dir, "0000:08:00.0", "0x030000", "0x10de", "0x2206", "nvidia")
 	got := pciCards(dir, filepath.Join(dir, "absent"), func(string, string) string { return "" })
 	if len(got) != 1 || got[0].State != "" {
 		t.Fatalf("got %+v", got)
