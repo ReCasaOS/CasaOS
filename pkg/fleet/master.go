@@ -787,7 +787,7 @@ func (f *Fleet) MasterStatus() (MasterStatus, bool) {
 	f.mu.Unlock()
 	if out.Relay != "" {
 		f.m.netMu.Lock() // not under mu: State may be slow
-		out.NetConnected, out.NetError = f.netStatus(out.Relay, "this box is off the relay's private network, its boxes cannot reach it: change the relay (the same one will do)")
+		out.NetConnected, out.NetError = f.netStatus(out.Relay, "this box is off the relay's private network, its boxes cannot reach it: change the relay (the same one will do). "+leaveCost)
 		f.m.netMu.Unlock()
 	}
 	return out, true

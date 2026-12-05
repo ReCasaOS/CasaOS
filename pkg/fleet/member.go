@@ -348,6 +348,9 @@ func netHostname(h string) string {
 	return s
 }
 
+// leaveCost ends every status message that advises leaving the relay's network and joining again.
+const leaveCost = "If this box has a public name, that gives it back, and nobody, this box included, can take it again for about four months."
+
 // netStatus is what MemberStatus or MasterStatus says of the private network of
 // a box over relay, asked at most every netEvery; off is what it says when the
 // box is not on it. The caller holds f.m.netMu.
@@ -404,7 +407,7 @@ func (f *Fleet) MemberStatus() (MemberStatus, bool) {
 	out := MemberStatus{MasterURL: st.MasterURL, Relay: st.Relay}
 	if st.Relay != "" {
 		f.m.netMu.Lock() // not f.m.mu: the loop reports under it, and State may be slow
-		out.NetConnected, out.NetError = f.netStatus(st.Relay, "this box is off the relay's private network: join again with a new code from the master")
+		out.NetConnected, out.NetError = f.netStatus(st.Relay, "this box is off the relay's private network: join again with a new code from the master. "+leaveCost)
 		f.m.netMu.Unlock()
 	}
 	f.m.mu.Lock()
