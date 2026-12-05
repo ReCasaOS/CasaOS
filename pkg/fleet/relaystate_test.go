@@ -517,7 +517,7 @@ func TestMasterStatusReadsTheLiveNetwork(t *testing.T) {
 	n.up = false
 	n.mu.Unlock()
 	now = now.Add(netEvery)
-	if st, _ := f.MasterStatus(); st.NetConnected || !strings.Contains(st.NetError, "change the relay") || st.NetAddr == "" {
+	if st, _ := f.MasterStatus(); st.NetConnected || !strings.Contains(st.NetError, "change the relay") || !strings.HasSuffix(st.NetError, "If this box has a public name, that gives it back, and nobody, this box included, can take it again for about four months.") || st.NetAddr == "" {
 		t.Fatalf("%+v", st)
 	}
 }
