@@ -211,3 +211,15 @@ func TestACancelledContextDoesNotWaitForARefresh(t *testing.T) {
 		t.Fatalf("Read held %v by a hanging refresh", d)
 	}
 }
+
+func TestGPUsAreReadFromTheSourceWhenSet(t *testing.T) {
+	s := &SystemSource{Interfaces: func() []string { return nil }, GPUs: func() []GPU { return []GPU{{Index: 1}} }}
+	r, err := s.Read(context.Background())
+	if err != nil || len(r.GPUs) != 1 || r.GPUs[0].Index != 1 {
+		t.Fatalf("got %v, %v", r.GPUs, err)
+	}
+	s = &SystemSource{Interfaces: func() []string { return nil }}
+	if r, _ = s.Read(context.Background()); len(r.GPUs) != 0 {
+		t.Fatalf("got %v", r.GPUs)
+	}
+}

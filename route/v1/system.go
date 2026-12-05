@@ -17,6 +17,7 @@ import (
 	"github.com/ReCasaOS/CasaOS-Common/utils/port"
 	"github.com/ReCasaOS/CasaOS/model"
 	"github.com/ReCasaOS/CasaOS/pkg/config"
+	"github.com/ReCasaOS/CasaOS/pkg/gpustats"
 	"github.com/ReCasaOS/CasaOS/pkg/utils"
 	"github.com/ReCasaOS/CasaOS/pkg/utils/common_err"
 	"github.com/ReCasaOS/CasaOS/pkg/utils/version"
@@ -465,6 +466,7 @@ func GetSystemUtilization(ctx echo.Context) error {
 
 	data["cpu"] = cpuData
 	data["mem"] = service.MyService.System().GetMemInfo()
+	AddGPU(data, "gpu")
 
 	// 拼装网络信息
 	netList := service.MyService.System().GetNetInfo()
@@ -689,6 +691,14 @@ func PutUpdateChannel(ctx echo.Context) error {
 		return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: err.Error()})
 	}
 	return GetUpdateChannel(ctx)
+}
+
+// AddGPU sets m[key] to the graphics cards as the GPU service last read them; nothing when there is none.
+// Shared by the utilization route and the event; the cards stay values (SendNotify marshals them).
+func AddGPU(m map[string]interface{}, key string) {
+	if cards := gpustats.Default.Latest(); len(cards) > 0 {
+		m[key] = cards
+	}
 }
 
 // CPUPayload is the cpu block of the utilization, shared by the route and the event; per_core is left out when unknown.

@@ -108,6 +108,12 @@ func (t *Telemetry) gpus() (ids []string, names []string) {
 	return ids, names
 }
 
+// PCIName is the pci.ids name of a device given as sysfs ids ("0x1002", "0x73bf"); "" when unnamed.
+func (t *Telemetry) PCIName(vendor, device string) string {
+	id := strings.TrimPrefix(strings.ToLower(vendor), "0x") + ":" + strings.TrimPrefix(strings.ToLower(device), "0x")
+	return t.pciNames([]string{id})[id]
+}
+
 // pciField is a PCI device's vendor or device id: lower case, without 0x.
 func pciField(dir, name string) string {
 	data, _ := os.ReadFile(filepath.Join(dir, name))
