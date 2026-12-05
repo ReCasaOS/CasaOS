@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 
@@ -47,8 +48,9 @@ type Service struct {
 }
 
 type entry struct {
-	card Card
-	okAt time.Time // when its figures were last read
+	card    Card
+	okAt    time.Time // when its figures were last read
+	smiName string    // the driver's name, kept when a later tick has no row
 }
 
 // Default is the service of the running core; nil until wired.
@@ -204,6 +206,13 @@ func (s *Service) tick(ctx context.Context) {
 		if c.State == StateOK {
 			e.okAt = now
 		}
+		if c.Vendor == VendorNVIDIA && c.State != StateReserved {
+			if c.State == StateOK {
+				e.smiName = c.Name
+			} else if e.smiName != "" { // an unreadable tick must not flip back to the pci.ids name
+				c.Name = e.smiName
+			}
+		}
 		e.card = c
 	}
 	for _, e := range s.cards { // seen once, gone now: stays listed
@@ -229,7 +238,7 @@ func fromRow(c, row Card) Card {
 		c.State = StateUnreadable
 		return c
 	}
-	if c.Name == "NVIDIA GPU" && row.Name != "" { // no pci.ids name: the driver's is better
+	if row.Name != "" { // the driver's name is the marketing one, better than pci.ids'
 		c.Name = row.Name
 	}
 	c.State, c.Load, c.MemoryUsed, c.MemoryTotal, c.Temperature, c.Power =
@@ -282,7 +291,20 @@ func (s *Service) querySMI(ctx context.Context, now time.Time) []Card {
 	case errors.Is(r.err, errNoSMI):
 		return nil
 	case r.err != nil:
-		s.warnSMI(r.err.Error())
+		s.mu.Lock()
+		s.smiUntil = now.Add(smiPause) // a failing nvidia-smi is not asked again at every tick
+		s.mu.Unlock()
+		msg := r.err.Error()
+		var ee *exec.ExitError
+		if errors.As(r.err, &ee) {
+			if se := strings.TrimSpace(string(ee.Stderr)); se != "" {
+				if len(se) > 200 {
+					se = se[:200]
+				}
+				msg += ": " + se
+			}
+		}
+		s.warnSMI(msg)
 		return nil
 	}
 	s.warnSMI("")

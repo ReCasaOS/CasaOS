@@ -115,7 +115,7 @@ func (c *Collector) Sample(r Reading) stats.Sample {
 }
 
 // The store allows 48 series per item and never frees one: 12 fixed keys,
-// 3 per interface and 1 for the root filesystem, 2 per card for at most 2 cards (load, memory, temperature: 3), so at most 12 + 8*3 + 1 + 2*3 = 43.
+// 3 per interface and 1 for the root filesystem, 3 per card (load, memory, temperature) for at most 2 cards, so at most 12 + 8*3 + 1 + 2*3 = 43.
 const (
 	maxNets    = 8
 	maxKeyLen  = 63

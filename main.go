@@ -345,6 +345,8 @@ func main() {
 		logger.Error("add crontab error", zap.Error(err))
 	}
 
+	// The 5 s cron job reads it, so it exists before the cron starts; its goroutine starts later with statsCtx.
+	gpustats.Default = gpustats.New(gpustats.Config{NameOf: cachedPCIName()})
 	crontab.Start()
 	defer crontab.Stop()
 
@@ -414,7 +416,6 @@ func main() {
 	defer stopStats()
 	// The graphics cards are read in the service's own goroutine; the sampler and the live event only
 	// ask for its last reading. It runs even when the host statistics are off: the event uses it too.
-	gpustats.Default = gpustats.New(gpustats.Config{NameOf: cachedPCIName()})
 	go gpustats.Default.Run(statsCtx)
 	if svc, err := hoststats.New(hostStatsConfig()); err != nil {
 		logger.Error("host statistics are off", zap.Error(err))

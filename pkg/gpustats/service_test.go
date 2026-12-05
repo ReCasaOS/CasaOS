@@ -4,6 +4,8 @@ package gpustats
 
 import (
 	"context"
+	"errors"
+	"os/exec"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -326,3 +328,47 @@ func TestServiceRunStopsWithContext(t *testing.T) {
 }
 
 func removeAll(p string) error { return os.RemoveAll(p) }
+
+func TestServiceDriverNameWinsAndStaysWhenARowIsMissing(t *testing.T) {
+	dir := t.TempDir()
+	mkPCIDev(t, dir, "0000:08:00.0", "0x030000", "0x10de", "0x2", "nvidia")
+	out := "0, 00000000:08:00.0, NVIDIA GeForce RTX 3080, 29, 1000, 2000, 31, 40\n"
+	s, clk := newTestService(t, dir, func(context.Context) ([]byte, error) { return []byte(out), nil })
+	s.cfg.NameOf = func(string, string) string { return "GA102 [GeForce RTX 3080]" }
+	s.tick(context.Background())
+	if got := s.Latest(); len(got) != 1 || got[0].Name != "NVIDIA GeForce RTX 3080" {
+		t.Fatalf("got %+v", got)
+	}
+	out = ""
+	clk.add(time.Second)
+	s.tick(context.Background())
+	if got := s.Latest(); len(got) != 1 || got[0].State != StateUnreadable || got[0].Name != "NVIDIA GeForce RTX 3080" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestServiceFailingSMIPausesForAMinute(t *testing.T) {
+	for name, fail := range map[string]func(context.Context) ([]byte, error){
+		"exit": func(context.Context) ([]byte, error) { return nil, &exec.ExitError{Stderr: []byte("driver mismatch")} },
+		"killed": func(ctx context.Context) ([]byte, error) {
+			<-ctx.Done()
+			return nil, errors.New("signal: killed")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var n atomic.Int32
+			s, clk := newTestService(t, t.TempDir(), func(ctx context.Context) ([]byte, error) { n.Add(1); return fail(ctx) })
+			s.tick(context.Background())
+			clk.add(59 * time.Second)
+			s.tick(context.Background())
+			if n.Load() != 1 {
+				t.Fatalf("called during the pause: %d", n.Load())
+			}
+			clk.add(2 * time.Second)
+			s.tick(context.Background())
+			if n.Load() != 2 {
+				t.Fatalf("not called after the pause: %d", n.Load())
+			}
+		})
+	}
+}

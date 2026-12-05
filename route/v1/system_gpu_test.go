@@ -3,6 +3,7 @@ package v1
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +15,8 @@ func TestAddGPUCarriesCardsAndLeavesOutWhatIsNotMeasured(t *testing.T) {
 	orig := gpustats.Default
 	t.Cleanup(func() { gpustats.Default = orig })
 	svc := gpustats.New(gpustats.Config{
-		PCIDir: t.TempDir(),
+		PCIDir:       t.TempDir(),
+		ReservedFile: filepath.Join(t.TempDir(), "none"),
 		SMI: func(context.Context) ([]byte, error) {
 			return []byte("0, 00000000:08:00.0, NVIDIA Test, 7, 100, 1000, 40, [N/A]\n"), nil
 		},
