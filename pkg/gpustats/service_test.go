@@ -239,16 +239,24 @@ func TestServiceRankIsStable(t *testing.T) {
 
 func TestServiceBlockedSMI(t *testing.T) {
 	release := make(chan struct{})
+	started := make(chan struct{}, 1)
 	var n atomic.Int32
 	s, clk := newTestService(t, t.TempDir(), func(context.Context) ([]byte, error) {
 		n.Add(1)
+		started <- struct{}{}
 		<-release
 		return []byte(smiRow), nil
 	})
 	defer close(release)
+	s.smiTimeout = time.Minute // the tick stays in its wait: only a lock held across the call could delay Latest
+	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { s.tick(context.Background()); close(done) }()
-	// Latest answers while the read is in progress
+	go func() { s.tick(ctx); close(done) }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SMI was not called")
+	}
 	got := make(chan []Card, 1)
 	go func() { got <- s.Latest() }()
 	select {
@@ -256,15 +264,16 @@ func TestServiceBlockedSMI(t *testing.T) {
 		if g != nil {
 			t.Fatalf("got %+v", g)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("Latest blocked")
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("Latest blocked while a read was in progress")
 	}
+	cancel() // shutdown ends the tick; the fake call keeps running, like a command that ignores its context
 	select {
 	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("tick did not give up on a blocked call")
+	case <-time.After(5 * time.Second):
+		t.Fatal("tick did not return when its context ended")
 	}
-	clk.add(2 * time.Minute) // the pause is over, the first call is still running
+	clk.add(2 * time.Minute) // any pause is over, the first call is still running
 	s.tick(context.Background())
 	if n.Load() != 1 {
 		t.Fatalf("a second call started: %d", n.Load())
