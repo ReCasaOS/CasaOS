@@ -1,6 +1,7 @@
 package v1
 
 import (
+	"fmt"
 	"context"
 	"encoding/json"
 	"errors"
@@ -37,6 +38,8 @@ func (f *statsSource) set(cpu float64, fail bool) {
 	f.mu.Unlock()
 }
 
+var gpuFigure = 40.0
+
 func (f *statsSource) Read(context.Context) (hoststats.Reading, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -51,6 +54,7 @@ func (f *statsSource) Read(context.Context) (hoststats.Reading, error) {
 		Cores:    4,
 		MemTotal: 1000,
 		MemUsed:  500,
+		GPUs:     []hoststats.GPU{{Index: 0, Load: &gpuFigure, Memory: &gpuFigure, Temperature: &gpuFigure}},
 	}, nil
 }
 
@@ -399,5 +403,23 @@ func TestRulesThatCannotBeSavedAre503(t *testing.T) {
 	code, out := callStats(t, http.MethodPut, "host", "/alerts", "", put)
 	if code != 503 || out["message"] != "stats_unavailable" {
 		t.Errorf("PUT = %d %v", code, out["message"])
+	}
+}
+
+func TestGraphicsCardSeriesHaveTheirUnits(t *testing.T) {
+	r := useStatsFixture(t)
+	r.src.set(10, false)
+	r.minutes(2)
+
+	_, out := callStats(t, http.MethodGet, "host", "", "?range=1h", "")
+	units := map[string]any{}
+	for _, s := range dataOf(t, out)["series"].([]any) {
+		s := s.(map[string]any)
+		units[fmt.Sprint(s["chart"], "/", s["name"])] = s["unit"]
+	}
+	for key, want := range map[string]string{"gpu/load:0": "percent", "gpu/memory:0": "percent", "gpu/temperature:0": "celsius"} {
+		if units[key] != want {
+			t.Errorf("unit of %s = %v, want %s (all: %v)", key, units[key], want, units)
+		}
 	}
 }
