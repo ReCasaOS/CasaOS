@@ -139,6 +139,7 @@ func (s *Service) intelCards(intel, ahead []Card) []Card {
 	}
 	var out []Card
 	inPCI := map[string]bool{}
+	held := false // a new card is on its reference tick: it holds a rank the list does not show yet
 	for _, c := range intel {
 		inPCI[c.Address] = true
 		r, known := s.rankOf(c.Address)
@@ -156,9 +157,14 @@ func (s *Service) intelCards(intel, ahead []Card) []Card {
 			}
 			continue
 		}
-		if s.readIntel(&c, lacking == 1) {
-			out = append(out, c)
+		if !s.readIntel(&c, lacking == 1) {
+			held = true
+			continue
 		}
+		if held && !known {
+			continue // listed next tick, after the held card: ranks follow addresses
+		}
+		out = append(out, c)
 	}
 	for a := range s.intel {
 		if !inPCI[a] {

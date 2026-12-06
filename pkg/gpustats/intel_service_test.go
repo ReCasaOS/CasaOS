@@ -388,6 +388,34 @@ func TestIntelRanks(t *testing.T) {
 	})
 }
 
+func TestIntelRanksFollowAddressesAcrossTheReferenceTick(t *testing.T) {
+	for name, tc := range map[string]struct {
+		driver, state string
+		reserve       bool
+	}{
+		"xe":        {"xe", StateUnreadable, false},
+		"reserved":  {"i915", StateReserved, true},
+		"no source": {"i915", StateUnreadable, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pci, ev := t.TempDir(), t.TempDir()
+			mkIntel(t, pci, "0000:00:02.0", "i915")
+			addSource(t, ev, "i915_0000_00_02.0")
+			mkIntel(t, pci, "0000:03:00.0", tc.driver) // listed at once while 0000:00:02.0 is on its reference tick
+			if tc.reserve {
+				putFile(t, pci, "none", "0000:03:00.0\n")
+			}
+			s, clk, _ := newIntelService(t, pci, ev, nil)
+			twoTicks(t, s, clk)
+			got := s.Latest()
+			if len(got) != 2 || got[0].Address != "0000:00:02.0" || got[0].Index != 0 || got[0].State != StateOK ||
+				got[1].Address != "0000:03:00.0" || got[1].Index != 1 || got[1].State != tc.state {
+				t.Fatalf("got %+v", got)
+			}
+		})
+	}
+}
+
 func TestIntelRankTakenAfterItsReferenceClosesCounters(t *testing.T) {
 	pci, ev := intelBox(t, "i915")
 	var rows atomic.Value
