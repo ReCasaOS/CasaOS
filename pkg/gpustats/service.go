@@ -143,8 +143,7 @@ func (s *Service) tick(ctx context.Context) {
 			nv = append(nv, c)
 		case VendorAMD:
 			amd = append(amd, c)
-		case VendorIntel:
-			wantSMI = false // Task 3 reads the Intel cards; until then they are skipped
+		case VendorIntel: // Task 3 reads the Intel cards; until then they are skipped
 		}
 	}
 	if len(nv) > 0 {

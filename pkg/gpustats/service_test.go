@@ -434,13 +434,14 @@ func TestLatestCopiesEngineLoads(t *testing.T) {
 	}
 }
 
-func TestServiceIntelCardIsNotAskedToNvidiaSMI(t *testing.T) {
+func TestServiceIntelCardIsNotTreatedAsNvidia(t *testing.T) {
 	dir := t.TempDir()
 	mkPCIDev(t, dir, "0000:00:02.0", "0x030000", "0x8086", "0x9a49", "i915")
 	var n atomic.Int32
-	s, _ := newTestService(t, dir, okSMI(smiRow, &n))
+	s, _ := newTestService(t, dir, okSMI("", &n))
 	s.tick(context.Background())
-	if n.Load() != 0 || len(s.Latest()) != 0 { // Intel cards are read from the next task on
+	// like an AMD-only box, nvidia-smi is still asked; the Intel card is not listed until it is read
+	if n.Load() != 1 || len(s.Latest()) != 0 {
 		t.Fatalf("calls %d got %+v", n.Load(), s.Latest())
 	}
 }
