@@ -18,10 +18,13 @@ const (
 	smiTimeout = 3 * time.Second
 	smiPause   = 60 * time.Second // no new nvidia-smi call after a timeout
 	maxCards   = 2
+	intelPause = 60 * time.Second // no new open of an Intel card's counters after a failure
 )
 
 // logWarn is replaced by tests: the shared logger is not initialised there.
 var logWarn = func(msg, address string) { logger.Warn(msg, zap.String("address", address)) }
+
+const dropWarn = "gpustats: only two graphics cards are shown, this one is left out"
 
 var errNoSMI = errors.New("nvidia-smi is not in the PATH")
 
@@ -31,6 +34,8 @@ type Config struct {
 	SMI          func(ctx context.Context, query string) ([]byte, error) // nil -> nvidia-smi from the PATH; query is the whole --query-gpu=... argument; absent from the PATH = no NVIDIA figures
 	NameOf       func(vendor, device string) string                      // pci.ids; nil -> generic names
 	Now          func() time.Time                                        // nil -> time.Now
+	EventDir     string                                                  // "" -> /sys/bus/event_source/devices
+	OpenCounter  OpenCounter                                             // nil -> openPerf
 }
 
 // Service reads the cards in its own goroutine and keeps the last reading in memory:
@@ -46,6 +51,8 @@ type Service struct {
 	smiUntil  time.Time      // no call before this
 	smiLegacy bool           // the driver refused the encoder and decoder fields: use smiQueryLegacy
 	smiErr    string
+
+	intel map[string]*intelState // address -> its counters; touched only by the tick goroutine
 }
 
 type entry struct {
@@ -73,7 +80,13 @@ func New(cfg Config) *Service {
 	if cfg.SMI == nil {
 		cfg.SMI = runSMI
 	}
-	return &Service{cfg: cfg, smiTimeout: smiTimeout, rank: map[string]int{}}
+	if cfg.EventDir == "" {
+		cfg.EventDir = "/sys/bus/event_source/devices"
+	}
+	if cfg.OpenCounter == nil {
+		cfg.OpenCounter = openPerf
+	}
+	return &Service{cfg: cfg, smiTimeout: smiTimeout, rank: map[string]int{}, intel: map[string]*intelState{}}
 }
 
 func runSMI(ctx context.Context, query string) ([]byte, error) {
@@ -84,8 +97,13 @@ func runSMI(ctx context.Context, query string) ([]byte, error) {
 	return exec.CommandContext(ctx, path, query, "--format=csv,noheader,nounits").Output()
 }
 
-// Run reads now, then every 5 s, until ctx ends.
+// Run reads now, then every 5 s, until ctx ends; it then closes the Intel counters.
 func (s *Service) Run(ctx context.Context) {
+	defer func() {
+		for a := range s.intel {
+			s.closeIntel(a)
+		}
+	}()
 	s.tick(ctx)
 	t := time.NewTicker(readEvery)
 	defer t.Stop()
@@ -135,7 +153,7 @@ func cp(p *float64) *float64 {
 func (s *Service) tick(ctx context.Context) {
 	now := s.cfg.Now()
 	pci := pciCards(s.cfg.PCIDir, s.cfg.ReservedFile, s.cfg.NameOf)
-	var nv, amd []Card
+	var nv, amd, intel []Card
 	wantSMI := true
 	for _, c := range pci {
 		switch c.Vendor {
@@ -143,7 +161,8 @@ func (s *Service) tick(ctx context.Context) {
 			nv = append(nv, c)
 		case VendorAMD:
 			amd = append(amd, c)
-		case VendorIntel: // Task 3 reads the Intel cards; until then they are skipped
+		case VendorIntel:
+			intel = append(intel, c)
 		}
 	}
 	if len(nv) > 0 {
@@ -183,6 +202,7 @@ func (s *Service) tick(ctx context.Context) {
 		}
 		list = append(list, c)
 	}
+	list = append(list, s.intelCards(intel, list)...)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -193,7 +213,7 @@ func (s *Service) tick(ctx context.Context) {
 			r = s.freeRank()
 			s.rank[c.Address] = r
 			if r < 0 {
-				logWarn("gpustats: only two graphics cards are shown, this one is left out", c.Address)
+				logWarn(dropWarn, c.Address)
 			}
 		}
 		if r < 0 {

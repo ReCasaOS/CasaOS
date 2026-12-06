@@ -31,7 +31,8 @@ func newTestService(t *testing.T, pci string, smi func(context.Context, string) 
 	t.Helper()
 	logWarn = func(string, string) {}
 	clk := &clock{t: time.Unix(1_000_000, 0)}
-	s := New(Config{PCIDir: pci, ReservedFile: pci + "/none", SMI: smi, Now: clk.now})
+	s := New(Config{PCIDir: pci, ReservedFile: pci + "/none", SMI: smi, Now: clk.now,
+		EventDir: t.TempDir(), OpenCounter: func(uint32, uint64, int) (Counter, error) { return nil, errors.ErrUnsupported }})
 	s.smiTimeout = 100 * time.Millisecond
 	return s, clk
 }
@@ -435,13 +436,12 @@ func TestLatestCopiesEngineLoads(t *testing.T) {
 }
 
 func TestServiceIntelCardIsNotTreatedAsNvidia(t *testing.T) {
-	dir := t.TempDir()
-	mkPCIDev(t, dir, "0000:00:02.0", "0x030000", "0x8086", "0x9a49", "i915")
+	pci, ev := intelBox(t, "i915")
 	var n atomic.Int32
-	s, _ := newTestService(t, dir, okSMI("", &n))
+	s, _, p := newIntelService(t, pci, ev, okSMI("", &n))
 	s.tick(context.Background())
-	// like an AMD-only box, nvidia-smi is still asked; the Intel card is not listed until it is read
-	if n.Load() != 1 || len(s.Latest()) != 0 {
-		t.Fatalf("calls %d got %+v", n.Load(), s.Latest())
+	// like an AMD-only box, nvidia-smi is still asked; the Intel card is read, and listed from its second tick
+	if n.Load() != 1 || len(s.Latest()) != 0 || p.opens != 2 {
+		t.Fatalf("calls %d got %+v opens %d", n.Load(), s.Latest(), p.opens)
 	}
 }
