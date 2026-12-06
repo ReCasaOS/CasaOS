@@ -12,6 +12,7 @@ import (
 const (
 	VendorNVIDIA = "nvidia"
 	VendorAMD    = "amd"
+	VendorIntel  = "intel"
 
 	StateOK         = "ok"
 	StateReserved   = "reserved"
@@ -22,7 +23,7 @@ const (
 type Card struct {
 	Index       int      `json:"index"`
 	Address     string   `json:"address"` // 0000:08:00.0
-	Vendor      string   `json:"vendor"`  // nvidia | amd
+	Vendor      string   `json:"vendor"`  // nvidia | amd | intel
 	Name        string   `json:"name"`
 	State       string   `json:"state"`                  // ok | reserved | asleep | unreadable
 	Load        *float64 `json:"load,omitempty"`         // percent
@@ -53,7 +54,7 @@ func readTrim(path string) string {
 	return strings.TrimSpace(string(b))
 }
 
-// pciCards lists the display devices (class 0x03…) of vendor 0x10de or 0x1002 under pciDir,
+// pciCards lists the display devices (class 0x03…) of vendor 0x10de, 0x1002 or 0x8086 under pciDir (SR-IOV virtual functions left out),
 // sorted by address, with Vendor, Address, Name and State (reserved or "") set; no figures.
 // nameOf receives the vendor and device ids as read from sysfs (e.g. "0x10de", "0x2206").
 func pciCards(pciDir, reservedFile string, nameOf func(vendor, device string) string) []Card {
@@ -75,6 +76,9 @@ func pciCards(pciDir, reservedFile string, nameOf func(vendor, device string) st
 		if !strings.HasPrefix(readTrim(filepath.Join(dir, "class")), "0x03") {
 			continue
 		}
+		if _, err := os.Lstat(filepath.Join(dir, "physfn")); err == nil {
+			continue
+		}
 		vendor, device := readTrim(filepath.Join(dir, "vendor")), readTrim(filepath.Join(dir, "device"))
 		c := Card{Address: e.Name()}
 		switch vendor {
@@ -82,6 +86,8 @@ func pciCards(pciDir, reservedFile string, nameOf func(vendor, device string) st
 			c.Vendor, c.Name = VendorNVIDIA, "NVIDIA GPU"
 		case "0x1002":
 			c.Vendor, c.Name = VendorAMD, "AMD GPU"
+		case "0x8086":
+			c.Vendor, c.Name = VendorIntel, "Intel GPU"
 		default:
 			continue
 		}

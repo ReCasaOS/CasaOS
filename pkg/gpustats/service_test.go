@@ -433,3 +433,14 @@ func TestLatestCopiesEngineLoads(t *testing.T) {
 		t.Fatalf("shared: %+v", c)
 	}
 }
+
+func TestServiceIntelCardIsNotAskedToNvidiaSMI(t *testing.T) {
+	dir := t.TempDir()
+	mkPCIDev(t, dir, "0000:00:02.0", "0x030000", "0x8086", "0x9a49", "i915")
+	var n atomic.Int32
+	s, _ := newTestService(t, dir, okSMI(smiRow, &n))
+	s.tick(context.Background())
+	if n.Load() != 0 || len(s.Latest()) != 0 { // Intel cards are read from the next task on
+		t.Fatalf("calls %d got %+v", n.Load(), s.Latest())
+	}
+}

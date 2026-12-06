@@ -138,11 +138,14 @@ func (s *Service) tick(ctx context.Context) {
 	var nv, amd []Card
 	wantSMI := true
 	for _, c := range pci {
-		if c.Vendor == VendorAMD {
+		switch c.Vendor {
+		case VendorNVIDIA:
+			nv = append(nv, c)
+		case VendorAMD:
 			amd = append(amd, c)
-			continue
+		case VendorIntel:
+			wantSMI = false // Task 3 reads the Intel cards; until then they are skipped
 		}
-		nv = append(nv, c)
 	}
 	if len(nv) > 0 {
 		wantSMI = false
