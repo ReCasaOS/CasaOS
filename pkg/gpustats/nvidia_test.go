@@ -2,7 +2,7 @@ package gpustats
 
 import "testing"
 
-func TestParseSMI(t *testing.T) {
+func TestParseSMILegacy(t *testing.T) {
 	cases := []struct {
 		name string
 		in   string
@@ -27,7 +27,7 @@ func TestParseSMI(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got := parseSMI([]byte(c.in))
+			got := parseSMI([]byte(c.in), true)
 			if len(got) != len(c.want) {
 				t.Fatalf("got %d cards: %+v", len(got), got)
 			}
@@ -35,10 +35,46 @@ func TestParseSMI(t *testing.T) {
 				g := got[i]
 				if g.Address != w.Address || g.Vendor != w.Vendor || g.Name != w.Name || g.State != w.State ||
 					!samePtr(g.Load, w.Load) || !samePtr(g.MemoryUsed, w.MemoryUsed) || !samePtr(g.MemoryTotal, w.MemoryTotal) ||
-					!samePtr(g.Temperature, w.Temperature) || !samePtr(g.Power, w.Power) {
+					!samePtr(g.Temperature, w.Temperature) || !samePtr(g.Power, w.Power) ||
+					!samePtr(g.Load3D, w.Load) || g.LoadVideo != nil {
 					t.Errorf("card %d: got %+v want %+v", i, g, w)
 				}
 			}
 		})
+	}
+}
+
+func TestParseSMIVideo(t *testing.T) {
+	const head = "0, 00000000:08:00.0, NVIDIA GeForce RTX 3080, "
+	cases := []struct {
+		name, in                     string
+		state                        string
+		load, load3D, loadVideo, mem *float64
+	}{
+		{"real line", head + "29, 1982, 12288, 31.12, 40.66, 55, 12\n", StateOK, ptrTo(55), ptrTo(29), ptrTo(55), ptrTo(2078277632)},
+		{"engines n/a", head + "29, 1982, 12288, 31.12, 40.66, [N/A], [N/A]\n", StateOK, ptrTo(29), ptrTo(29), nil, ptrTo(2078277632)},
+		{"all loads n/a", head + "[N/A], 1982, 12288, 31.12, 40.66, [N/A], [N/A]\n", StateUnreadable, nil, nil, nil, nil},
+		{"gpu n/a, encoder 40", head + "[N/A], 1982, 12288, 31.12, 40.66, 40, 0\n", StateOK, ptrTo(40), nil, ptrTo(40), ptrTo(2078277632)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := parseSMI([]byte(c.in), false)
+			if len(got) != 1 {
+				t.Fatalf("got %+v", got)
+			}
+			g := got[0]
+			if g.State != c.state || !samePtr(g.Load, c.load) || !samePtr(g.Load3D, c.load3D) || !samePtr(g.LoadVideo, c.loadVideo) || !samePtr(g.MemoryUsed, c.mem) {
+				t.Errorf("got %+v", g)
+			}
+			if c.state == StateOK && (g.Name != "NVIDIA GeForce RTX 3080" || !samePtr(g.MemoryTotal, ptrTo(12884901888)) || !samePtr(g.Temperature, ptrTo(31.12)) || !samePtr(g.Power, ptrTo(40.66))) {
+				t.Errorf("figures: %+v", g)
+			}
+		})
+	}
+	if got := parseSMI([]byte("0, 00000000:08:00.0, Foo, Bar 3080, 7, 1, 2, 3, 4, 5, 6\n"), false); len(got) != 1 || got[0].Name != "Foo, Bar 3080" {
+		t.Errorf("comma name: %+v", got)
+	}
+	if got := parseSMI([]byte("0, 00000000:08:00.0, X, 1, 1, 2, 3, 4, 5\n"), false); got != nil {
+		t.Errorf("short line kept: %+v", got)
 	}
 }

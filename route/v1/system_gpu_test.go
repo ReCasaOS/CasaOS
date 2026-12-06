@@ -17,8 +17,8 @@ func TestAddGPUCarriesCardsAndLeavesOutWhatIsNotMeasured(t *testing.T) {
 	svc := gpustats.New(gpustats.Config{
 		PCIDir:       t.TempDir(),
 		ReservedFile: filepath.Join(t.TempDir(), "none"),
-		SMI: func(context.Context) ([]byte, error) {
-			return []byte("0, 00000000:08:00.0, NVIDIA Test, 7, 100, 1000, 40, [N/A]\n"), nil
+		SMI: func(context.Context, string) ([]byte, error) {
+			return []byte("0, 00000000:08:00.0, NVIDIA Test, 7, 100, 1000, 40, [N/A], 0, 0\n"), nil
 		},
 	})
 	gpustats.Default = svc

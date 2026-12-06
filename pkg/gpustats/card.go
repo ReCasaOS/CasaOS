@@ -26,10 +26,23 @@ type Card struct {
 	Name        string   `json:"name"`
 	State       string   `json:"state"`                  // ok | reserved | asleep | unreadable
 	Load        *float64 `json:"load,omitempty"`         // percent
+	Load3D      *float64 `json:"load_3d,omitempty"`      // percent, 3D/compute engines
+	LoadVideo   *float64 `json:"load_video,omitempty"`   // percent, video engines
 	MemoryUsed  *float64 `json:"memory_used,omitempty"`  // bytes
 	MemoryTotal *float64 `json:"memory_total,omitempty"` // bytes
 	Temperature *float64 `json:"temperature,omitempty"`  // °C
 	Power       *float64 `json:"power,omitempty"`        // watts
+}
+
+// maxOf is the largest value given, or nil when every one is nil.
+func maxOf(vals ...*float64) *float64 {
+	var m *float64
+	for _, v := range vals {
+		if v != nil && (m == nil || *v > *m) {
+			m = v
+		}
+	}
+	return m
 }
 
 func readTrim(path string) string {

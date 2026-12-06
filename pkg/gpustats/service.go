@@ -26,11 +26,11 @@ var logWarn = func(msg, address string) { logger.Warn(msg, zap.String("address",
 var errNoSMI = errors.New("nvidia-smi is not in the PATH")
 
 type Config struct {
-	PCIDir       string                                    // "" -> /sys/bus/pci/devices
-	ReservedFile string                                    // "" -> /var/lib/casaos/gpu-reserved
-	SMI          func(ctx context.Context) ([]byte, error) // nil -> nvidia-smi from the PATH; absent from the PATH = no NVIDIA figures
-	NameOf       func(vendor, device string) string        // pci.ids; nil -> generic names
-	Now          func() time.Time                          // nil -> time.Now
+	PCIDir       string                                                  // "" -> /sys/bus/pci/devices
+	ReservedFile string                                                  // "" -> /var/lib/casaos/gpu-reserved
+	SMI          func(ctx context.Context, query string) ([]byte, error) // nil -> nvidia-smi from the PATH; query is the whole --query-gpu=... argument; absent from the PATH = no NVIDIA figures
+	NameOf       func(vendor, device string) string                      // pci.ids; nil -> generic names
+	Now          func() time.Time                                        // nil -> time.Now
 }
 
 // Service reads the cards in its own goroutine and keeps the last reading in memory:
@@ -39,12 +39,13 @@ type Service struct {
 	cfg        Config
 	smiTimeout time.Duration // a field so that tests need not wait 3 s
 
-	mu       sync.Mutex // held only to copy or to store, never across a read
-	cards    [maxCards]*entry
-	rank     map[string]int // address -> rank, -1 for a card dropped (third and later)
-	smiBusy  bool           // a call is running (it may outlive its timeout if the command ignores ctx)
-	smiUntil time.Time      // no call before this
-	smiErr   string
+	mu        sync.Mutex // held only to copy or to store, never across a read
+	cards     [maxCards]*entry
+	rank      map[string]int // address -> rank, -1 for a card dropped (third and later)
+	smiBusy   bool           // a call is running (it may outlive its timeout if the command ignores ctx)
+	smiUntil  time.Time      // no call before this
+	smiLegacy bool           // the driver refused the encoder and decoder fields: use smiQueryLegacy
+	smiErr    string
 }
 
 type entry struct {
@@ -75,12 +76,12 @@ func New(cfg Config) *Service {
 	return &Service{cfg: cfg, smiTimeout: smiTimeout, rank: map[string]int{}}
 }
 
-func runSMI(ctx context.Context) ([]byte, error) {
+func runSMI(ctx context.Context, query string) ([]byte, error) {
 	path, err := exec.LookPath("nvidia-smi") // at each read: a driver installed later is picked up
 	if err != nil {
 		return nil, errNoSMI
 	}
-	return exec.CommandContext(ctx, path, smiQuery, "--format=csv,noheader,nounits").Output()
+	return exec.CommandContext(ctx, path, query, "--format=csv,noheader,nounits").Output()
 }
 
 // Run reads now, then every 5 s, until ctx ends.
@@ -115,8 +116,8 @@ func (s *Service) Latest() []Card {
 		if c.State == StateOK && now.Sub(e.okAt) > staleAfter {
 			c = Card{Index: c.Index, Address: c.Address, Vendor: c.Vendor, Name: c.Name, State: StateUnreadable}
 		}
-		c.Load, c.MemoryUsed, c.MemoryTotal, c.Temperature, c.Power =
-			cp(c.Load), cp(c.MemoryUsed), cp(c.MemoryTotal), cp(c.Temperature), cp(c.Power)
+		c.Load, c.Load3D, c.LoadVideo, c.MemoryUsed, c.MemoryTotal, c.Temperature, c.Power =
+			cp(c.Load), cp(c.Load3D), cp(c.LoadVideo), cp(c.MemoryUsed), cp(c.MemoryTotal), cp(c.Temperature), cp(c.Power)
 		out = append(out, c)
 	}
 	return out
@@ -241,8 +242,8 @@ func fromRow(c, row Card) Card {
 	if row.Name != "" { // the driver's name is the marketing one, better than pci.ids'
 		c.Name = row.Name
 	}
-	c.State, c.Load, c.MemoryUsed, c.MemoryTotal, c.Temperature, c.Power =
-		row.State, row.Load, row.MemoryUsed, row.MemoryTotal, row.Temperature, row.Power
+	c.State, c.Load, c.Load3D, c.LoadVideo, c.MemoryUsed, c.MemoryTotal, c.Temperature, c.Power =
+		row.State, row.Load, row.Load3D, row.LoadVideo, row.MemoryUsed, row.MemoryTotal, row.Temperature, row.Power
 	return c
 }
 
@@ -259,30 +260,27 @@ func (s *Service) querySMI(ctx context.Context, now time.Time) []Card {
 		s.mu.Unlock()
 		return nil
 	}
+	legacy := s.smiLegacy
 	s.smiBusy = true
 	s.mu.Unlock()
 
-	cctx, cancel := context.WithTimeout(ctx, s.smiTimeout)
-	defer cancel()
-	ch := make(chan smiResult, 1)
-	go func() {
-		out, err := s.cfg.SMI(cctx)
+	query := smiQuery
+	if legacy {
+		query = smiQueryLegacy
+	}
+	r := s.callSMI(ctx, query)
+	if !legacy && r.err != nil && refusedField(r) {
 		s.mu.Lock()
-		s.smiBusy = false
+		s.smiLegacy, s.smiBusy = true, true
 		s.mu.Unlock()
-		ch <- smiResult{out, err}
-	}()
-
-	var r smiResult
-	select {
-	case r = <-ch:
-	case <-cctx.Done():
-		r.err = cctx.Err()
+		logWarn("gpustats: nvidia-smi does not know the encoder and decoder fields, reading the GPU load only", "")
+		legacy = true
+		r = s.callSMI(ctx, smiQueryLegacy)
 	}
 	switch {
 	case ctx.Err() != nil: // shutting down
 		return nil
-	case errors.Is(r.err, context.DeadlineExceeded) || cctx.Err() == context.DeadlineExceeded:
+	case errors.Is(r.err, context.DeadlineExceeded):
 		s.mu.Lock()
 		s.smiUntil = now.Add(smiPause)
 		s.mu.Unlock()
@@ -308,7 +306,42 @@ func (s *Service) querySMI(ctx context.Context, now time.Time) []Card {
 		return nil
 	}
 	s.warnSMI("")
-	return parseSMI(r.out)
+	return parseSMI(r.out, legacy)
+}
+
+// callSMI runs one nvidia-smi call, abandoned after s.smiTimeout. smiBusy must be set; it is
+// cleared when the call really ends.
+func (s *Service) callSMI(ctx context.Context, query string) smiResult {
+	cctx, cancel := context.WithTimeout(ctx, s.smiTimeout)
+	defer cancel()
+	ch := make(chan smiResult, 1)
+	go func() {
+		out, err := s.cfg.SMI(cctx, query)
+		s.mu.Lock()
+		s.smiBusy = false
+		s.mu.Unlock()
+		ch <- smiResult{out, err}
+	}()
+	select {
+	case r := <-ch:
+		if cctx.Err() == context.DeadlineExceeded {
+			r.err = context.DeadlineExceeded
+		}
+		return r
+	case <-cctx.Done():
+		return smiResult{err: cctx.Err()}
+	}
+}
+
+// refusedField reports that the driver does not know a queried field (nvidia-smi exits 2 and
+// names it on stdout; stderr is checked too).
+func refusedField(r smiResult) bool {
+	const marker = "is not a valid field"
+	if strings.Contains(string(r.out), marker) {
+		return true
+	}
+	var ee *exec.ExitError
+	return errors.As(r.err, &ee) && strings.Contains(string(ee.Stderr), marker)
 }
 
 // warnSMI logs a failure of nvidia-smi once, until it works again.
