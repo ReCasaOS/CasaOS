@@ -25,11 +25,17 @@ func readAMD(pciDir string, c *Card) {
 	c.State = StateOK
 	c.MemoryUsed = num(readTrim(filepath.Join(dir, "mem_info_vram_used")), 1)
 	c.MemoryTotal = num(readTrim(filepath.Join(dir, "mem_info_vram_total")), 1)
+	c.Temperature = readTemp(dir)
+}
+
+// readTemp is the first readable hwmon*/temp1_input under dir, in °C; nil when there is none.
+func readTemp(dir string) *float64 {
 	temps, _ := filepath.Glob(filepath.Join(dir, "hwmon", "hwmon*", "temp1_input"))
 	for _, t := range temps {
-		if c.Temperature = num(readTrim(t), 1); c.Temperature != nil {
-			*c.Temperature /= 1000 // millidegrees; dividing (not * 0.001) keeps the value exact
-			break
+		if v := num(readTrim(t), 1); v != nil {
+			*v /= 1000 // millidegrees; dividing (not * 0.001) keeps the value exact
+			return v
 		}
 	}
+	return nil
 }
