@@ -329,6 +329,12 @@ func TestServiceRunStopsWithContext(t *testing.T) {
 
 func removeAll(p string) error { return os.RemoveAll(p) }
 
+func smiBusy(s *Service) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.smiBusy
+}
+
 func TestServiceDriverNameWinsAndStaysWhenARowIsMissing(t *testing.T) {
 	dir := t.TempDir()
 	mkPCIDev(t, dir, "0000:08:00.0", "0x030000", "0x10de", "0x2", "nvidia")
@@ -363,6 +369,11 @@ func TestServiceFailingSMIPausesForAMinute(t *testing.T) {
 			s.tick(context.Background())
 			if n.Load() != 1 {
 				t.Fatalf("called during the pause: %d", n.Load())
+			}
+			// the call given up on ends by itself, a moment after tick returned: until then
+			// it counts as still running, and no other is started
+			for i := 0; i < 200 && smiBusy(s); i++ {
+				time.Sleep(5 * time.Millisecond)
 			}
 			clk.add(2 * time.Second)
 			s.tick(context.Background())
