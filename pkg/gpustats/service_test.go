@@ -5,8 +5,8 @@ package gpustats
 import (
 	"context"
 	"errors"
-	"os/exec"
 	"os"
+	"os/exec"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,19 +25,20 @@ func (c *clock) add(d time.Duration) {
 	c.mu.Unlock()
 }
 
-const smiRow = "0, 00000000:08:00.0, RTX, 29, 1000, 2000, 31, 40\n"
+const smiRow = "0, 00000000:08:00.0, RTX, 29, 1000, 2000, 31, 40, 0, 0\n"
 
-func newTestService(t *testing.T, pci string, smi func(context.Context) ([]byte, error)) (*Service, *clock) {
+func newTestService(t *testing.T, pci string, smi func(context.Context, string) ([]byte, error)) (*Service, *clock) {
 	t.Helper()
 	logWarn = func(string, string) {}
 	clk := &clock{t: time.Unix(1_000_000, 0)}
-	s := New(Config{PCIDir: pci, ReservedFile: pci + "/none", SMI: smi, Now: clk.now})
+	s := New(Config{PCIDir: pci, ReservedFile: pci + "/none", SMI: smi, Now: clk.now,
+		EventDir: t.TempDir(), OpenCounter: func(uint32, uint64, int) (Counter, error) { return nil, errors.ErrUnsupported }})
 	s.smiTimeout = 100 * time.Millisecond
 	return s, clk
 }
 
-func okSMI(out string, calls *atomic.Int32) func(context.Context) ([]byte, error) {
-	return func(context.Context) ([]byte, error) { calls.Add(1); return []byte(out), nil }
+func okSMI(out string, calls *atomic.Int32) func(context.Context, string) ([]byte, error) {
+	return func(context.Context, string) ([]byte, error) { calls.Add(1); return []byte(out), nil }
 }
 
 func TestServiceRanks(t *testing.T) {
@@ -74,7 +75,7 @@ func TestServiceKeepsTwoCards(t *testing.T) {
 	var warned []string
 	var n atomic.Int32
 	s, _ := newTestService(t, t.TempDir(), okSMI(smiRow+
-		"1, 00000000:09:00.0, B, 1, 1, 2, 3, 4\n2, 00000000:0a:00.0, C, 1, 1, 2, 3, 4\n", &n))
+		"1, 00000000:09:00.0, B, 1, 1, 2, 3, 4, 0, 0\n2, 00000000:0a:00.0, C, 1, 1, 2, 3, 4, 0, 0\n", &n))
 	logWarn = func(_, addr string) { warned = append(warned, addr) }
 	s.tick(context.Background())
 	s.tick(context.Background())
@@ -104,7 +105,7 @@ func TestServiceReservedRowIgnoredAndOtherCardQueried(t *testing.T) {
 	mkPCIDev(t, dir, "0000:08:00.0", "0x030000", "0x10de", "0x2", "vfio-pci")
 	mkPCIDev(t, dir, "0000:09:00.0", "0x030000", "0x10de", "0x2", "nvidia")
 	var n atomic.Int32
-	s, _ := newTestService(t, dir, okSMI(smiRow+"1, 00000000:09:00.0, B, 7, 1, 2, 3, 4\n", &n))
+	s, _ := newTestService(t, dir, okSMI(smiRow+"1, 00000000:09:00.0, B, 7, 1, 2, 3, 4, 0, 0\n", &n))
 	s.tick(context.Background())
 	got := s.Latest()
 	if len(got) != 2 || got[0].State != StateReserved || got[0].Load != nil || got[1].State != StateOK || !samePtr(got[1].Load, ptrTo(7)) {
@@ -127,7 +128,7 @@ func TestServiceNvidiaCardWithoutRowIsUnreadable(t *testing.T) {
 func TestServiceTimeoutBacksOff(t *testing.T) {
 	var n atomic.Int32
 	fail := true
-	s, clk := newTestService(t, t.TempDir(), func(context.Context) ([]byte, error) {
+	s, clk := newTestService(t, t.TempDir(), func(context.Context, string) ([]byte, error) {
 		n.Add(1)
 		if fail {
 			return nil, context.DeadlineExceeded
@@ -155,7 +156,7 @@ func TestServiceTimeoutBacksOff(t *testing.T) {
 func TestServiceTimeoutMakesKnownCardUnreadable(t *testing.T) {
 	var n atomic.Int32
 	hang := false
-	s, clk := newTestService(t, t.TempDir(), func(context.Context) ([]byte, error) {
+	s, clk := newTestService(t, t.TempDir(), func(context.Context, string) ([]byte, error) {
 		n.Add(1)
 		if hang {
 			return nil, context.DeadlineExceeded
@@ -210,7 +211,7 @@ func TestServiceVanishedCardStaysListedWithItsRank(t *testing.T) {
 	mkPCIDev(t, dir, "0000:08:00.0", "0x030000", "0x10de", "0x2", "nvidia")
 	var rows atomic.Value
 	rows.Store(smiRow)
-	s, clk := newTestService(t, dir, func(context.Context) ([]byte, error) { return []byte(rows.Load().(string)), nil })
+	s, clk := newTestService(t, dir, func(context.Context, string) ([]byte, error) { return []byte(rows.Load().(string)), nil })
 	s.tick(context.Background())
 	if err := removeAll(dir + "/0000:08:00.0"); err != nil {
 		t.Fatal(err)
@@ -227,10 +228,10 @@ func TestServiceVanishedCardStaysListedWithItsRank(t *testing.T) {
 func TestServiceRankIsStable(t *testing.T) {
 	dir := t.TempDir()
 	var rows atomic.Value
-	rows.Store("1, 00000000:09:00.0, B, 1, 1, 2, 3, 4\n")
-	s, clk := newTestService(t, dir, func(context.Context) ([]byte, error) { return []byte(rows.Load().(string)), nil })
+	rows.Store("1, 00000000:09:00.0, B, 1, 1, 2, 3, 4, 0, 0\n")
+	s, clk := newTestService(t, dir, func(context.Context, string) ([]byte, error) { return []byte(rows.Load().(string)), nil })
 	s.tick(context.Background())
-	rows.Store(smiRow + "1, 00000000:09:00.0, B, 1, 1, 2, 3, 4\n") // an address sorting first appears later
+	rows.Store(smiRow + "1, 00000000:09:00.0, B, 1, 1, 2, 3, 4, 0, 0\n") // an address sorting first appears later
 	clk.add(5 * time.Second)
 	s.tick(context.Background())
 	got := s.Latest()
@@ -243,7 +244,7 @@ func TestServiceBlockedSMI(t *testing.T) {
 	release := make(chan struct{})
 	started := make(chan struct{}, 1)
 	var n atomic.Int32
-	s, clk := newTestService(t, t.TempDir(), func(context.Context) ([]byte, error) {
+	s, clk := newTestService(t, t.TempDir(), func(context.Context, string) ([]byte, error) {
 		n.Add(1)
 		started <- struct{}{}
 		<-release
@@ -338,8 +339,8 @@ func smiBusy(s *Service) bool {
 func TestServiceDriverNameWinsAndStaysWhenARowIsMissing(t *testing.T) {
 	dir := t.TempDir()
 	mkPCIDev(t, dir, "0000:08:00.0", "0x030000", "0x10de", "0x2", "nvidia")
-	out := "0, 00000000:08:00.0, NVIDIA GeForce RTX 3080, 29, 1000, 2000, 31, 40\n"
-	s, clk := newTestService(t, dir, func(context.Context) ([]byte, error) { return []byte(out), nil })
+	out := "0, 00000000:08:00.0, NVIDIA GeForce RTX 3080, 29, 1000, 2000, 31, 40, 0, 0\n"
+	s, clk := newTestService(t, dir, func(context.Context, string) ([]byte, error) { return []byte(out), nil })
 	s.cfg.NameOf = func(string, string) string { return "GA102 [GeForce RTX 3080]" }
 	s.tick(context.Background())
 	if got := s.Latest(); len(got) != 1 || got[0].Name != "NVIDIA GeForce RTX 3080" {
@@ -354,16 +355,18 @@ func TestServiceDriverNameWinsAndStaysWhenARowIsMissing(t *testing.T) {
 }
 
 func TestServiceFailingSMIPausesForAMinute(t *testing.T) {
-	for name, fail := range map[string]func(context.Context) ([]byte, error){
-		"exit": func(context.Context) ([]byte, error) { return nil, &exec.ExitError{Stderr: []byte("driver mismatch")} },
-		"killed": func(ctx context.Context) ([]byte, error) {
+	for name, fail := range map[string]func(context.Context, string) ([]byte, error){
+		"exit": func(context.Context, string) ([]byte, error) {
+			return nil, &exec.ExitError{Stderr: []byte("driver mismatch")}
+		},
+		"killed": func(ctx context.Context, _ string) ([]byte, error) {
 			<-ctx.Done()
 			return nil, errors.New("signal: killed")
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var n atomic.Int32
-			s, clk := newTestService(t, t.TempDir(), func(ctx context.Context) ([]byte, error) { n.Add(1); return fail(ctx) })
+			s, clk := newTestService(t, t.TempDir(), func(ctx context.Context, _ string) ([]byte, error) { n.Add(1); return fail(ctx, "") })
 			s.tick(context.Background())
 			clk.add(59 * time.Second)
 			s.tick(context.Background())
@@ -381,5 +384,64 @@ func TestServiceFailingSMIPausesForAMinute(t *testing.T) {
 				t.Fatalf("not called after the pause: %d", n.Load())
 			}
 		})
+	}
+}
+
+func TestServiceSMIFallsBackToLegacy(t *testing.T) {
+	const marker = "Field \"utilization.encoder\" is not a valid field to query.\n"
+	legacyRow := "0, 00000000:08:00.0, RTX, 29, 1000, 2000, 31, 40\n"
+	for name, refuse := range map[string]func() ([]byte, error){
+		"stdout": func() ([]byte, error) { return []byte(marker), errors.New("exit status 2") },
+		"stderr": func() ([]byte, error) { return nil, &exec.ExitError{Stderr: []byte(marker)} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var queries []string
+			var warns int
+			s, _ := newTestService(t, t.TempDir(), func(_ context.Context, q string) ([]byte, error) {
+				queries = append(queries, q)
+				if q == smiQuery {
+					return refuse()
+				}
+				return []byte(legacyRow), nil
+			})
+			logWarn = func(string, string) { warns++ }
+			s.tick(context.Background())
+			got := s.Latest()
+			if len(got) != 1 || got[0].State != StateOK || !samePtr(got[0].Load, ptrTo(29)) || got[0].LoadVideo != nil {
+				t.Fatalf("got %+v", got)
+			}
+			s.tick(context.Background())
+			if len(queries) != 3 || queries[0] != smiQuery || queries[1] != smiQueryLegacy || queries[2] != smiQueryLegacy {
+				t.Fatalf("queries: %v", queries)
+			}
+			if warns != 1 {
+				t.Fatalf("warnings: %d", warns)
+			}
+			if !s.smiUntil.IsZero() {
+				t.Fatal("smiUntil set")
+			}
+		})
+	}
+}
+
+func TestLatestCopiesEngineLoads(t *testing.T) {
+	var n atomic.Int32
+	s, _ := newTestService(t, t.TempDir(), okSMI("0, 00000000:08:00.0, RTX, 29, 1, 2, 3, 4, 55, 12\n", &n))
+	s.tick(context.Background())
+	*s.Latest()[0].LoadVideo = 1
+	*s.Latest()[0].Load3D = 2
+	if c := s.Latest()[0]; !samePtr(c.LoadVideo, ptrTo(55)) || !samePtr(c.Load3D, ptrTo(29)) {
+		t.Fatalf("shared: %+v", c)
+	}
+}
+
+func TestServiceIntelCardIsNotTreatedAsNvidia(t *testing.T) {
+	pci, ev := intelBox(t, "i915")
+	var n atomic.Int32
+	s, _, p := newIntelService(t, pci, ev, okSMI("", &n))
+	s.tick(context.Background())
+	// like an AMD-only box, nvidia-smi is still asked; the Intel card is read, and listed from its second tick
+	if n.Load() != 1 || len(s.Latest()) != 0 || p.opens != 2 {
+		t.Fatalf("calls %d got %+v opens %d", n.Load(), s.Latest(), p.opens)
 	}
 }

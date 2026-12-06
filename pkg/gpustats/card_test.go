@@ -46,6 +46,7 @@ func TestPciCards(t *testing.T) {
 	}
 	got := pciCards(dir, reserved, nameOf)
 	want := []Card{
+		{Address: "0000:00:02.0", Vendor: "intel", Name: "Intel GPU"},
 		{Address: "0000:08:00.0", Vendor: "nvidia", Name: "RTX 3080"},
 		{Address: "0000:09:00.0", Vendor: "amd", Name: "AMD GPU"},
 		{Address: "0000:0a:00.0", Vendor: "nvidia", Name: "NVIDIA GPU", State: "reserved"},
@@ -66,6 +67,23 @@ func TestPciCardsNoReservedFile(t *testing.T) {
 	mkPCIDev(t, dir, "0000:08:00.0", "0x030000", "0x10de", "0x2206", "nvidia")
 	got := pciCards(dir, filepath.Join(dir, "absent"), func(string, string) string { return "" })
 	if len(got) != 1 || got[0].State != "" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestPciCardsSkipsVirtualFunctions(t *testing.T) {
+	dir := t.TempDir()
+	mkPCIDev(t, dir, "0000:00:02.0", "0x030000", "0x8086", "0x9a49", "i915")
+	mkPCIDev(t, dir, "0000:00:02.1", "0x030000", "0x8086", "0x9a49", "i915")
+	mkPCIDev(t, dir, "0000:08:00.0", "0x030000", "0x10de", "0x2206", "nvidia")
+	mkPCIDev(t, dir, "0000:08:00.1", "0x030000", "0x10de", "0x2206", "nvidia")
+	for _, a := range []string{"0000:00:02.1", "0000:08:00.1"} {
+		if err := os.Symlink("../"+a[:len(a)-1]+"0", filepath.Join(dir, a, "physfn")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := pciCards(dir, filepath.Join(dir, "absent"), func(string, string) string { return "" })
+	if len(got) != 2 || got[0].Address != "0000:00:02.0" || got[1].Address != "0000:08:00.0" {
 		t.Fatalf("got %+v", got)
 	}
 }
