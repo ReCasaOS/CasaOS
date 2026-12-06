@@ -46,9 +46,9 @@ func parseSMI(out []byte, legacy bool) []Card {
 			addr = addr[i-4:]
 		}
 		c := Card{Address: addr, Vendor: VendorNVIDIA, Name: strings.Join(f[2:n-fixed], ", "), State: StateUnreadable}
-		c.Load3D = num(f[n-fixed], 1)
-		c.Load = c.Load3D
-		if !legacy {
+		c.Load = num(f[n-fixed], 1)
+		if !legacy { // an old driver has no engine detail: the card is read without Video · 3D
+			c.Load3D = c.Load
 			c.LoadVideo = maxOf(num(f[n-2], 1), num(f[n-1], 1))
 			c.Load = maxOf(c.Load3D, c.LoadVideo)
 		}

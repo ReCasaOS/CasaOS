@@ -36,7 +36,7 @@ func TestParseSMILegacy(t *testing.T) {
 				if g.Address != w.Address || g.Vendor != w.Vendor || g.Name != w.Name || g.State != w.State ||
 					!samePtr(g.Load, w.Load) || !samePtr(g.MemoryUsed, w.MemoryUsed) || !samePtr(g.MemoryTotal, w.MemoryTotal) ||
 					!samePtr(g.Temperature, w.Temperature) || !samePtr(g.Power, w.Power) ||
-					!samePtr(g.Load3D, w.Load) || g.LoadVideo != nil {
+					g.Load3D != nil || g.LoadVideo != nil {
 					t.Errorf("card %d: got %+v want %+v", i, g, w)
 				}
 			}

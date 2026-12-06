@@ -164,10 +164,22 @@ func TestIntelOpenFailureRetriesAfter60s(t *testing.T) {
 			t.Fatalf("inside the pause: %+v opens %d warned %v", c, p.opens, warned)
 		}
 	}
-	p.failFrom = 0
-	clk.add(6 * time.Second) // 61 s
+	clk.add(6 * time.Second) // 61 s: the retry fails again, silently, and the pause restarts
 	s.tick(context.Background())
-	if c := intelCard(s); c == nil || c.State != StateUnreadable || p.opens != 3 {
+	if c := intelCard(s); c == nil || c.State != StateUnreadable || p.opens != 2 || len(warned) != 1 {
+		t.Fatalf("second failure: %+v opens %d warned %v", c, p.opens, warned)
+	}
+	for _, d := range []time.Duration{5 * time.Second, 50 * time.Second} { // 5 s and 55 s after the second failure
+		clk.add(d)
+		s.tick(context.Background())
+		if c := intelCard(s); c == nil || c.State != StateUnreadable || p.opens != 2 || len(warned) != 1 {
+			t.Fatalf("inside the second pause: %+v opens %d warned %v", c, p.opens, warned)
+		}
+	}
+	p.failFrom = 0
+	clk.add(6 * time.Second) // 61 s after the second failure
+	s.tick(context.Background())
+	if c := intelCard(s); c == nil || c.State != StateUnreadable || p.opens != 4 {
 		t.Fatalf("reopened: %+v opens %d", c, p.opens)
 	}
 	clk.add(5 * time.Second)
@@ -275,10 +287,47 @@ func TestIntelTwoBareCards(t *testing.T) {
 
 	// once the other card has its own source, the bare one is the first card's
 	addSource(t, ev, "i915_0000_03_00.0")
-	s, _, p = newIntelService(t, pci, ev, nil)
+	s, clk, p := newIntelService(t, pci, ev, nil)
+	twoTicks(t, s, clk)
+	got := s.Latest()
+	if p.opens != 4 || len(got) != 2 || got[0].State != StateOK || got[1].State != StateOK {
+		t.Fatalf("opens %d got %+v", p.opens, got)
+	}
+}
+
+// the bare "i915" source, when it is the only one, is the only card's
+func TestIntelBareSourceIsRead(t *testing.T) {
+	pci, ev := t.TempDir(), t.TempDir()
+	mkIntel(t, pci, "0000:00:02.0", "i915")
+	addSource(t, ev, "i915")
+	s, clk, p := newIntelService(t, pci, ev, nil)
 	s.tick(context.Background())
-	if p.opens != 4 {
-		t.Fatalf("opens %d", p.opens)
+	clk.add(5 * time.Second)
+	p.add(rcs0, 1_000_000_000)
+	p.add(vcs0, 500_000_000)
+	s.tick(context.Background())
+	c := intelCard(s)
+	if c == nil || c.State != StateOK || !samePtr(c.Load3D, ptrTo(20)) || !samePtr(c.LoadVideo, ptrTo(10)) || !samePtr(c.Load, ptrTo(20)) {
+		t.Fatalf("got %+v", c)
+	}
+}
+
+// a driver change closes the counters like a reservation does
+func TestIntelDriverChangeClosesCounters(t *testing.T) {
+	pci, ev := intelBox(t, "i915")
+	s, clk, p := newIntelService(t, pci, ev, nil)
+	twoTicks(t, s, clk)
+	if c := intelCard(s); c == nil || c.State != StateOK {
+		t.Fatalf("before: %+v", c)
+	}
+	if err := os.Remove(filepath.Join(pci, intelAddr, "driver")); err != nil {
+		t.Fatal(err)
+	}
+	mkIntel(t, pci, intelAddr, "xe")
+	clk.add(5 * time.Second)
+	s.tick(context.Background())
+	if c := intelCard(s); c == nil || c.State != StateUnreadable || c.Load != nil || p.closes != 2 {
+		t.Fatalf("got %+v closes %d", c, p.closes)
 	}
 }
 
