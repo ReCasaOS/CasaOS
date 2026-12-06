@@ -388,6 +388,24 @@ func TestIntelRanks(t *testing.T) {
 	})
 }
 
+func TestIntelRankTakenAfterItsReferenceClosesCounters(t *testing.T) {
+	pci, ev := intelBox(t, "i915")
+	var rows atomic.Value
+	rows.Store(smiRow)
+	s, clk, p := newIntelService(t, pci, ev, func(context.Context, string) ([]byte, error) { return []byte(rows.Load().(string)), nil })
+	var warned []string
+	logWarn = func(_, addr string) { warned = append(warned, addr) }
+	s.tick(context.Background()) // Intel reference: counters open, not listed
+	rows.Store(smiRow + "1, 00000000:09:00.0, B, 1, 1, 2, 3, 4, 0, 0\n")
+	for i := 0; i < 2; i++ {
+		clk.add(5 * time.Second)
+		s.tick(context.Background())
+		if c := intelCard(s); c != nil || p.opens != 2 || p.closes != 2 || len(warned) != 1 || warned[0] != intelAddr {
+			t.Fatalf("tick %d: %+v opens %d closes %d warned %v", i, c, p.opens, p.closes, warned)
+		}
+	}
+}
+
 func TestRunClosesIntelCounters(t *testing.T) {
 	pci, ev := intelBox(t, "i915")
 	s, _, p := newIntelService(t, pci, ev, nil)
