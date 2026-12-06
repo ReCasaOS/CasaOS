@@ -59,7 +59,7 @@ func TestIntelEvents(t *testing.T) {
 		"vcs0-busy": "config=0x2000", "vcs1-busy": "config=0x2001", "vecs0-busy": "config=0x3000",
 		"vcs0-busy-gt1": "config=0x1002000", "bcs0-busy": "config=0x1000",
 		"rcs0-busy.unit": "ns", "rcs0-sema": "config=0x1", "actual-frequency": "config=0x100000",
-		"zz0-busy": "event=0x02",
+		"zz0-busy": "event=0x02", "rcs1-busy": "event=0x02",
 	}
 	typ, cpu, ev, err := intelEvents(fakeSource(t, true, true, all))
 	if err != nil || typ != 10 || cpu != 2 {
