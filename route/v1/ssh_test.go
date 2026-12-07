@@ -149,6 +149,7 @@ func TestSshLoginWithKey(t *testing.T) {
 		{"key", map[string]string{"username": "ubuntu", "port": box.port, "private_key": pemKey(t, box.goodKey, "")}, 200, ""},
 		{"key with Windows line ends", map[string]string{"username": "ubuntu", "port": box.port, "private_key": strings.ReplaceAll(pemKey(t, box.goodKey, ""), "\n", "\r\n")}, 200, ""},
 		{"key and passphrase", map[string]string{"username": "ubuntu", "port": box.port, "private_key": pemKey(t, box.goodKey, "pp"), "passphrase": "pp"}, 200, ""},
+		{"passphrase for a key without one", map[string]string{"username": "ubuntu", "port": box.port, "private_key": pemKey(t, box.goodKey, ""), "passphrase": "pp"}, 200, ""},
 		{"passphrase missing", map[string]string{"username": "ubuntu", "port": box.port, "private_key": pemKey(t, box.goodKey, "pp")}, 400, "passphrase_needed"},
 		{"wrong passphrase", map[string]string{"username": "ubuntu", "port": box.port, "private_key": pemKey(t, box.goodKey, "pp"), "passphrase": "nope"}, 400, "wrong_passphrase"},
 		{"not a key", map[string]string{"username": "ubuntu", "port": box.port, "private_key": "hello"}, 400, "key_unreadable"},

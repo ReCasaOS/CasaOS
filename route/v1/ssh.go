@@ -73,6 +73,10 @@ func dialBox(l sshLogin) (*ssh.Client, *loginError) {
 			signer, err = ssh.ParsePrivateKey(key)
 		} else {
 			signer, err = ssh.ParsePrivateKeyWithPassphrase(key, []byte(l.Passphrase))
+			if err != nil && (err.Error() == "ssh: not an encrypted key" || err.Error() == "ssh: key is not password protected") {
+				// a passphrase given for a key that has none: the key alone is enough
+				signer, err = ssh.ParsePrivateKey(key)
+			}
 		}
 		var missing *ssh.PassphraseMissingError
 		switch {
@@ -99,7 +103,7 @@ func dialBox(l sshLogin) (*ssh.Client, *loginError) {
 		return nil, &loginError{"port_closed", "No SSH server answers on port " + l.Port + " of this box."}
 	case strings.Contains(err.Error(), "unable to authenticate"):
 		// sshd does not tell an unknown user from a refused key or password
-		return nil, &loginError{"refused", "The box refused this user with this " + map[string]string{"key": "key", "password": "password"}[l.method()] + "."}
+		return nil, &loginError{"refused", "The box refused this user with this " + l.method() + "."}
 	}
 	logger.Error("connect ssh error", zap.Any("error", err))
 	return nil, &loginError{"failed", "Please check if the username and port are correct, and make sure that ssh server is installed."}
