@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -105,6 +106,24 @@ func TestFailedUpdateValues(t *testing.T) {
 	}
 	if got := updateFailedProperties(map[string]string{"stage": "interrupted"})["stage"]; got != "interrupted" {
 		t.Errorf("stage interrupted gives %v", got)
+	}
+}
+
+func TestFailedUpdateCause(t *testing.T) {
+	for cause, want := range map[string]string{
+		"dpkg_locked":                      "dpkg_locked",
+		"docker_missing_after_install":     "docker_missing_after_install",
+		"E: Could not get lock /var/lib/x": "unknown",
+		"Bad_Cause":                        "unknown",
+		"":                                 "unknown",
+		strings.Repeat("a", 33):            "unknown",
+	} {
+		if got := updateFailedProperties(map[string]string{"cause": cause})["cause"]; got != want {
+			t.Errorf("cause %q gives %v, want %s", cause, got, want)
+		}
+	}
+	if got, ok := updateFailedProperties(map[string]string{"stage": "docker"})["cause"]; ok {
+		t.Errorf("a marker without a cause sends cause %v, want no key", got)
 	}
 }
 
