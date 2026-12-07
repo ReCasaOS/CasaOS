@@ -2,12 +2,15 @@ package v1
 
 import (
 	"bytes"
+	"context"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -61,6 +64,58 @@ type loginError struct {
 	Message string `json:"message"`
 }
 
+var errNotBoxHostKey = errors.New("not one of this box's SSH host keys")
+
+// boxHostKeys gives the public host keys of this box's sshd.
+var boxHostKeys = func() []ssh.PublicKey {
+	paths := sshdHostKeyPaths()
+	defaults, _ := filepath.Glob("/etc/ssh/ssh_host_*_key")
+	return readHostKeys(append(paths, defaults...))
+}
+
+// sshdHostKeyPaths asks sshd where its host keys are (HostKey may point anywhere); it needs root, as the core runs.
+func sshdHostKeyPaths() []string {
+	for _, bin := range []string{"sshd", "/usr/sbin/sshd"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		out, err := exec.CommandContext(ctx, bin, "-T").Output()
+		cancel()
+		if err == nil {
+			return hostKeyLines(string(out))
+		}
+	}
+	return nil
+}
+
+// hostKeyLines picks the paths of the "hostkey" lines of sshd -T.
+func hostKeyLines(config string) []string {
+	var paths []string
+	for _, line := range strings.Split(config, "\n") {
+		if f := strings.Fields(line); len(f) == 2 && f[0] == "hostkey" {
+			paths = append(paths, f[1])
+		}
+	}
+	return paths
+}
+
+// readHostKeys reads each host key from its .pub, or from the private key itself when there is no .pub.
+func readHostKeys(paths []string) []ssh.PublicKey {
+	var keys []ssh.PublicKey
+	for _, p := range paths {
+		if b, err := os.ReadFile(p + ".pub"); err == nil {
+			if k, _, _, _, err := ssh.ParseAuthorizedKey(b); err == nil {
+				keys = append(keys, k)
+				continue
+			}
+		}
+		if b, err := os.ReadFile(p); err == nil {
+			if signer, err := ssh.ParsePrivateKey(b); err == nil {
+				keys = append(keys, signer.PublicKey())
+			}
+		}
+	}
+	return keys
+}
+
 // dialBox logs in to the SSH server of this box, never another host.
 func dialBox(l sshLogin) (*ssh.Client, *loginError) {
 	auth := ssh.Password(l.Password)
@@ -89,16 +144,30 @@ func dialBox(l sshLogin) (*ssh.Client, *loginError) {
 		}
 		auth = ssh.PublicKeys(signer)
 	}
+	hostKeys := boxHostKeys()
+	if len(hostKeys) == 0 {
+		return nil, &loginError{"host_key_unknown", "The host keys of this box's SSH server cannot be read, so the terminal cannot check that it talks to it."}
+	}
 	client, err := ssh.Dial("tcp", net.JoinHostPort("127.0.0.1", l.Port), &ssh.ClientConfig{
-		Timeout:         5 * time.Second,
-		User:            l.Username,
-		Auth:            []ssh.AuthMethod{auth},
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // the box itself, on 127.0.0.1
+		Timeout: 5 * time.Second,
+		User:    l.Username,
+		Auth:    []ssh.AuthMethod{auth},
+		// this box's sshd and nothing else: the handshake stops before any secret is sent
+		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
+			for _, k := range hostKeys {
+				if bytes.Equal(k.Marshal(), key.Marshal()) {
+					return nil
+				}
+			}
+			return errNotBoxHostKey
+		},
 	})
 	var netErr net.Error
 	switch {
 	case err == nil:
 		return client, nil
+	case errors.Is(err, errNotBoxHostKey):
+		return nil, &loginError{"host_key_mismatch", "The SSH server on port " + l.Port + " is not this box's own: its host key is not one of this box's."}
 	case errors.Is(err, syscall.ECONNREFUSED) || errors.As(err, &netErr) && netErr.Timeout():
 		return nil, &loginError{"port_closed", "No SSH server answers on port " + l.Port + " of this box."}
 	case strings.Contains(err.Error(), "unable to authenticate"):

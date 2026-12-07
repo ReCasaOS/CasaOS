@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +30,9 @@ type testBox struct {
 	// the user of each shell opened. The shell writes nothing: the helper's output
 	// buffer, CasaOS-Common's, is read and written without a lock (-race in CI).
 	shells chan string
+	// password attempts the box received
+	passwords atomic.Int32
+	hostKey   ssh.PublicKey
 }
 
 func newTestBox(t *testing.T) *testBox {
@@ -37,6 +41,11 @@ func newTestBox(t *testing.T) *testBox {
 	hostSigner, _ := ssh.NewSignerFromKey(hostPriv)
 	_, goodKey, _ := ed25519.GenerateKey(rand.Reader)
 	goodPub, _ := ssh.NewPublicKey(goodKey.Public())
+	box := &testBox{goodKey: goodKey, shells: make(chan string, 4), hostKey: hostSigner.PublicKey()}
+	// the core trusts this server as the box's own sshd
+	old := boxHostKeys
+	boxHostKeys = func() []ssh.PublicKey { return []ssh.PublicKey{box.hostKey} }
+	t.Cleanup(func() { boxHostKeys = old })
 	cfg := &ssh.ServerConfig{
 		PublicKeyCallback: func(c ssh.ConnMetadata, k ssh.PublicKey) (*ssh.Permissions, error) {
 			if c.User() == "ubuntu" && bytes.Equal(k.Marshal(), goodPub.Marshal()) {
@@ -45,6 +54,7 @@ func newTestBox(t *testing.T) *testBox {
 			return nil, errRefused
 		},
 		PasswordCallback: func(c ssh.ConnMetadata, p []byte) (*ssh.Permissions, error) {
+			box.passwords.Add(1)
 			if c.User() == "pwuser" && string(p) == "pw" {
 				return nil, nil
 			}
@@ -57,7 +67,7 @@ func newTestBox(t *testing.T) *testBox {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close() })
-	box := &testBox{port: strconv.Itoa(ln.Addr().(*net.TCPAddr).Port), goodKey: goodKey, shells: make(chan string, 4)}
+	box.port = strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -329,5 +339,70 @@ func TestWsSshEndsAtTheFirstFailedLogin(t *testing.T) {
 			t.Errorf("%s: WsSsh did not return", query)
 		}
 		server.Close()
+	}
+}
+
+// The terminal logs in to this box's sshd only: a server on that port without one of the
+// box's host keys is refused before any password or key signature is sent.
+func TestSshLoginChecksTheBoxHostKey(t *testing.T) {
+	box := newTestBox(t)
+	_, otherHost, _ := ed25519.GenerateKey(rand.Reader)
+	otherPub, _ := ssh.NewPublicKey(otherHost.Public())
+
+	boxHostKeys = func() []ssh.PublicKey { return []ssh.PublicKey{otherPub} }
+	for _, body := range []map[string]string{
+		{"username": "pwuser", "port": box.port, "password": "pw"},
+		{"username": "ubuntu", "port": box.port, "private_key": pemKey(t, box.goodKey, "")},
+	} {
+		code, res := postLogin(t, body)
+		if code != 400 || reasonOf(res) != "host_key_mismatch" {
+			t.Fatalf("got %d %v, want host_key_mismatch", code, res)
+		}
+	}
+	if n := box.passwords.Load(); n != 0 {
+		t.Fatalf("the server got %d password attempts", n)
+	}
+	select {
+	case u := <-box.shells:
+		t.Fatalf("a shell was opened for %q", u)
+	default:
+	}
+
+	boxHostKeys = func() []ssh.PublicKey { return nil }
+	if code, res := postLogin(t, map[string]string{"username": "pwuser", "port": box.port, "password": "pw"}); code != 400 || reasonOf(res) != "host_key_unknown" {
+		t.Fatalf("got %d %v, want host_key_unknown", code, res)
+	}
+
+	boxHostKeys = func() []ssh.PublicKey { return []ssh.PublicKey{otherPub, box.hostKey} }
+	if code, res := postLogin(t, map[string]string{"username": "pwuser", "port": box.port, "password": "pw"}); code != 200 {
+		t.Fatalf("got %d %v with the box's key in the set", code, res)
+	}
+}
+
+// A host key is read from its .pub, or from the private key when there is no .pub.
+func TestReadHostKeys(t *testing.T) {
+	dir := t.TempDir()
+	_, a, _ := ed25519.GenerateKey(rand.Reader)
+	_, b, _ := ed25519.GenerateKey(rand.Reader)
+	aPub, _ := ssh.NewPublicKey(a.Public())
+	bPub, _ := ssh.NewPublicKey(b.Public())
+	withPub := filepath.Join(dir, "ssh_host_a_key")
+	if err := os.WriteFile(withPub+".pub", ssh.MarshalAuthorizedKey(aPub), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	privOnly := filepath.Join(dir, "custom_host_key")
+	if err := os.WriteFile(privOnly, []byte(pemKey(t, b, "")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := readHostKeys([]string{withPub, privOnly, filepath.Join(dir, "missing")})
+	if len(got) != 2 || !bytes.Equal(got[0].Marshal(), aPub.Marshal()) || !bytes.Equal(got[1].Marshal(), bPub.Marshal()) {
+		t.Fatalf("read %d keys", len(got))
+	}
+}
+
+func TestSshdHostKeyPaths(t *testing.T) {
+	got := hostKeyLines("port 22\nhostkey /etc/ssh/ssh_host_rsa_key\nhostkey /srv/keys/host_ed25519\nhostkeyalgorithms x\n")
+	if strings.Join(got, ",") != "/etc/ssh/ssh_host_rsa_key,/srv/keys/host_ed25519" {
+		t.Fatalf("got %v", got)
 	}
 }
