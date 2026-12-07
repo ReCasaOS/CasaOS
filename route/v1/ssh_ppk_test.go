@@ -36,10 +36,13 @@ func fixturePub(t *testing.T, name string) ssh.PublicKey {
 }
 
 var ppkFixtures = []string{
-	"ed25519-v2", "ed25519-v2-pass", "ed25519-v3", "ed25519-v3-pass", "ed25519-v3-argon2i",
-	"rsa-v2", "rsa-v2-pass", "rsa-v3", "rsa-v3-pass",
-	"ecdsa256-v2", "ecdsa256-v2-pass", "ecdsa256-v3", "ecdsa256-v3-pass", "ecdsa384-v3-pass", "ecdsa521-v3",
+	"ed25519-v3", "ed25519-v3-pass", "ed25519-v3-argon2i",
+	"rsa-v3", "rsa-v3-pass",
+	"ecdsa256-v3", "ecdsa256-v3-pass", "ecdsa384-v3-pass", "ecdsa521-v3",
 }
+
+// version 2 files: refused, whatever they hold
+var ppkV2Fixtures = []string{"ed25519-v2", "ed25519-v2-pass", "rsa-v2", "rsa-v2-pass", "ecdsa256-v2", "ecdsa256-v2-pass"}
 
 func passFor(name string) string {
 	if strings.Contains(name, "pass") || strings.Contains(name, "argon2") {
@@ -75,9 +78,17 @@ func TestParsePPKErrors(t *testing.T) {
 	if _, err := parsePPK([]byte(readFixture(t, "rsa-v3-pass.ppk")), nil); !errors.As(err, &missing) {
 		t.Fatalf("no passphrase: %v", err)
 	}
-	for _, name := range []string{"ed25519-v2-pass", "ed25519-v3-pass"} {
+	for _, name := range []string{"ed25519-v3-pass", "rsa-v3-pass"} {
 		if _, err := parsePPK([]byte(readFixture(t, name+".ppk")), []byte("nope")); !errors.Is(err, x509.IncorrectPasswordError) {
 			t.Fatalf("%s wrong passphrase: %v", name, err)
+		}
+	}
+	// version 2, with or without its passphrase: refused before any passphrase is asked
+	for _, name := range ppkV2Fixtures {
+		for _, pass := range []string{"", ppkPass} {
+			if _, err := parsePPK([]byte(readFixture(t, name+".ppk")), []byte(pass)); !errors.Is(err, errPPKv2) {
+				t.Fatalf("%s %q: %v", name, pass, err)
+			}
 		}
 	}
 	// a passphrase given for a key that has none: the key alone is enough
@@ -98,7 +109,7 @@ func TestParsePPKErrors(t *testing.T) {
 // A tampered or cut file never panics and is never accepted.
 func TestParsePPKTamperedOrTruncated(t *testing.T) {
 	// not a v3 file with a passphrase: Argon2 at each byte is too slow
-	for _, name := range []string{"ed25519-v2", "rsa-v2-pass", "ecdsa256-v3"} {
+	for _, name := range []string{"ed25519-v3", "rsa-v3", "ecdsa256-v3", "ed25519-v2"} {
 		file := readFixture(t, name+".ppk")
 		pass := []byte(passFor(name))
 		for i := 0; i < len(file); i++ {
@@ -144,7 +155,10 @@ func TestSshLoginWithPPK(t *testing.T) {
 	}{
 		{"passphrase missing", readFixture(t, "ed25519-v3-pass.ppk"), "", "passphrase_needed"},
 		{"wrong passphrase v3", readFixture(t, "ed25519-v3-pass.ppk"), "nope", "wrong_passphrase"},
-		{"wrong passphrase v2", readFixture(t, "rsa-v2-pass.ppk"), "nope", "wrong_passphrase"},
+		{"wrong passphrase RSA", readFixture(t, "rsa-v3-pass.ppk"), "nope", "wrong_passphrase"},
+		{"version 2", readFixture(t, "ed25519-v2.ppk"), "", "ppk_v2_unsupported"},
+		{"version 2, encrypted, no passphrase", readFixture(t, "rsa-v2-pass.ppk"), "", "ppk_v2_unsupported"},
+		{"version 2, encrypted, its passphrase", readFixture(t, "ecdsa256-v2-pass.ppk"), ppkPass, "ppk_v2_unsupported"},
 		{"bad MAC", tampered, "", "key_unreadable"},
 		{"truncated", clearKey[:len(clearKey)/2], "", "key_unreadable"},
 		{"argon2d", readFixture(t, "ed25519-v3-argon2d.ppk"), ppkPass, "key_unreadable"},

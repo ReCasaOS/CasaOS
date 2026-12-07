@@ -139,6 +139,8 @@ func dialBox(l sshLogin) (*ssh.Client, *loginError) {
 		switch {
 		case errors.As(err, &missing):
 			return nil, &loginError{"passphrase_needed", "This key is protected by a passphrase."}
+		case errors.Is(err, errPPKv2):
+			return nil, &loginError{"ppk_v2_unsupported", "This PuTTY key file is in the older format (version 2), which the terminal does not take. Open it in PuTTYgen 0.75 or later (Load), check Key > Parameters for saving key files > PPK file version 3, then Save private key, and use the new file."}
 		case errors.Is(err, x509.IncorrectPasswordError):
 			return nil, &loginError{"wrong_passphrase", "The passphrase does not open this key."}
 		case err != nil:

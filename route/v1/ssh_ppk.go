@@ -9,13 +9,11 @@ import (
 	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/rsa"
-	"crypto/sha1" //nolint:gosec // PPK v2 is defined with SHA-1
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
-	"hash"
 	"math/big"
 	"strconv"
 	"strings"
@@ -28,6 +26,9 @@ const ppkPrefix = "PuTTY-User-Key-File-"
 
 var errPPKUnreadable = errors.New("ssh: not a PuTTY private key that can be read")
 
+// errPPKv2: PuTTY's older format, whose key derivation is too weak to keep; PuTTYgen saves it again as version 3
+var errPPKv2 = errors.New("ssh: PuTTY key file version 2")
+
 // the most a .ppk may ask of Argon2: the file comes from the browser
 const (
 	ppkMaxArgonMemoryKiB = 256 << 10
@@ -35,9 +36,10 @@ const (
 	ppkMaxArgonLanes     = 16
 )
 
-// parsePPK reads a PuTTY private key file, version 2 or 3, as PuTTY's manual describes it
-// (appendix "PPK file format"). Its errors are those of ssh.ParsePrivateKey, so a .ppk gets the
-// same reasons as an OpenSSH key: PassphraseMissingError, x509.IncorrectPasswordError, or another.
+// parsePPK reads a PuTTY private key file of version 3 (PuTTY 0.75 and later), as PuTTY's manual
+// describes it (appendix "PPK file format"). Its errors are those of ssh.ParsePrivateKey, so a .ppk
+// gets the same reasons as an OpenSSH key: PassphraseMissingError, x509.IncorrectPasswordError, or
+// another; a version 2 file gives errPPKv2, before any passphrase is asked.
 func parsePPK(file, passphrase []byte) (ssh.Signer, error) {
 	lines := strings.Split(strings.ReplaceAll(string(file), "\r", ""), "\n")
 	i := 0
@@ -67,11 +69,14 @@ func parsePPK(file, passphrase []byte) (ssh.Signer, error) {
 		return nil, errPPKUnreadable
 	}
 	version, alg, _ := strings.Cut(strings.TrimPrefix(lines[0], ppkPrefix), ": ")
+	if version == "2" {
+		return nil, errPPKv2
+	}
 	i = 1
 	enc, ok1 := field("Encryption")
 	comment, ok2 := field("Comment")
 	pub, ok3 := block("Public-Lines")
-	if !ok1 || !ok2 || !ok3 || (version != "2" && version != "3") || (enc != "none" && enc != "aes256-cbc") {
+	if !ok1 || !ok2 || !ok3 || version != "3" || (enc != "none" && enc != "aes256-cbc") {
 		return nil, errPPKUnreadable
 	}
 	encrypted := enc != "none"
@@ -81,42 +86,30 @@ func parsePPK(file, passphrase []byte) (ssh.Signer, error) {
 		return nil, &ssh.PassphraseMissingError{}
 	}
 
+	// not encrypted: the MAC key is empty
 	var cipherKey, iv, macKey []byte
-	var newMAC func() hash.Hash
-	if version == "2" {
-		newMAC = sha1.New
-		if encrypted {
-			a := sha1.Sum(append([]byte{0, 0, 0, 0}, passphrase...))
-			b := sha1.Sum(append([]byte{0, 0, 0, 1}, passphrase...))
-			cipherKey, iv = append(a[:], b[:12]...), make([]byte, aes.BlockSize)
+	if encrypted {
+		kdf, ok := field("Key-Derivation")
+		memory, ok1 := fieldUint(field("Argon2-Memory"))
+		passes, ok2 := fieldUint(field("Argon2-Passes"))
+		lanes, ok3 := fieldUint(field("Argon2-Parallelism"))
+		saltHex, ok4 := field("Argon2-Salt")
+		salt, err := hex.DecodeString(saltHex)
+		if !ok || !ok1 || !ok2 || !ok3 || !ok4 || err != nil ||
+			memory > ppkMaxArgonMemoryKiB || passes < 1 || passes > ppkMaxArgonPasses || lanes < 1 || lanes > ppkMaxArgonLanes {
+			return nil, errPPKUnreadable
 		}
-		m := sha1.Sum(append([]byte("putty-private-key-file-mac-key"), passphrase...))
-		macKey = m[:]
-	} else {
-		newMAC = sha256.New
-		if encrypted {
-			kdf, ok := field("Key-Derivation")
-			memory, ok1 := fieldUint(field("Argon2-Memory"))
-			passes, ok2 := fieldUint(field("Argon2-Passes"))
-			lanes, ok3 := fieldUint(field("Argon2-Parallelism"))
-			saltHex, ok4 := field("Argon2-Salt")
-			salt, err := hex.DecodeString(saltHex)
-			if !ok || !ok1 || !ok2 || !ok3 || !ok4 || err != nil ||
-				memory > ppkMaxArgonMemoryKiB || passes < 1 || passes > ppkMaxArgonPasses || lanes < 1 || lanes > ppkMaxArgonLanes {
-				return nil, errPPKUnreadable
-			}
-			var out []byte
-			switch kdf {
-			case "Argon2id":
-				out = argon2.IDKey(passphrase, salt, uint32(passes), uint32(memory), uint8(lanes), 80)
-			case "Argon2i":
-				out = argon2.Key(passphrase, salt, uint32(passes), uint32(memory), uint8(lanes), 80)
-			default:
-				// shortcut: x/crypto has no Argon2d, which puttygen uses only when asked; add it if someone needs it
-				return nil, errPPKUnreadable
-			}
-			cipherKey, iv, macKey = out[:32], out[32:48], out[48:]
+		var out []byte
+		switch kdf {
+		case "Argon2id":
+			out = argon2.IDKey(passphrase, salt, uint32(passes), uint32(memory), uint8(lanes), 80)
+		case "Argon2i":
+			out = argon2.Key(passphrase, salt, uint32(passes), uint32(memory), uint8(lanes), 80)
+		default:
+			// shortcut: x/crypto has no Argon2d, which puttygen uses only when asked; add it if someone needs it
+			return nil, errPPKUnreadable
 		}
+		cipherKey, iv, macKey = out[:32], out[32:48], out[48:]
 	}
 
 	priv, ok := block("Private-Lines")
@@ -132,7 +125,7 @@ func parsePPK(file, passphrase []byte) (ssh.Signer, error) {
 		block, _ := aes.NewCipher(cipherKey)
 		cipher.NewCBCDecrypter(block, iv).CryptBlocks(priv, priv)
 	}
-	h := hmac.New(newMAC, macKey)
+	h := hmac.New(sha256.New, macKey)
 	h.Write(ssh.Marshal(struct {
 		Alg, Enc, Comment string
 		Pub, Priv         []byte
