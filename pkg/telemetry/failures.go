@@ -24,6 +24,9 @@ const markerMax = 4096
 var (
 	releaseTag = regexp.MustCompile(`^v\d+\.\d+\.\d+$`)
 	stageWord  = regexp.MustCompile(`^[a-z0-9_]{1,24}$`)
+	// causeWord is a cause the installer names (README, "The two events of a failure"):
+	// its shape only, like a stage, so that a newer installer's word passes
+	causeWord = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
 )
 
 // readMarker reads a marker's key=value lines, the first of a key winning; ok is false when name
@@ -67,18 +70,23 @@ func matching(rule *regexp.Regexp, value string) string {
 	return unknown
 }
 
-// updateFailedProperties is what update_failed adds to the common properties, each value checked.
+// updateFailedProperties is what update_failed adds to the common properties, each value checked;
+// cause only when the marker has one (the installer names a cause where it can tell).
 func updateFailedProperties(marker map[string]string) map[string]any {
 	previous := marker["previous"]
 	if previous != "new" && previous != "upstream" {
 		previous = matching(releaseTag, previous)
 	}
-	return map[string]any{
+	properties := map[string]any{
 		"target_distribution":   matching(releaseTag, marker["target"]),
 		"previous_distribution": previous,
 		"stage":                 matching(stageWord, marker["stage"]),
 		"undo":                  oneOf(marker["undo"], "none", "put_back", "partly", "nothing_back"),
 	}
+	if cause, ok := marker["cause"]; ok {
+		properties["cause"] = matching(causeWord, cause)
+	}
+	return properties
 }
 
 // sendUpdateFailed sends update-failed, and deletes it once sent. Something there that is not a
