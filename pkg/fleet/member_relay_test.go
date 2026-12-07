@@ -284,7 +284,7 @@ func TestMemberStatusCachesNetState(t *testing.T) {
 	n.up = false // stopped after a reboot, say
 	n.mu.Unlock()
 	ms, _ := f.MemberStatus()
-	if n.states != 2 || ms.NetConnected || !strings.Contains(ms.NetError, "new code") {
+	if n.states != 2 || ms.NetConnected || !strings.Contains(ms.NetError, "new code") || !strings.HasSuffix(ms.NetError, "If this box has a public name, that gives it back, and nobody, this box included, can take it again for about four months.") {
 		t.Fatalf("states %d, status %+v", n.states, ms)
 	}
 	if len(n.calls) != 1 {
