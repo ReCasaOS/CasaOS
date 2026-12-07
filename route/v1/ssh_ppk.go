@@ -88,18 +88,20 @@ func parsePPK(file, passphrase []byte) (ssh.Signer, error) {
 
 	// the Argon2 parameters come before the private lines; the derivation runs once the whole file is read
 	var kdf, saltHex string
-	var memory, passes, lanes uint64
+	var memory, passes uint32
+	var lanes uint8
 	if encrypted {
-		var ok, ok1, ok2, ok3, ok4 bool
+		var ok, ok4 bool
 		kdf, ok = field("Key-Derivation")
-		memory, ok1 = fieldUint(field("Argon2-Memory"))
-		passes, ok2 = fieldUint(field("Argon2-Passes"))
-		lanes, ok3 = fieldUint(field("Argon2-Parallelism"))
+		m, ok1 := fieldUint(field("Argon2-Memory"))
+		p, ok2 := fieldUint(field("Argon2-Passes"))
+		l, ok3 := fieldUint(field("Argon2-Parallelism"))
 		saltHex, ok4 = field("Argon2-Salt")
 		if !ok || !ok1 || !ok2 || !ok3 || !ok4 ||
-			memory > ppkMaxArgonMemoryKiB || passes < 1 || passes > ppkMaxArgonPasses || lanes < 1 || lanes > ppkMaxArgonLanes {
+			m > ppkMaxArgonMemoryKiB || p < 1 || p > ppkMaxArgonPasses || l < 1 || l > ppkMaxArgonLanes {
 			return nil, errPPKUnreadable
 		}
+		memory, passes, lanes = uint32(m), uint32(p), uint8(l)
 	}
 	priv, ok := block("Private-Lines")
 	macHex, ok2 := field("Private-MAC")
@@ -148,14 +150,14 @@ func parsePPK(file, passphrase []byte) (ssh.Signer, error) {
 var ppkDerivations = make(chan struct{}, 1)
 
 // ppkDerive gives the 80 bytes of a version 3 file: AES key, IV, MAC key.
-func ppkDerive(kdf string, passphrase, salt []byte, passes, memory, lanes uint64) ([]byte, error) {
+func ppkDerive(kdf string, passphrase, salt []byte, passes, memory uint32, lanes uint8) ([]byte, error) {
 	ppkDerivations <- struct{}{}
 	defer func() { <-ppkDerivations }()
 	switch kdf {
 	case "Argon2id":
-		return argon2.IDKey(passphrase, salt, uint32(passes), uint32(memory), uint8(lanes), 80), nil
+		return argon2.IDKey(passphrase, salt, passes, memory, lanes, 80), nil
 	case "Argon2i":
-		return argon2.Key(passphrase, salt, uint32(passes), uint32(memory), uint8(lanes), 80), nil
+		return argon2.Key(passphrase, salt, passes, memory, lanes, 80), nil
 	}
 	// shortcut: x/crypto has no Argon2d, which puttygen uses only when asked; add it if someone needs it
 	return nil, errPPKUnreadable
