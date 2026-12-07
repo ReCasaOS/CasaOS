@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -123,6 +124,41 @@ func TestParsePPKTamperedOrTruncated(t *testing.T) {
 				t.Fatalf("%s flipped at %d gave another key", name, i)
 			}
 		}
+	}
+}
+
+// A change to a field the MAC covers is refused, also when the file is not encrypted.
+func TestParsePPKAuthenticatedFields(t *testing.T) {
+	for _, name := range []string{"ed25519-v3", "rsa-v3", "ed25519-v3-pass"} {
+		file := readFixture(t, name+".ppk")
+		changed := strings.Replace(file, "Comment: "+name, "Comment: "+name+"x", 1)
+		if changed == file {
+			t.Fatalf("%s: no comment to change", name)
+		}
+		if _, err := parsePPK([]byte(changed), []byte(passFor(name))); err == nil {
+			t.Fatalf("%s: a changed comment was accepted", name)
+		}
+	}
+}
+
+// A file cut after its Argon2 parameters is refused before any derivation.
+func TestParsePPKNoDerivationForACutFile(t *testing.T) {
+	file := readFixture(t, "ed25519-v3-pass.ppk")
+	cut := file[:strings.Index(file, "Private-Lines")]
+	ppkDerivations <- struct{}{} // a derivation would wait here
+	defer func() { <-ppkDerivations }()
+	done := make(chan error, 1)
+	go func() {
+		_, err := parsePPK([]byte(cut), []byte(ppkPass))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("accepted")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a derivation was started for a cut file")
 	}
 }
 

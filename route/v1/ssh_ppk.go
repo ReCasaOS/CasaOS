@@ -86,44 +86,39 @@ func parsePPK(file, passphrase []byte) (ssh.Signer, error) {
 		return nil, &ssh.PassphraseMissingError{}
 	}
 
-	// not encrypted: the MAC key is empty
-	var cipherKey, iv, macKey []byte
+	// the Argon2 parameters come before the private lines; the derivation runs once the whole file is read
+	var kdf, saltHex string
+	var memory, passes, lanes uint64
 	if encrypted {
-		kdf, ok := field("Key-Derivation")
-		memory, ok1 := fieldUint(field("Argon2-Memory"))
-		passes, ok2 := fieldUint(field("Argon2-Passes"))
-		lanes, ok3 := fieldUint(field("Argon2-Parallelism"))
-		saltHex, ok4 := field("Argon2-Salt")
-		salt, err := hex.DecodeString(saltHex)
-		if !ok || !ok1 || !ok2 || !ok3 || !ok4 || err != nil ||
+		var ok, ok1, ok2, ok3, ok4 bool
+		kdf, ok = field("Key-Derivation")
+		memory, ok1 = fieldUint(field("Argon2-Memory"))
+		passes, ok2 = fieldUint(field("Argon2-Passes"))
+		lanes, ok3 = fieldUint(field("Argon2-Parallelism"))
+		saltHex, ok4 = field("Argon2-Salt")
+		if !ok || !ok1 || !ok2 || !ok3 || !ok4 ||
 			memory > ppkMaxArgonMemoryKiB || passes < 1 || passes > ppkMaxArgonPasses || lanes < 1 || lanes > ppkMaxArgonLanes {
 			return nil, errPPKUnreadable
 		}
-		var out []byte
-		switch kdf {
-		case "Argon2id":
-			out = argon2.IDKey(passphrase, salt, uint32(passes), uint32(memory), uint8(lanes), 80)
-		case "Argon2i":
-			out = argon2.Key(passphrase, salt, uint32(passes), uint32(memory), uint8(lanes), 80)
-		default:
-			// shortcut: x/crypto has no Argon2d, which puttygen uses only when asked; add it if someone needs it
-			return nil, errPPKUnreadable
-		}
-		cipherKey, iv, macKey = out[:32], out[32:48], out[48:]
 	}
-
 	priv, ok := block("Private-Lines")
 	macHex, ok2 := field("Private-MAC")
 	mac, err := hex.DecodeString(macHex)
-	if !ok || !ok2 || err != nil {
+	salt, err2 := hex.DecodeString(saltHex)
+	if !ok || !ok2 || err != nil || err2 != nil || (encrypted && len(priv)%aes.BlockSize != 0) {
 		return nil, errPPKUnreadable
 	}
+
+	// not encrypted: the MAC key is empty
+	var macKey []byte
 	if encrypted {
-		if len(priv)%aes.BlockSize != 0 {
-			return nil, errPPKUnreadable
+		out, err := ppkDerive(kdf, passphrase, salt, passes, memory, lanes)
+		if err != nil {
+			return nil, err
 		}
-		block, _ := aes.NewCipher(cipherKey)
-		cipher.NewCBCDecrypter(block, iv).CryptBlocks(priv, priv)
+		block, _ := aes.NewCipher(out[:32])
+		cipher.NewCBCDecrypter(block, out[32:48]).CryptBlocks(priv, priv)
+		macKey = out[48:]
 	}
 	h := hmac.New(sha256.New, macKey)
 	h.Write(ssh.Marshal(struct {
@@ -147,6 +142,23 @@ func parsePPK(file, passphrase []byte) (ssh.Signer, error) {
 		return nil, errPPKUnreadable
 	}
 	return signer, nil
+}
+
+// one Argon2 derivation at a time for all logins: each may take up to ppkMaxArgonMemoryKiB
+var ppkDerivations = make(chan struct{}, 1)
+
+// ppkDerive gives the 80 bytes of a version 3 file: AES key, IV, MAC key.
+func ppkDerive(kdf string, passphrase, salt []byte, passes, memory, lanes uint64) ([]byte, error) {
+	ppkDerivations <- struct{}{}
+	defer func() { <-ppkDerivations }()
+	switch kdf {
+	case "Argon2id":
+		return argon2.IDKey(passphrase, salt, uint32(passes), uint32(memory), uint8(lanes), 80), nil
+	case "Argon2i":
+		return argon2.Key(passphrase, salt, uint32(passes), uint32(memory), uint8(lanes), 80), nil
+	}
+	// shortcut: x/crypto has no Argon2d, which puttygen uses only when asked; add it if someone needs it
+	return nil, errPPKUnreadable
 }
 
 func fieldUint(v string, ok bool) (uint64, bool) {
