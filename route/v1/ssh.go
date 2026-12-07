@@ -36,7 +36,7 @@ var upgrader = websocket.Upgrader{
 	HandshakeTimeout: time.Duration(time.Second * 5),
 }
 
-// sshLogin is a Terminal login: a password or a private key, for this connection only.
+// sshLogin is a Terminal login: a password or a private key (OpenSSH, PEM or PuTTY .ppk), for this connection only.
 type sshLogin struct {
 	Type       string `json:"type"`
 	Username   string `json:"username"`
@@ -124,7 +124,9 @@ func dialBox(l sshLogin) (*ssh.Client, *loginError) {
 		key := []byte(strings.ReplaceAll(strings.TrimSpace(l.PrivateKey), "\r", ""))
 		var signer ssh.Signer
 		var err error
-		if l.Passphrase == "" {
+		if bytes.HasPrefix(key, []byte(ppkPrefix)) {
+			signer, err = parsePPK(key, []byte(l.Passphrase))
+		} else if l.Passphrase == "" {
 			signer, err = ssh.ParsePrivateKey(key)
 		} else {
 			signer, err = ssh.ParsePrivateKeyWithPassphrase(key, []byte(l.Passphrase))
@@ -140,7 +142,7 @@ func dialBox(l sshLogin) (*ssh.Client, *loginError) {
 		case errors.Is(err, x509.IncorrectPasswordError):
 			return nil, &loginError{"wrong_passphrase", "The passphrase does not open this key."}
 		case err != nil:
-			return nil, &loginError{"key_unreadable", "This is not a private key in OpenSSH or PEM format, or its type is not supported."}
+			return nil, &loginError{"key_unreadable", "This is not a private key in OpenSSH, PEM or PuTTY (.ppk) format, or its type is not supported."}
 		}
 		auth = ssh.PublicKeys(signer)
 	}

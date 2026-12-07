@@ -23,7 +23,7 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// a key-only box: "ubuntu" logs in with goodKey and nothing else, "pwuser" with a password
+// a key-only box: "ubuntu" logs in with goodKey (or one of the extra keys) and nothing else, "pwuser" with a password
 type testBox struct {
 	port    string
 	goodKey ed25519.PrivateKey
@@ -35,7 +35,7 @@ type testBox struct {
 	hostKey   ssh.PublicKey
 }
 
-func newTestBox(t *testing.T) *testBox {
+func newTestBox(t *testing.T, extra ...ssh.PublicKey) *testBox {
 	t.Helper()
 	_, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
 	hostSigner, _ := ssh.NewSignerFromKey(hostPriv)
@@ -48,8 +48,13 @@ func newTestBox(t *testing.T) *testBox {
 	t.Cleanup(func() { boxHostKeys = old })
 	cfg := &ssh.ServerConfig{
 		PublicKeyCallback: func(c ssh.ConnMetadata, k ssh.PublicKey) (*ssh.Permissions, error) {
-			if c.User() == "ubuntu" && bytes.Equal(k.Marshal(), goodPub.Marshal()) {
-				return nil, nil
+			if c.User() != "ubuntu" {
+				return nil, errRefused
+			}
+			for _, ok := range append([]ssh.PublicKey{goodPub}, extra...) {
+				if bytes.Equal(k.Marshal(), ok.Marshal()) {
+					return nil, nil
+				}
 			}
 			return nil, errRefused
 		},
