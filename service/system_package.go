@@ -399,7 +399,6 @@ func (u *systemPackageUpdater) statusLocked(support systemPackageSupport) System
 	status.ExitCode = parsed.exitCode
 	status.StartedAt = parsed.startedAt
 	status.CompletedAt = parsed.completedAt
-	status.RebootRequired = status.RebootRequired || parsed.rebootRequired
 
 	if parsed.state == systemPackageUpdateStateIdle && parsed.startedAt != nil {
 		if u.isRunning() {
@@ -447,6 +446,7 @@ func (u *systemPackageUpdater) isWithinResultGrace(logPath string) bool {
 	return age >= -systemPackageResultGracePeriod && age <= systemPackageResultGracePeriod
 }
 
+// rebootRequired is read live, never from the update log: /run is emptied by a reboot, the log is not (#272).
 func (u *systemPackageUpdater) rebootRequired() bool {
 	_, err := u.stat("/var/run/reboot-required")
 	return err == nil
@@ -534,12 +534,11 @@ func systemPackageUpdateCommand(aptPath, logPath string, names []string, protect
 }
 
 type parsedSystemPackageUpdateLog struct {
-	state          string
-	err            string
-	exitCode       *int
-	startedAt      *time.Time
-	completedAt    *time.Time
-	rebootRequired bool
+	state       string
+	err         string
+	exitCode    *int
+	startedAt   *time.Time
+	completedAt *time.Time
 }
 
 func parseSystemPackageUpdateLog(log string) parsedSystemPackageUpdateLog {
@@ -558,8 +557,6 @@ func parseSystemPackageUpdateLog(log string) parsedSystemPackageUpdateLog {
 			if len(fields) > 1 {
 				parsed.startedAt = parseSystemPackageTimestamp(fields[1])
 			}
-		case "CASAOS_PACKAGE_UPDATE_REBOOT_REQUIRED":
-			parsed.rebootRequired = true
 		case "CASAOS_PACKAGE_UPDATE_SUCCESS":
 			parsed.state = systemPackageUpdateStateSuccess
 			if len(fields) > 1 {
