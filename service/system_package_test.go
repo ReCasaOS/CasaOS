@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -114,7 +115,7 @@ CASAOS_PACKAGE_UPDATE_REBOOT_REQUIRED
 CASAOS_PACKAGE_UPDATE_SUCCESS 2026-08-13T01:05:06Z
 `
 	parsed := parseSystemPackageUpdateLog(log)
-	if parsed.state != systemPackageUpdateStateSuccess || !parsed.rebootRequired {
+	if parsed.state != systemPackageUpdateStateSuccess {
 		t.Fatalf("parsed success log = %#v", parsed)
 	}
 	if parsed.startedAt == nil || parsed.completedAt == nil {
@@ -280,6 +281,26 @@ func TestSystemPackageUpdaterStatusParsesCompletionAndReboot(t *testing.T) {
 	status := updater.status()
 	if status.State != systemPackageUpdateStateSuccess || !status.RebootRequired || status.StartedAt == nil || status.CompletedAt == nil {
 		t.Fatalf("status() = %#v", status)
+	}
+}
+
+// #272: the log outlives a reboot, /var/run/reboot-required does not; the notice follows the file.
+func TestSystemPackageUpdaterStatusForgetsRebootAfterRestart(t *testing.T) {
+	updater := newTestSystemPackageUpdater(t)
+	log := "CASAOS_PACKAGE_UPDATE_STARTED 2026-08-13T01:02:03Z\nCASAOS_PACKAGE_UPDATE_REBOOT_REQUIRED\nCASAOS_PACKAGE_UPDATE_SUCCESS 2026-08-13T01:05:06Z\n"
+	if err := os.WriteFile(updater.logPath(), []byte(log), 0o644); err != nil {
+		t.Fatalf("write package update log: %v", err)
+	}
+	updater.stat = func(path string) (os.FileInfo, error) {
+		if path == "/var/run/reboot-required" {
+			return nil, fs.ErrNotExist
+		}
+		return os.Stat(path)
+	}
+
+	status := updater.status()
+	if status.State != systemPackageUpdateStateSuccess || status.RebootRequired {
+		t.Fatalf("status() after a reboot = %#v, want success without reboot_required", status)
 	}
 }
 
