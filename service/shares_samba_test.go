@@ -360,3 +360,48 @@ func TestValidateNewSharePathComparesWithTheSystemDisk(t *testing.T) {
 		t.Errorf("a disk mounted on /mnt itself should be accepted")
 	}
 }
+
+// #283: one protected share must not turn the guest mapping to "never" while a
+// guest share is left, or every guest share refuses its clients at login.
+func TestRefusesGuestsOnlyWithoutAGuestShare(t *testing.T) {
+	guest := model2.SharesDBModel{Path: "/DATA/Public"}
+	protected := model2.SharesDBModel{Path: "/DATA/Backup", Username: "alice"}
+
+	for _, c := range []struct {
+		name   string
+		shares []model2.SharesDBModel
+		want   bool
+	}{
+		{"none", nil, false},
+		{"guest only", []model2.SharesDBModel{guest}, false},
+		{"protected only", []model2.SharesDBModel{protected}, true},
+		{"mixed", []model2.SharesDBModel{guest, protected}, false},
+	} {
+		if got := refusesGuests(c.shares); got != c.want {
+			t.Errorf("%s: refusesGuests = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// #283: the guest mapping line of the smb.conf template, both ways, and the
+// rest of the file untouched.
+func TestWithGuestMapping(t *testing.T) {
+	conf := "[global]\n   multicast dns register = yes\n   map to guest = never\n   include=/etc/samba/smb.casa.conf"
+	open := strings.Replace(conf, "map to guest = never", "map to guest = bad user", 1)
+
+	if got := withGuestMapping(conf, false); got != open {
+		t.Errorf("guest share left: got\n%s\nwant\n%s", got, open)
+	}
+	if got := withGuestMapping(open, true); got != conf {
+		t.Errorf("every share protected: got\n%s\nwant\n%s", got, conf)
+	}
+	if got := withGuestMapping(open, false); got != open {
+		t.Errorf("already bad user: got\n%s", got)
+	}
+
+	other := "[global]\n   comment = map to guest = never\n   map to guest = never\n"
+	want := "[global]\n   comment = map to guest = never\n   map to guest = bad user\n"
+	if got := withGuestMapping(other, false); got != want {
+		t.Errorf("the words inside another value changed: got\n%s", got)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -202,24 +203,43 @@ func ValidateTimeMachineSupport() error {
 	return nil
 }
 
-// syncGuestMapping keeps the global guest mapping in step with whether any share
-// is actually protected.
+// refusesGuests says whether the global guest mapping can be "never": only when
+// some share is protected and none is a guest share.
 //
-// With a protected share present the setting has to be "never": under
-// "bad user" a client whose credentials are refused is silently remapped to the
-// guest account and receives ACCESS_DENIED instead of being asked for a
-// password, so a protected share looks broken rather than protected.
+// Under "never" a client that sends a user name Samba does not know, as macOS,
+// Time Machine, Windows and smbclient do for a guest share, is refused at login, before
+// any share is looked at: every guest share stops working. Under "bad user"
+// that client falls back to the guest account, and a protected share still
+// refuses it ("guest ok = No" with "valid users"), so the two kinds of share
+// work side by side.
 //
-// With no protected share it has to go back to "bad user". Windows sends the
-// logged-in account name whether or not the share wants one, and under "never"
-// that unknown name is refused outright instead of falling back to guest, which
-// would break the plain guest shares people have always used.
+// With no guest share left, "never" is what makes a client whose user name is
+// unknown get asked for a password on a protected share, instead of being let
+// in as guest and then refused it.
+func refusesGuests(shares []model2.SharesDBModel) bool {
+	protected, guest := false, false
+
+	for _, share := range shares {
+		if share.Username == "" {
+			guest = true
+		} else {
+			protected = true
+		}
+	}
+
+	return protected && !guest
+}
+
+// syncGuestMapping sets the global guest mapping to "never" when refuseGuests
+// is true, otherwise back to "bad user" (see refusesGuests).
 //
 // Only that one line is rewritten, on an smb.conf CasaOS has already written.
 // InitSambaConfig returns early on such hosts, so this is the only route by
 // which the setting can reach an existing installation, and regenerating the
 // whole file would discard the hand edits the upstream issue thread is full of.
-func syncGuestMapping(hasProtectedShare bool) (bool, error) {
+// SyncGuestMapping runs this at every start, so a host left on "never" with
+// guest shares is put back on "bad user" by an update alone.
+func syncGuestMapping(refuseGuests bool) (bool, error) {
 	// external: the host's smb.conf, the host's guest mapping
 	if SambaMainConfigExternal() {
 		return false, nil
@@ -230,17 +250,28 @@ func syncGuestMapping(hasProtectedShare bool) (bool, error) {
 		return false, err
 	}
 
-	from, to := "map to guest = never", "map to guest = bad user"
-	if hasProtectedShare {
-		from, to = to, from
-	}
-
-	updated := strings.ReplaceAll(string(content), from, to)
+	updated := withGuestMapping(string(content), refuseGuests)
 	if updated == string(content) {
 		return false, nil
 	}
 
 	return true, os.WriteFile(sambaConfigFile, []byte(updated), 0o644)
+}
+
+var (
+	guestMappingNever   = regexp.MustCompile(`(?m)^([ \t]*)map to guest = never([ \t]*)$`)
+	guestMappingBadUser = regexp.MustCompile(`(?m)^([ \t]*)map to guest = bad user([ \t]*)$`)
+)
+
+// withGuestMapping rewrites the guest mapping line CasaOS' smb.conf template
+// writes, as a whole line only: the same words inside another setting's value
+// are left alone.
+func withGuestMapping(conf string, refuseGuests bool) string {
+	if refuseGuests {
+		return guestMappingBadUser.ReplaceAllString(conf, "${1}map to guest = never${2}")
+	}
+
+	return guestMappingNever.ReplaceAllString(conf, "${1}map to guest = bad user${2}")
 }
 
 // shareKeptOwner says whether a protected share's folder belongs to somebody

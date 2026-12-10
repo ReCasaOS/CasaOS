@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A protected share no longer shuts the guest shares.** Creating a share protected by an account set Samba's global `map to guest = never`, so a client that sends a user name the box does not know (macOS, Time Machine, `smbclient`) was refused at login on every guest share (CasaOS#283). `never` is now set only when every share is protected; with a guest share left it stays `bad user`, and the protected share still refuses the guest account (`guest ok = No`, `valid users`). At every start the core now puts that one line back in step with the shares (smbd restarts only if it changed), so a box left on `never` is fixed by the update.
+  - with both kinds of share, a client that offers an unknown user name to the protected share is refused it (access denied) rather than asked for a password: it has to connect with the share account's name
+
 - **`GET /v1/sys/proxy` no longer sends the internal secret.** The "add a link" panel asks it whether an address answers. It fetched the address with CasaOS-Common's HTTP helpers, which add the internal secret to any request aimed at loopback, and relayed the whole response: a signed-in account could read a service's private routes as the box itself (`/v1/sys/proxy?url=http://127.0.0.1:<port>/…`).
   - it now sends a plain request, accepts `http` and `https` addresses only (400 otherwise), and gives back only the status the address answered with, not its body
 

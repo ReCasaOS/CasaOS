@@ -36,6 +36,7 @@ type SharesService interface {
 	UpdateShare(id string, owner string, members []model2.ShareMember, timeMachine bool) error
 	DeleteShare(id string) error
 	UpdateConfigFile() error
+	SyncGuestMapping() error
 	InitSambaConfig()
 	DeleteShareByPath(path string) error
 	MergeDuplicateShares() error
@@ -166,6 +167,29 @@ func (s *sharesStruct) UpdateConfigFile() error {
 	return s.updateConfigFile()
 }
 
+// SyncGuestMapping puts smb.conf's guest mapping line in step with the shares,
+// and restarts smbd only if the line changed. The share sections are left as
+// they are: rewritten at start, a protected share whose disk is not mounted
+// yet would lose the owner its folder keeps (shareKeptOwner).
+func (s *sharesStruct) SyncGuestMapping() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	shares := []model2.SharesDBModel{}
+	s.db.Find(&shares)
+
+	if len(shares) == 0 {
+		return nil
+	}
+
+	changed, err := syncGuestMapping(refusesGuests(shares))
+	if err != nil || !changed {
+		return err
+	}
+
+	return s.restartSMBD()
+}
+
 func (s *sharesStruct) updateConfigFile() error {
 	shares := []model2.SharesDBModel{}
 	s.db.Find(&shares)
@@ -179,7 +203,6 @@ func (s *sharesStruct) updateConfigFile() error {
 // (refreshSamba).
 func (s *sharesStruct) applyConfig(shares []model2.SharesDBModel, mainChanged bool) error {
 	configStr := ""
-	hasProtectedShare := false
 
 	if err := checkExternalMainConfig(); err != nil {
 		return err
@@ -187,13 +210,9 @@ func (s *sharesStruct) applyConfig(shares []model2.SharesDBModel, mainChanged bo
 
 	for _, share := range shares {
 		configStr += sambaSection(share)
-
-		if share.Username != "" {
-			hasProtectedShare = true
-		}
 	}
 
-	if mappingChanged, err := syncGuestMapping(hasProtectedShare); err != nil {
+	if mappingChanged, err := syncGuestMapping(refusesGuests(shares)); err != nil {
 		logger.Error("failed to update the samba guest mapping", zap.Error(err))
 	} else if mappingChanged {
 		mainChanged = true

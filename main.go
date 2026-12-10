@@ -171,6 +171,11 @@ func main() {
 		if err := service.MyService.Shares().UpdateConfigFile(); err != nil {
 			logger.Error("the share configuration could not be regenerated", zap.Error(err))
 		}
+	} else if err := service.MyService.Shares().SyncGuestMapping(); err != nil {
+		// smb.conf of CasaOS': only its guest mapping line is put back in step, so
+		// a host an earlier release left on "never" next to guest shares
+		// (CasaOS#283) is fixed by the update alone
+		logger.Error("the samba guest mapping could not be put back in step", zap.Error(err))
 	}
 
 	// The installer's --no-telemetry leaves a marker: fold it into
