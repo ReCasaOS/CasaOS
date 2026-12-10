@@ -36,10 +36,12 @@ const (
 
 	DomainsFile = "domains.json"
 
-	maxDomains   = 100
-	domainsTick  = 15 * time.Minute
-	retryFloor   = 15 * time.Minute // Let's Encrypt takes 5 failed validations of a name an hour: never sooner than this
-	checkTimeout = 10 * time.Second
+	maxDomains  = 100
+	domainsTick = 15 * time.Minute
+	// an empty list of apps that lasts this long is the last app removed, not AppManagement loading at boot
+	appsGoneAfter = 5 * time.Minute
+	retryFloor    = 15 * time.Minute // Let's Encrypt takes 5 failed validations of a name an hour: never sooner than this
+	checkTimeout  = 10 * time.Second
 )
 
 var (
@@ -115,9 +117,10 @@ type Domains struct {
 	opMu   sync.Mutex // one change at a time, across its calls to the Gateway and its save
 	pushed bool       // the Gateway has the list of this run: a pass pushes it until then
 
-	mu   sync.Mutex // work
-	work map[string]*domainWork
-	wake chan struct{}
+	mu         sync.Mutex // work, emptySince
+	work       map[string]*domainWork
+	emptySince time.Time // since when AppManagement lists no app at all; zero: it lists some
+	wake       chan struct{}
 }
 
 // domainWork is where a domain's certificate stands in this run; the loop's, read by View under mu.
@@ -160,7 +163,7 @@ func (d *Domains) certPath(host string, imported bool) string {
 	if imported {
 		ext = ".imported.pem"
 	}
-	return filepath.Join(d.Root, "var/lib/casaos/tls/domains", host+ext)
+	return filepath.Join(d.Root, "var/lib/casaos/tls/domains", filepath.Base(host)+ext) // a checked name: Base changes nothing
 }
 
 // read is domains.json; none is no domain. A file that does not read is an error, and changes nothing anywhere.
@@ -195,6 +198,18 @@ func (d *Domains) change(ctx context.Context, f func(*DomainsState) error) error
 	if err := d.Gateway.SetDomains(ctx, gatewayDomains(st)); err != nil {
 		return err
 	}
+	if err := d.save(st); err != nil {
+		// the Gateway took a list that is not saved: the next pass gives it the saved one again
+		d.pushed = false
+		d.Wake()
+		return err
+	}
+	d.pushed = true
+	d.Wake()
+	return nil
+}
+
+func (d *Domains) save(st DomainsState) error {
 	data, err := json.Marshal(st)
 	if err != nil {
 		return err
@@ -202,12 +217,7 @@ func (d *Domains) change(ctx context.Context, f func(*DomainsState) error) error
 	if err := os.MkdirAll(filepath.Dir(d.path()), 0o700); err != nil {
 		return err
 	}
-	if err := file.WriteFileAtomic(d.path(), data); err != nil {
-		return err
-	}
-	d.pushed = true
-	d.Wake()
-	return nil
+	return file.WriteFileAtomic(d.path(), data)
 }
 
 // pushOnce has the Gateway take the domains once a run: it keeps them over its own restarts, and every change
@@ -350,11 +360,7 @@ func (d *Domains) Remove(ctx context.Context, host string) error {
 	d.mu.Lock()
 	delete(d.work, host)
 	d.mu.Unlock()
-	for _, imported := range []bool{false, true} {
-		if err := os.Remove(d.certPath(host, imported)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			d.log("domains: cannot remove a certificate", err) // the next pass sweeps it
-		}
-	}
+	d.sweep() // against the list as it is then: the same name added again keeps its certificates
 	return nil
 }
 
@@ -458,12 +464,17 @@ func domainTarget(ctx context.Context, a Installed, port string) (string, error)
 	return "http://127.0.0.1:" + port, nil
 }
 
-// answersTLS reports a TLS handshake on 127.0.0.1:port.
+// answersTLS reports a TLS server on 127.0.0.1:port: one that shows a certificate, trusted or not (an app's is
+// mostly its own); nothing is sent.
 func answersTLS(ctx context.Context, port string) bool {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	d := tls.Dialer{Config: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // probe only, no data is sent
+	d := tls.Dialer{Config: &tls.Config{ServerName: "localhost"}}
 	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", port))
+	var shown *tls.CertificateVerificationError
+	if errors.As(err, &shown) {
+		return true
+	}
 	if err != nil {
 		return false
 	}
@@ -560,12 +571,12 @@ func (d *Domains) pass(ctx context.Context) error {
 	if err := d.pushOnce(ctx); err != nil {
 		return err
 	}
+	d.sweep() // also once the last domain is gone: a request under way as it went may have left its files
 	if len(st.Domains) == 0 {
 		return nil
 	}
 
 	d.followApps(ctx, st)
-	d.sweep(st)
 
 	for _, e := range st.Domains {
 		if e.Cert == CertLetsEncrypt {
@@ -576,13 +587,28 @@ func (d *Domains) pass(ctx context.Context) error {
 }
 
 // followApps moves each domain to its app's port when the app changed it, and to nowhere when the app is gone.
-// AppManagement lists no app while it loads at boot: nothing moves then.
+// AppManagement lists no app while it loads at boot: an empty list counts once it has lasted appsGoneAfter, as
+// when the last app was removed.
 func (d *Domains) followApps(ctx context.Context, st DomainsState) {
 	apps, err := d.Apps.List(ctx)
-	if err != nil || len(apps) == 0 {
+	if err != nil {
 		return
 	}
-	targets := map[string]string{}
+	d.mu.Lock()
+	since := d.emptySince
+	switch {
+	case len(apps) > 0:
+		d.emptySince = time.Time{}
+	case since.IsZero():
+		d.emptySince = d.now()
+	}
+	d.mu.Unlock()
+	if len(apps) == 0 && (since.IsZero() || d.now().Sub(since) < appsGoneAfter) {
+		return
+	}
+
+	type move struct{ app, port, to string }
+	targets := map[string]move{}
 	for _, e := range st.Domains {
 		reason, to := "", ""
 		if i := slices.IndexFunc(apps, func(a Installed) bool { return a.Name == e.App }); i < 0 {
@@ -592,7 +618,7 @@ func (d *Domains) followApps(ctx context.Context, st DomainsState) {
 		}
 		d.setWork(e.Host, func(w *domainWork) { w.appErr = reason })
 		if to != e.Target {
-			targets[e.Host] = to
+			targets[e.Host] = move{e.App, e.Port, to}
 		}
 	}
 	if len(targets) == 0 {
@@ -600,8 +626,9 @@ func (d *Domains) followApps(ctx context.Context, st DomainsState) {
 	}
 	if err := d.change(ctx, func(st *DomainsState) error {
 		for i, e := range st.Domains {
-			if to, ok := targets[e.Host]; ok {
-				st.Domains[i].Target = to
+			// a domain the owner pointed elsewhere since the list was read keeps what they chose
+			if m, ok := targets[e.Host]; ok && m.app == e.App && m.port == e.Port {
+				st.Domains[i].Target = m.to
 			}
 		}
 		return nil
@@ -610,8 +637,15 @@ func (d *Domains) followApps(ctx context.Context, st DomainsState) {
 	}
 }
 
-// sweep removes the certificates of domains no longer set (one being issued as its domain was removed).
-func (d *Domains) sweep(st DomainsState) {
+// sweep removes the certificates of domains no longer set (one being issued as its domain was removed). It reads
+// the list under the lock of the changes: a domain added and imported meanwhile keeps its files.
+func (d *Domains) sweep() {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+	st, err := d.read()
+	if err != nil {
+		return
+	}
 	dir := filepath.Dir(d.certPath("x", false))
 	entries, _ := os.ReadDir(dir)
 	for _, f := range entries {
@@ -642,8 +676,7 @@ func (d *Domains) setWork(host string, f func(*domainWork)) {
 // precheck finds nothing in the way; after it refused, again in an hour, then two, up to a day.
 func (d *Domains) renew(ctx context.Context, host string) {
 	// the pass read the list before an earlier domain's request: one removed or imported since asks nothing
-	st, err := d.read()
-	if i := index(&st, host); err != nil || i < 0 || st.Domains[i].Cert != CertLetsEncrypt {
+	if !d.wantsLetsEncrypt(host) {
 		return
 	}
 
@@ -666,10 +699,13 @@ func (d *Domains) renew(ctx context.Context, host string) {
 		d.setWork(host, func(w *domainWork) { w.checkErr = err.Error() })
 		return
 	}
+	if !d.wantsLetsEncrypt(host) { // removed or imported while it was checked
+		return
+	}
 	d.setWork(host, func(w *domainWork) { w.checkErr, w.last = "", now })
 
 	actx, cancel := context.WithTimeout(ctx, attemptTimeout)
-	err = a.ObtainName(actx, host)
+	err := a.ObtainName(actx, host)
 	cancel()
 	d.setWork(host, func(w *domainWork) {
 		switch {
@@ -679,6 +715,13 @@ func (d *Domains) renew(ctx context.Context, host string) {
 			w.next, w.delay = d.now().Add(w.delay), min(w.delay*2, retryMax)
 		}
 	})
+}
+
+// wantsLetsEncrypt reports that host is set, with a certificate from Let's Encrypt.
+func (d *Domains) wantsLetsEncrypt(host string) bool {
+	st, err := d.read()
+	i := index(&st, host)
+	return err == nil && i >= 0 && st.Domains[i].Cert == CertLetsEncrypt
 }
 
 // precheck says why Let's Encrypt cannot validate host now, without asking it: no attempt is spent on a domain
@@ -711,6 +754,8 @@ func (d *Domains) precheck(ctx context.Context, host string) error {
 		}
 	}
 
+	// an address of this box's own, even a local one, goes on to the probe: with split-horizon DNS the box finds its
+	// LAN address where Let's Encrypt finds the public one
 	if !toBox {
 		if allLocal {
 			return fmt.Errorf("%s points to %s, a local address: Let's Encrypt needs this box's public address", host, ips[0])

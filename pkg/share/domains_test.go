@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -28,6 +29,7 @@ type fakeDomainGateway struct {
 	calls      []string
 	status     int
 	message    string
+	onPush     func() // run as a list is pushed, before it is taken; nil: nothing
 }
 
 func (g *fakeDomainGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -45,6 +47,9 @@ func (g *fakeDomainGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]string{"message": g.message})
 			g.status = 0
 			return
+		}
+		if g.onPush != nil {
+			g.onPush()
 		}
 		var c GatewayDomains
 		json.Unmarshal(body, &c)
@@ -571,5 +576,139 @@ func TestDomainsPushOnceARunAndAfterAFailure(t *testing.T) {
 	d2.pass(ctx)
 	if n := f.gw.pushed() - before; n != 1 {
 		t.Fatalf("pushed %d times in a run with no change", n)
+	}
+}
+
+func TestAListTheBoxCannotSaveIsPushedBackToTheGateway(t *testing.T) {
+	ctx := context.Background()
+	f := newDomainsFixture(t)
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	// the Gateway takes the next list, then the disk refuses it: a folder stands where domains.json goes
+	path := f.d.path()
+	f.gw.onPush = func() {
+		f.gw.onPush = nil
+		os.Rename(path, path+".kept")
+		os.MkdirAll(filepath.Join(path, "busy"), 0o700)
+	}
+	if err := f.d.SetDashboardPublic(ctx, true, true); err == nil {
+		t.Fatal("a change that was not saved said it was")
+	}
+	os.RemoveAll(path)
+	os.Rename(path+".kept", path)
+
+	if err := f.d.pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if f.gw.last(t).DashboardPublic {
+		t.Fatal("the Gateway keeps the list that was not saved")
+	}
+}
+
+func TestCertificatesLeftByADomainGoneAreSweptOnceNoneIsLeft(t *testing.T) {
+	ctx := context.Background()
+	f := newDomainsFixture(t)
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.Remove(ctx, "app.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	// a request under way as the domain went lands its files after
+	late := f.d.certPath("app.example.com", false)
+	os.MkdirAll(filepath.Dir(late), 0o700)
+	if err := os.WriteFile(late, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(late); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the files of a domain gone are kept: %v", err)
+	}
+}
+
+func TestADomainImportedWhileItIsCheckedAsksNothing(t *testing.T) {
+	ctx := context.Background()
+	f := newDomainsFixture(t)
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	lookup := f.d.LookupIP
+	f.d.LookupIP = func(ctx context.Context, host string) ([]net.IP, error) {
+		if err := f.d.Import(ctx, host, "CERT", "KEY"); err != nil {
+			t.Error(err)
+		}
+		return lookup(ctx, host)
+	}
+	f.d.renew(ctx, "app.example.com")
+	if strings.Contains(f.log.joined(), "Order:") {
+		t.Fatalf("Let's Encrypt was asked for a domain imported meanwhile: %s", f.log.joined())
+	}
+}
+
+func TestAPortMoveKeepsOffADomainPointedElsewhereMeanwhile(t *testing.T) {
+	ctx := context.Background()
+	f := newDomainsFixture(t)
+	f.ca.SetFail("Order", errors.New("not now"))
+	f.compose.set("other", "9000", "http")
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.compose.set("jellyfin", "8097", "http") // a move to follow
+	var edited atomic.Bool                    // the Edit asks AppManagement too
+	f.compose.onList = func() {
+		if edited.CompareAndSwap(false, true) {
+			if err := f.d.Edit(ctx, "app.example.com", "other", ""); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	f.d.pass(ctx)
+	if got := f.gw.last(t).Domains[0].Target; got != "http://127.0.0.1:9000" {
+		t.Fatalf("the domain points at %s, not at the app the owner chose", got)
+	}
+}
+
+func TestADomainWhoseLastAppIsGoneSaysSo(t *testing.T) {
+	ctx := context.Background()
+	f := newDomainsFixture(t)
+	f.ca.SetFail("Order", errors.New("not now"))
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.compose.remove("jellyfin")
+
+	// AppManagement loading at boot lists nothing for a moment: nothing moves
+	f.d.pass(ctx)
+	if got := f.gw.last(t).Domains[0].Target; got != "http://127.0.0.1:8096" {
+		t.Fatalf("an empty list moved the domain at once: %q", got)
+	}
+	f.advance(appsGoneAfter)
+	f.d.pass(ctx)
+	if got := f.gw.last(t).Domains[0].Target; got != "" {
+		t.Fatalf("a domain of an app gone still points at %s", got)
+	}
+	if dv := f.view(t, "app.example.com"); dv.Error != "the app jellyfin is not installed" {
+		t.Fatalf("the page says %q", dv.Error)
+	}
+}
+
+func TestAnAppIsToldHTTPSByTheCertificateItShows(t *testing.T) {
+	ctx := context.Background()
+	portOf := func(s *httptest.Server) string {
+		_, port, _ := net.SplitHostPort(s.Listener.Addr().String())
+		return port
+	}
+	own := httptest.NewTLSServer(http.NotFoundHandler()) // its own certificate, as most apps have
+	t.Cleanup(own.Close)
+	plain := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(plain.Close)
+	if !answersTLS(ctx, portOf(own)) {
+		t.Fatal("an app over HTTPS with its own certificate was taken for plain HTTP")
+	}
+	if answersTLS(ctx, portOf(plain)) {
+		t.Fatal("an app over plain HTTP was taken for HTTPS")
 	}
 }

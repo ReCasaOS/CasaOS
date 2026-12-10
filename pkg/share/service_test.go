@@ -168,14 +168,18 @@ func (m *fakeManagement) seen() []sent {
 
 // fakeCompose is AppManagement's list of installed apps.
 type fakeCompose struct {
-	mu    sync.Mutex
-	apps  map[string]Installed
-	lists int // how many times it was asked
+	mu     sync.Mutex
+	apps   map[string]Installed
+	lists  int    // how many times it was asked
+	onList func() // run as it is asked, before it answers; nil: nothing
 }
 
 func (c *fakeCompose) asked() int { c.mu.Lock(); defer c.mu.Unlock(); return c.lists }
 
 func (c *fakeCompose) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if c.onList != nil {
+		c.onList() // set before the test runs: what the owner does while AppManagement answers
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lists++
