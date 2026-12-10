@@ -49,8 +49,13 @@ func (d diskHealth) String() string {
 // known is what a serial's previous looks left.
 type known struct {
 	Readable bool             `json:"readable"`
+	Misses   int              `json:"misses,omitempty"` // looks in a row that could not read it
 	Counts   map[string]int64 `json:"counts,omitempty"`
 }
+
+// unreadableAfter: one look that cannot read a disk is a disk spinning up or a busy USB bridge
+// that let smartctl's 6 s go by; two in a row are told.
+const unreadableAfter = 2
 
 // counters are the counts that only go up as a disk wears out, by their name in disk-health.json,
 // and how a message says them.
@@ -81,6 +86,11 @@ func (h *Hub) watchHealth(ctx context.Context) {
 // pollHealth asks LocalStorage for its disks' health and raises or resolves what it shows.
 // LocalStorage unreachable, or too old to answer: nothing is said, nothing is kept.
 func (h *Hub) pollHealth(ctx context.Context) {
+	// nobody to tell: no disk is read for nothing (the counts kept still compare once someone listens)
+	c := h.load()
+	if len(c.Channels) == 0 || !c.Categories[Disks] {
+		return
+	}
 	runtimePath := h.RuntimePath()
 	address, err := localStorage(ctx, runtimePath)
 	if err != nil {
@@ -93,7 +103,6 @@ func (h *Hub) pollHealth(ctx context.Context) {
 	if getWithin(ctx, address+"/v1/disks/health", runtimePath, &model.Result{Data: &disks}) != nil {
 		return
 	}
-	c := h.load()
 	before := h.loadHealth()
 	raise, resolve, after := healthAlerts(before, disks, c.DiskTempHDD, c.DiskTempSSD)
 	if err := h.saveHealth(after); err != nil {
@@ -109,15 +118,19 @@ func (h *Hub) pollHealth(ctx context.Context) {
 
 // healthAlerts is what one look shows, given what the previous ones left (by serial), and what the
 // next one compares with. A disk without a serial is not followed: nothing would tell it apart
-// after a reboot.
+// after a reboot; nor are disks that share one, as some cheap USB enclosures do.
 func healthAlerts(before map[string]known, disks []diskHealth, tempHDD, tempSSD int) (raise, resolve []alert, after map[string]known) {
 	after = make(map[string]known, len(before))
 	for serial, k := range before {
 		after[serial] = k // a disk absent from this look keeps what it had
 	}
 	sort.Slice(disks, func(i, j int) bool { return disks[i].Serial < disks[j].Serial })
+	serials := map[string]int{}
 	for _, d := range disks {
-		if d.Serial == "" {
+		serials[d.Serial]++
+	}
+	for _, d := range disks {
+		if d.Serial == "" || serials[d.Serial] > 1 {
 			continue
 		}
 		k := after[d.Serial]
@@ -143,12 +156,15 @@ func healthAlerts(before map[string]known, disks []diskHealth, tempHDD, tempSSD 
 		unreadable := "disk:" + d.Serial + ":unreadable"
 		switch d.State {
 		case "ok", "failed":
-			k.Readable = true
+			k.Readable, k.Misses = true, 0
 			resolve = append(resolve, alert{key: unreadable, category: Disks, sentence: "Resolved: the SMART of disk " + d.String() + " can be read again."})
 		case "unreadable":
-			if k.Readable {
+			k.Misses++
+			if k.Readable && k.Misses >= unreadableAfter {
 				raise = append(raise, alert{key: unreadable, category: Disks, sentence: "The SMART of disk " + d.String() + " can no longer be read: check its cable, its enclosure or its power."})
 			}
+		default: // asleep or no SMART: it answered
+			k.Misses = 0
 		}
 
 		for _, c := range counters {

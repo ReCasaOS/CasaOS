@@ -26,11 +26,13 @@ func TestWhatTheDisksHealthShows(t *testing.T) {
 	before := map[string]known{
 		"WD-1": {Readable: true, Counts: map[string]int64{"reallocated": 3, "pending": 1, "uncorrectable": 0}},
 		"N1":   {Readable: true, Counts: map[string]int64{"media_errors": 2}},
-		"U1":   {Readable: true},
+		"U1":   {Readable: true, Misses: 1},
 		"GONE": {Readable: true, Counts: map[string]int64{"reallocated": 1}},
 	}
+	// two enclosures that give the same serial: neither is followed
+	twins := []diskHealth{{Name: "sdx", Serial: "TWIN", Temperature: 99, State: "ok"}, {Name: "sdy", Serial: "TWIN", Temperature: 30, State: "ok"}}
 
-	raise, resolve, after := healthAlerts(before, []diskHealth{usb, nvme, hdd, {Name: "sdz", State: "ok", Temperature: 99}}, 50, 70)
+	raise, resolve, after := healthAlerts(before, append([]diskHealth{usb, nvme, hdd, {Name: "sdz", State: "ok", Temperature: 99}}, twins...), 50, 70)
 
 	if got, want := sentences(raise), []string{
 		"disk:U1:unreadable The SMART of disk sdc (Elements) can no longer be read: check its cable, its enclosure or its power.",
@@ -50,7 +52,7 @@ func TestWhatTheDisksHealthShows(t *testing.T) {
 	want := map[string]known{
 		"WD-1": {Readable: true, Counts: map[string]int64{"reallocated": 8, "pending": 0, "uncorrectable": 0}},
 		"N1":   {Readable: true, Counts: map[string]int64{"media_errors": 2}},
-		"U1":   {Readable: true},
+		"U1":   {Readable: true, Misses: 2},
 		"GONE": {Readable: true, Counts: map[string]int64{"reallocated": 1}},
 	}
 	if !reflect.DeepEqual(after, want) {
@@ -58,14 +60,15 @@ func TestWhatTheDisksHealthShows(t *testing.T) {
 	}
 }
 
-func TestADiskNeverReadOrAsleepIsNotToldUnreadable(t *testing.T) {
+func TestADiskNeverReadOrAsleepOrMissedOnceIsNotToldUnreadable(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		before known
 		state  string
 	}{
-		{"never read: a USB bridge that passes no SMART", known{}, "unreadable"},
-		{"asleep", known{Readable: true}, "asleep"},
+		{"never read: a USB bridge that passes no SMART", known{Misses: 5}, "unreadable"},
+		{"one look only: a disk spinning up", known{Readable: true}, "unreadable"},
+		{"asleep", known{Readable: true, Misses: 1}, "asleep"},
 		{"no SMART", known{Readable: true}, "no_smart"},
 	} {
 		raise, _, after := healthAlerts(map[string]known{"S": tc.before}, []diskHealth{{Name: "sdb", Serial: "S", State: tc.state}}, 50, 70)
@@ -137,6 +140,24 @@ func TestPollingTheDisksHealth(t *testing.T) {
 	slices.Sort(want)
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("sent %q, want %q", got, want)
+	}
+}
+
+func TestNoDiskIsReadWithNobodyToTell(t *testing.T) {
+	h, o, _ := newHub(t)
+	runtimePath := t.TempDir()
+	h.RuntimePath = func() string { return runtimePath }
+	f := newLocalStorage(t, runtimePath)
+	f.health = []diskHealth{{Name: "sdb", Serial: "S", Rotational: true, Temperature: 60, State: "ok"}}
+	if _, err := h.Update(Change{Categories: map[string]bool{Disks: false}}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.pollHealth(context.Background())
+	h.sending.Wait()
+
+	if _, err := os.Stat(h.healthPath()); !os.IsNotExist(err) || len(o.texts(phone)) != 0 {
+		t.Fatalf("read with the disks' alerts off: %v, sent %q", err, o.texts(phone))
 	}
 }
 
