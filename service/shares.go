@@ -179,7 +179,6 @@ func (s *sharesStruct) updateConfigFile() error {
 // (refreshSamba).
 func (s *sharesStruct) applyConfig(shares []model2.SharesDBModel, mainChanged bool) error {
 	configStr := ""
-	hasProtectedShare := false
 
 	if err := checkExternalMainConfig(); err != nil {
 		return err
@@ -187,13 +186,9 @@ func (s *sharesStruct) applyConfig(shares []model2.SharesDBModel, mainChanged bo
 
 	for _, share := range shares {
 		configStr += sambaSection(share)
-
-		if share.Username != "" {
-			hasProtectedShare = true
-		}
 	}
 
-	if mappingChanged, err := syncGuestMapping(hasProtectedShare); err != nil {
+	if mappingChanged, err := syncGuestMapping(refusesGuests(shares)); err != nil {
 		logger.Error("failed to update the samba guest mapping", zap.Error(err))
 	} else if mappingChanged {
 		mainChanged = true

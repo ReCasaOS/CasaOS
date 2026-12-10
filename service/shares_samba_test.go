@@ -360,3 +360,25 @@ func TestValidateNewSharePathComparesWithTheSystemDisk(t *testing.T) {
 		t.Errorf("a disk mounted on /mnt itself should be accepted")
 	}
 }
+
+// #283: one protected share must not turn the guest mapping to "never" while a
+// guest share is left, or every guest share refuses its clients at login.
+func TestRefusesGuestsOnlyWithoutAGuestShare(t *testing.T) {
+	guest := model2.SharesDBModel{Path: "/DATA/Public"}
+	protected := model2.SharesDBModel{Path: "/DATA/Backup", Username: "alice"}
+
+	for _, c := range []struct {
+		name   string
+		shares []model2.SharesDBModel
+		want   bool
+	}{
+		{"none", nil, false},
+		{"guest only", []model2.SharesDBModel{guest}, false},
+		{"protected only", []model2.SharesDBModel{protected}, true},
+		{"mixed", []model2.SharesDBModel{guest, protected}, false},
+	} {
+		if got := refusesGuests(c.shares); got != c.want {
+			t.Errorf("%s: refusesGuests = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
