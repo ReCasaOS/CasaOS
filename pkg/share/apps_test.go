@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -14,8 +15,10 @@ func TestAppsList(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path, auth = r.URL.Path, r.Header.Get("Authorization")
 		w.Write([]byte(`{"data":{
-			"nextcloud":{"store_info":{"port_map":"7580","scheme":"https"}},
-			"jellyfin":{"store_info":{"port_map":"8096","scheme":"http","title":{"en_us":"Jellyfin"}}},
+			"nextcloud":{"store_info":{"port_map":"7580","scheme":"https"},"compose":{"services":[]}},
+			"jellyfin":{"store_info":{"port_map":"8096","scheme":"http","title":{"en_us":"Jellyfin"}},"compose":{"services":{
+				"jellyfin":{"ports":[{"target":8096,"published":"8096","protocol":"tcp"},{"target":7359,"published":"7359","protocol":"udp"}]},
+				"proxy":{"ports":[{"target":443,"published":"8920"},{"target":80}]}}}},
 			"plain":{"store_info":{"port_map":"80"}}}}`))
 	}))
 	defer server.Close()
@@ -24,7 +27,7 @@ func TestAppsList(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []Installed{
-		{Name: "jellyfin", Title: "Jellyfin", Port: "8096", Scheme: "http"},
+		{Name: "jellyfin", Title: "Jellyfin", Port: "8096", Scheme: "http", Ports: []string{"8096", "8920"}}, // tcp, published
 		{Name: "nextcloud", Port: "7580", Scheme: "https"},
 		{Name: "plain", Port: "80", Scheme: "http"},
 	}
@@ -32,7 +35,7 @@ func TestAppsList(t *testing.T) {
 		t.Fatalf("%s %q %+v", path, auth, got)
 	}
 	for i := range want {
-		if got[i] != want[i] {
+		if !reflect.DeepEqual(got[i], want[i]) {
 			t.Errorf("%d: got %+v want %+v", i, got[i], want[i])
 		}
 	}

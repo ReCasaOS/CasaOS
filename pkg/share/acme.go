@@ -43,22 +43,32 @@ type TXT interface {
 	ClearTXT(ctx context.Context) error
 }
 
+// HTTPChallenges serves HTTP-01 key authorizations at http://<host>/.well-known/acme-challenge/<token> (the
+// Gateway does, for the owner's domains).
+type HTTPChallenges interface {
+	SetChallenge(ctx context.Context, host, token, keyAuth string) error
+	ClearChallenge(ctx context.Context, host, token string) error
+}
+
 // acmeAPI is the slice of *acme.Client the flow needs; acmeClient wraps the real one.
 type acmeAPI interface {
 	Register(ctx context.Context) error
 	Order(ctx context.Context, domain string) (orderURI string, authzURLs []string, err error)
 	DNS01(ctx context.Context, authzURL string) (challengeURI, txtValue string, err error)
+	HTTP01(ctx context.Context, authzURL string) (challengeURI, token, keyAuth string, err error)
 	Accept(ctx context.Context, challengeURI, authzURL string) error
 	Finalize(ctx context.Context, orderURI string, csr []byte) (chain [][]byte, err error)
 }
 
-// ACME gets and renews the wildcard certificate of this box from Let's Encrypt by DNS-01.
+// ACME gets and renews a certificate from Let's Encrypt: the wildcard of this box by DNS-01 (TXT), or one name
+// of the owner's by HTTP-01 (HTTP).
 type ACME struct {
 	Directory         string // "" → CASAOS_SHARE_ACME_DIRECTORY or DefaultACMEDirectory
 	CAFile            string // "" → CASAOS_SHARE_ACME_CA; a PEM root replacing the system pool (tests, Pebble)
 	AccountFile       string // {"key": "<base64url P-256 PKCS8>"}
-	KeyFile, CertFile string
+	KeyFile, CertFile string // the same file: the chain, then the key
 	TXT               TXT
+	HTTP              HTTPChallenges
 	Now               func() time.Time // nil → time.Now
 	newClient         func(key crypto.Signer) acmeAPI
 
@@ -101,8 +111,11 @@ func (a *ACME) now() time.Time {
 }
 
 // readCert returns the leaf of CertFile, or nil when there is none or it is unreadable.
-func (a *ACME) readCert() *x509.Certificate {
-	data, err := os.ReadFile(a.CertFile)
+func (a *ACME) readCert() *x509.Certificate { return readLeaf(a.CertFile) }
+
+// readLeaf is the first certificate of the PEM file at path, or nil.
+func readLeaf(path string) *x509.Certificate {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil
 	}
@@ -169,14 +182,20 @@ func (a *ACME) Loop(ctx context.Context, wildcard func() string, tick time.Durat
 	}
 }
 
-// Obtain gets *.<host>: it writes KeyFile, then CertFile, only once the CA has issued.
-func (a *ACME) Obtain(ctx context.Context, host string) (err error) {
+// Obtain gets *.<host> by DNS-01: it writes KeyFile, then CertFile, only once the CA has issued.
+func (a *ACME) Obtain(ctx context.Context, host string) error { return a.obtain(ctx, "*."+host) }
+
+// ObtainName gets name alone by HTTP-01, as Obtain does.
+func (a *ACME) ObtainName(ctx context.Context, name string) error { return a.obtain(ctx, name) }
+
+func (a *ACME) obtain(ctx context.Context, domain string) (err error) {
+	http01 := !strings.HasPrefix(domain, "*.")
 	a.mu.Lock()
 	a.pending = true
 	a.mu.Unlock()
 	defer func() {
 		if err != nil {
-			err = acmeError(err)
+			err = acmeError(err, http01)
 		}
 		a.mu.Lock()
 		a.pending = false
@@ -200,13 +219,16 @@ func (a *ACME) Obtain(ctx context.Context, host string) (err error) {
 	if err := cl.Register(ctx); err != nil {
 		return err
 	}
-	domain := "*." + host
 	orderURI, authzURLs, err := cl.Order(ctx, domain)
 	if err != nil {
 		return err
 	}
 	for _, u := range authzURLs {
-		if err := a.solve(ctx, cl, u); err != nil {
+		solve := a.solve
+		if http01 {
+			solve = func(ctx context.Context, cl acmeAPI, u string) error { return a.solveHTTP(ctx, cl, u, domain) }
+		}
+		if err := solve(ctx, cl, u); err != nil {
 			return err
 		}
 	}
@@ -236,6 +258,9 @@ func (a *ACME) Obtain(ctx context.Context, host string) (err error) {
 	if err := os.MkdirAll(filepath.Dir(a.CertFile), 0o700); err != nil {
 		return err
 	}
+	if a.KeyFile == a.CertFile { // one file, one rename: the Gateway never reads a chain without its key
+		return file.WriteFileAtomic(a.CertFile, append(crt, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})...))
+	}
 	// The Gateway reloads on the certificate's mtime: the key must already be there.
 	if err := file.WriteFileAtomic(a.KeyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})); err != nil {
 		return err
@@ -256,6 +281,24 @@ func (a *ACME) solve(ctx context.Context, cl acmeAPI, authzURL string) error {
 		_ = a.TXT.ClearTXT(cctx)
 	}()
 	if err := a.TXT.SetTXT(ctx, value); err != nil {
+		return err
+	}
+	return cl.Accept(ctx, chal, authzURL)
+}
+
+// solveHTTP serves the key authorization of one authorization at http://<host>/.well-known/acme-challenge/,
+// waits for the CA to validate it and takes it down, whatever happens, as solve does.
+func (a *ACME) solveHTTP(ctx context.Context, cl acmeAPI, authzURL, host string) error {
+	chal, token, keyAuth, err := cl.HTTP01(ctx, authzURL)
+	if err != nil || chal == "" {
+		return err
+	}
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		_ = a.HTTP.ClearChallenge(cctx, host, token)
+	}()
+	if err := a.HTTP.SetChallenge(ctx, host, token, keyAuth); err != nil {
 		return err
 	}
 	return cl.Accept(ctx, chal, authzURL)
@@ -294,8 +337,9 @@ func (a *ACME) accountKey() (*ecdsa.PrivateKey, error) {
 }
 
 // acmeError words an error for the status; it never carries the TXT value, a key or a CSR (none is put in one).
-// A CA's problem keeps its type and status only: its free-text detail may quote the TXT value.
-func acmeError(err error) error {
+// A CA's problem keeps its type and status only: its free-text detail may quote the TXT value. Over HTTP-01 the
+// problems the owner can fix are said in plain words.
+func acmeError(err error, http01 bool) error {
 	var ne net.Error
 	var ue *url.Error
 	var pe *acme.Error
@@ -309,22 +353,36 @@ func acmeError(err error) error {
 	case errors.As(err, &ae):
 		for _, e := range ae.Errors {
 			if errors.As(e, &pe) {
-				return acmeProblem(pe)
+				return acmeProblem(pe, http01)
 			}
 		}
 		return errors.New("ACME: the authorization failed")
 	case errors.As(err, &oe):
 		if oe.Problem != nil {
-			return acmeProblem(oe.Problem)
+			return acmeProblem(oe.Problem, http01)
 		}
 		return fmt.Errorf("ACME: the order is %s", oe.Status)
 	case errors.As(err, &pe):
-		return acmeProblem(pe)
+		return acmeProblem(pe, http01)
 	}
 	return fmt.Errorf("ACME: %w", err)
 }
 
-func acmeProblem(e *acme.Error) error {
+// httpProblems are the problems of an HTTP-01 validation, in the owner's words (RFC 8555 6.7).
+var httpProblems = map[string]string{
+	"connection":         "Let's Encrypt could not connect to port 80 of the domain: forward port 80 of your router to this box, and open it in its firewall",
+	"dns":                "Let's Encrypt could not find the domain in DNS: check its A record",
+	"unauthorized":       "Let's Encrypt reached a server on port 80 of the domain that is not this box: point the domain's A record to this box's public address",
+	"incorrectResponse":  "Let's Encrypt reached a server on port 80 of the domain that is not this box: point the domain's A record to this box's public address",
+	"caa":                "a CAA record of the domain does not allow Let's Encrypt to issue for it",
+	"rejectedIdentifier": "Let's Encrypt does not issue certificates for this name",
+	"tls":                "Let's Encrypt was sent to HTTPS and could not complete the connection: let port 80 answer by itself",
+}
+
+func acmeProblem(e *acme.Error, http01 bool) error {
+	if words, ok := httpProblems[strings.TrimPrefix(e.ProblemType, "urn:ietf:params:acme:error:")]; ok && http01 {
+		return errors.New(words)
+	}
 	return fmt.Errorf("ACME: %s (status %d)", e.ProblemType, e.StatusCode)
 }
 
@@ -394,8 +452,25 @@ func (c *acmeClient) DNS01(ctx context.Context, authzURL string) (string, string
 	return "", "", errors.New("no dns-01 challenge offered")
 }
 
+func (c *acmeClient) HTTP01(ctx context.Context, authzURL string) (string, string, string, error) {
+	az, err := c.c.GetAuthorization(ctx, authzURL)
+	if err != nil {
+		return "", "", "", err
+	}
+	if az.Status == acme.StatusValid {
+		return "", "", "", nil
+	}
+	for _, ch := range az.Challenges {
+		if ch.Type == "http-01" {
+			v, err := c.c.HTTP01ChallengeResponse(ch.Token)
+			return ch.URI, ch.Token, v, err
+		}
+	}
+	return "", "", "", errors.New("no http-01 challenge offered")
+}
+
 func (c *acmeClient) Accept(ctx context.Context, challengeURI, authzURL string) error {
-	if _, err := c.c.Accept(ctx, &acme.Challenge{Type: "dns-01", URI: challengeURI}); err != nil {
+	if _, err := c.c.Accept(ctx, &acme.Challenge{URI: challengeURI}); err != nil {
 		return err
 	}
 	_, err := c.c.WaitAuthorization(ctx, authzURL)

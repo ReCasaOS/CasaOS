@@ -349,6 +349,20 @@ func InitV1Router() http.Handler {
 			v1ShareGroup.GET("/guard/bans", v1.GetShareGuardBans)
 			v1ShareGroup.DELETE("/guard/bans/:key", v1.DeleteShareGuardBan, headerTokenOnly)
 		}
+
+		// The owner's domains (CasaOS#294): owner only, as every route the Gateway's table does not open. Reads take
+		// what the group takes; changes want the access token in the header, like the sharing's.
+		v1DomainsGroup := v1Group.Group("/domains")
+		{
+			v1DomainsGroup.GET("", v1.GetDomains)
+			v1DomainsGroup.POST("", v1.PostDomain, headerTokenOnly)
+			v1DomainsGroup.PUT("/access", v1.PutDomainsAccess, headerTokenOnly)
+			v1DomainsGroup.PUT("/:host", v1.PutDomain, headerTokenOnly)
+			v1DomainsGroup.DELETE("/:host", v1.DeleteDomain, headerTokenOnly)
+			v1DomainsGroup.PUT("/:host/certificate", v1.PutDomainCertificate, headerTokenOnly, echo_middleware.BodyLimit("160K"))
+			v1DomainsGroup.DELETE("/:host/certificate", v1.DeleteDomainCertificate, headerTokenOnly)
+			v1DomainsGroup.POST("/:host/retry", v1.PostDomainRetry, headerTokenOnly)
+		}
 	}
 
 	return e

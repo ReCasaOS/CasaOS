@@ -278,6 +278,8 @@ func main() {
 	}
 	go fleet.Default.Run(context.Background())
 	go share.Default.Run(context.Background())
+	share.DefaultDomains.Log = func(msg string, err error) { logger.Error(msg, zap.Error(err)) }
+	go share.DefaultDomains.Run(context.Background())
 	// Automatic updates start the button's own update, read the button's own
 	// version.json, and settle an update that restarted the core before checking.
 	autoupdate.Default.Releases = service.MyService.Casa()
@@ -375,6 +377,7 @@ func main() {
 		"/v1/zt",
 		"/v1/fleet",
 		"/v1/share",
+		"/v1/domains",
 		"/v1/test",
 		route.V2APIPath,
 		route.V2DocPath,

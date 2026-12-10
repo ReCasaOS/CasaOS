@@ -181,7 +181,12 @@ func (c *fakeCompose) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c.lists++
 	data := map[string]any{}
 	for name, a := range c.apps {
-		data[name] = map[string]any{"store_info": map[string]string{"port_map": a.Port, "scheme": a.Scheme}}
+		ports := []map[string]string{}
+		for _, p := range a.Ports {
+			ports = append(ports, map[string]string{"published": p})
+		}
+		data[name] = map[string]any{"store_info": map[string]string{"port_map": a.Port, "scheme": a.Scheme},
+			"compose": map[string]any{"services": map[string]any{name: map[string]any{"ports": ports}}}}
 	}
 	json.NewEncoder(w).Encode(map[string]any{"data": data})
 }
@@ -190,6 +195,15 @@ func (c *fakeCompose) set(name, port, scheme string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.apps[name] = Installed{Name: name, Port: port, Scheme: scheme}
+}
+
+// setPorts makes name publish ports, its web port among them or not.
+func (c *fakeCompose) setPorts(name string, ports ...string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	a := c.apps[name]
+	a.Ports = ports
+	c.apps[name] = a
 }
 
 func (c *fakeCompose) remove(name string) { c.mu.Lock(); defer c.mu.Unlock(); delete(c.apps, name) }
