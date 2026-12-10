@@ -517,6 +517,26 @@ func TestAnImportedCertificateStopsLetsEncrypt(t *testing.T) {
 	}
 }
 
+func TestADomainChangedDuringAPassAsksNothing(t *testing.T) {
+	ctx := context.Background()
+	f := newDomainsFixture(t)
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	// as a pass does with the list it read before the owner imported a certificate, then removed the domain
+	if err := f.d.Import(ctx, "app.example.com", "CERT", "KEY"); err != nil {
+		t.Fatal(err)
+	}
+	f.d.renew(ctx, "app.example.com")
+	if err := f.d.Remove(ctx, "app.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	f.d.renew(ctx, "app.example.com")
+	if strings.Contains(f.log.joined(), "Order:") {
+		t.Fatalf("Let's Encrypt was asked: %s", f.log.joined())
+	}
+}
+
 func TestAnOlderGatewayWithoutDomains(t *testing.T) {
 	ctx := context.Background()
 	f := newDomainsFixture(t)

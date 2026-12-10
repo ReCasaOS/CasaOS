@@ -641,6 +641,12 @@ func (d *Domains) setWork(host string, f func(*domainWork)) {
 // renew gets host's certificate when there is none or it ends within 30 days. Let's Encrypt is asked only once
 // precheck finds nothing in the way; after it refused, again in an hour, then two, up to a day.
 func (d *Domains) renew(ctx context.Context, host string) {
+	// the pass read the list before an earlier domain's request: one removed or imported since asks nothing
+	st, err := d.read()
+	if i := index(&st, host); err != nil || i < 0 || st.Domains[i].Cert != CertLetsEncrypt {
+		return
+	}
+
 	var a *ACME
 	var next time.Time
 	d.setWork(host, func(w *domainWork) { a, next = w.acme, w.next })
@@ -663,7 +669,7 @@ func (d *Domains) renew(ctx context.Context, host string) {
 	d.setWork(host, func(w *domainWork) { w.checkErr, w.last = "", now })
 
 	actx, cancel := context.WithTimeout(ctx, attemptTimeout)
-	err := a.ObtainName(actx, host)
+	err = a.ObtainName(actx, host)
 	cancel()
 	d.setWork(host, func(w *domainWork) {
 		switch {
