@@ -235,10 +235,12 @@ func validHost(host string) bool {
 	if net.ParseIP(host) != nil {
 		return true
 	}
-	if host == "" || len(host) > 253 {
+	labels := strings.Split(strings.TrimSuffix(host, "."), ".")
+	// a top-level label is never all digits: 256.1.1.1 is a mistyped IP, not a name
+	if host == "" || len(host) > 253 || strings.Trim(labels[len(labels)-1], "0123456789") == "" {
 		return false
 	}
-	for _, label := range strings.Split(strings.TrimSuffix(host, "."), ".") {
+	for _, label := range labels {
 		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}

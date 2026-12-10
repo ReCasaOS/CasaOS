@@ -306,7 +306,7 @@ func TestTheDashboardAddressTypedIsMadeAURLOrRefused(t *testing.T) {
 	for _, typed := range []string{
 		"ftp://nas.lan", "javascript:alert(1)", "file:///etc/passwd", "https://user:pw@nas.lan",
 		"https://nas.lan/?x=1", "https://nas.lan/#/apps", "nas lan", "nas.lan:0", "nas.lan:70000",
-		"nas.lan:", "-nas.lan", "nas_box.lan", "https://", "http://<b>/", "nas.lan\n.evil",
+		"nas.lan:", "-nas.lan", "256.1.1.1", "192.168.1", "http://10.0.0.300:81", "nas_box.lan", "https://", "http://<b>/", "nas.lan\n.evil",
 	} {
 		if got, err := dashboardURL(typed); err == nil {
 			t.Errorf("dashboardURL(%q) = %q, want a refusal", typed, got)
