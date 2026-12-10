@@ -83,7 +83,8 @@ type localStorageFixture struct {
 	mu       sync.Mutex
 	disks    []disk
 	storages []storage
-	raid     []raidArray // nil: a LocalStorage too old to answer
+	raid     []raidArray  // nil: a LocalStorage too old to answer
+	health   []diskHealth // nil: a LocalStorage too old to answer
 	down     bool
 }
 
@@ -111,6 +112,8 @@ func newLocalStorage(t *testing.T, runtimePath string) *localStorageFixture {
 			result(w, []any{map[string]any{"disk_name": "all", "children": f.storages}})
 		case r.URL.Path == "/v1/disks/raid" && f.raid != nil:
 			result(w, f.raid)
+		case r.URL.Path == "/v1/disks/health" && f.health != nil:
+			result(w, f.health)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
