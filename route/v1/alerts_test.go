@@ -82,6 +82,8 @@ func TestGetAlertsAnswersTheChannelsWithoutTheirURLs(t *testing.T) {
 		"channels":       []any{map[string]any{"id": "a1", "name": "Phone", "service": "ntfy", "host": "ntfy.sh"}},
 		"categories":     map[string]any{"backups": true, "disks": true, "updates": true, "apps": true, "resources": true, "fleet": true, "app-updates": true, "cleanup": true, "vulnerabilities": true, "monitors": true},
 		"disk_threshold": float64(90),
+		"disk_temp_hdd":  float64(50),
+		"disk_temp_ssd":  float64(70),
 		"dashboard_url":  "",
 		"last_failure":   nil,
 	}

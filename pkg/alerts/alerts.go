@@ -181,12 +181,14 @@ func New(root string) *Hub {
 // or is going on, tells the operating system's support when it is ending or ended
 // (five minutes after the start, then every day), and looks at the disks and for a
 // newer release five minutes after the start, then every hour, and at the software
-// RAID arrays five minutes after the start, then every five minutes.
+// RAID arrays five minutes after the start, then every five minutes, and at the disks' SMART health
+// five minutes after the start, then every fifteen minutes.
 func (h *Hub) Run(ctx context.Context) {
 	go h.followBus(ctx)
 	go h.watchDocker(ctx)
 	go h.watchOSSupport(ctx)
 	go h.watchRAID(ctx)
+	go h.watchHealth(ctx)
 	timer := time.NewTimer(5 * time.Minute)
 	defer timer.Stop()
 	for {

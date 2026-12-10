@@ -37,9 +37,20 @@ type Config struct {
 	Channels      []Channel       `json:"channels"`
 	Categories    map[string]bool `json:"categories"`
 	DiskThreshold int             `json:"disk_threshold"` // a percentage, 50 to 99
+	// DiskTempHDD and DiskTempSSD are the temperatures, in °C, at which a hard disk and an SSD or
+	// NVMe drive are too hot (CasaOS#278). A file without them, or with one out of its bounds, has
+	// the default.
+	DiskTempHDD int `json:"disk_temp_hdd"`
+	DiskTempSSD int `json:"disk_temp_ssd"`
 	// DashboardURL is the address the messages link to, as dashboardURL wrote it; "" is the address the core picks.
 	DashboardURL string `json:"dashboard_url,omitempty"`
 }
+
+// The temperature thresholds' defaults and bounds, in °C.
+const (
+	defaultTempHDD, minTempHDD, maxTempHDD = 50, 35, 70
+	defaultTempSSD, minTempSSD, maxTempSSD = 70, 40, 90
+)
 
 // Channel is where alerts go: a Shoutrrr URL, never answered back.
 type Channel struct {
@@ -51,7 +62,7 @@ type Channel struct {
 // defaults is a box that never chose: no channel, so nothing is sent, every
 // category on, a storage full above 90 %.
 func defaults() Config {
-	c := Config{Channels: []Channel{}, Categories: map[string]bool{}, DiskThreshold: 90}
+	c := Config{Channels: []Channel{}, Categories: map[string]bool{}, DiskThreshold: 90, DiskTempHDD: defaultTempHDD, DiskTempSSD: defaultTempSSD}
 	for _, name := range categories {
 		c.Categories[name] = true
 	}
@@ -78,6 +89,12 @@ func (h *Hub) load() Config {
 		on[name] = value || !set
 	}
 	c.Categories = on
+	if c.DiskTempHDD < minTempHDD || c.DiskTempHDD > maxTempHDD {
+		c.DiskTempHDD = defaultTempHDD
+	}
+	if c.DiskTempSSD < minTempSSD || c.DiskTempSSD > maxTempSSD {
+		c.DiskTempSSD = defaultTempSSD
+	}
 	if c.Channels == nil {
 		c.Channels = []Channel{}
 	}
@@ -99,6 +116,8 @@ type Status struct {
 	Channels      []ChannelStatus `json:"channels"`
 	Categories    map[string]bool `json:"categories"`
 	DiskThreshold int             `json:"disk_threshold"`
+	DiskTempHDD   int             `json:"disk_temp_hdd"`
+	DiskTempSSD   int             `json:"disk_temp_ssd"`
 	DashboardURL  string          `json:"dashboard_url"`
 	LastFailure   *Failure        `json:"last_failure"`
 }
@@ -134,7 +153,7 @@ type Failure struct {
 // Status reads alerts.json.
 func (h *Hub) Status() Status {
 	c := h.load()
-	s := Status{Channels: make([]ChannelStatus, 0, len(c.Channels)), Categories: c.Categories, DiskThreshold: c.DiskThreshold, DashboardURL: c.DashboardURL}
+	s := Status{Channels: make([]ChannelStatus, 0, len(c.Channels)), Categories: c.Categories, DiskThreshold: c.DiskThreshold, DiskTempHDD: c.DiskTempHDD, DiskTempSSD: c.DiskTempSSD, DashboardURL: c.DashboardURL}
 	for _, channel := range c.Channels {
 		status := ChannelStatus{ID: channel.ID, Name: channel.Name}
 		if u, err := url.Parse(channel.URL); err == nil {
@@ -158,6 +177,8 @@ type Change struct {
 	Channels      []Channel       `json:"channels"`
 	Categories    map[string]bool `json:"categories"`
 	DiskThreshold *int            `json:"disk_threshold"`
+	DiskTempHDD   *int            `json:"disk_temp_hdd"`
+	DiskTempSSD   *int            `json:"disk_temp_ssd"`
 	DashboardURL  *string         `json:"dashboard_url"`
 }
 
@@ -184,6 +205,18 @@ func (h *Hub) Update(change Change) (Status, error) {
 			return Status{}, fmt.Errorf("%w: disk_threshold is a percentage, 50 to 99", ErrInvalid)
 		}
 		c.DiskThreshold = *t
+	}
+	if t := change.DiskTempHDD; t != nil {
+		if *t < minTempHDD || *t > maxTempHDD {
+			return Status{}, fmt.Errorf("%w: disk_temp_hdd is %d to %d °C", ErrInvalid, minTempHDD, maxTempHDD)
+		}
+		c.DiskTempHDD = *t
+	}
+	if t := change.DiskTempSSD; t != nil {
+		if *t < minTempSSD || *t > maxTempSSD {
+			return Status{}, fmt.Errorf("%w: disk_temp_ssd is %d to %d °C", ErrInvalid, minTempSSD, maxTempSSD)
+		}
+		c.DiskTempSSD = *t
 	}
 	if d := change.DashboardURL; d != nil {
 		address, err := dashboardURL(*d)

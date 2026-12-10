@@ -37,9 +37,11 @@ func TestTheConfigurationFile(t *testing.T) {
 				Channels:      []Channel{{ID: "a1", Name: "Phone", URL: phone}},
 				Categories:    map[string]bool{Backups: true, Disks: true, Updates: true, Apps: false, Resources: true, Fleet: true, AppUpdates: true, Cleanup: true, Vulnerabilities: true, Monitors: true},
 				DiskThreshold: 80,
+				DiskTempHDD:   50,
+				DiskTempSSD:   70,
 			},
 		},
-		{"no categories at all: every one on", `{"channels":null,"categories":null,"disk_threshold":95}`, Config{Channels: []Channel{}, Categories: defaults().Categories, DiskThreshold: 95}},
+		{"no categories at all: every one on", `{"channels":null,"categories":null,"disk_threshold":95}`, Config{Channels: []Channel{}, Categories: defaults().Categories, DiskThreshold: 95, DiskTempHDD: 50, DiskTempSSD: 70}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, _, _ := newHub(t)

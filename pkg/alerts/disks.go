@@ -149,6 +149,15 @@ func get(ctx context.Context, address, runtimePath string, out any) error {
 func getLimited(ctx context.Context, address, runtimePath string, out any, limit int64) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	return fetch(ctx, address, runtimePath, out, limit)
+}
+
+// getWithin is get bounded by ctx alone: an answer that takes longer than ten seconds.
+func getWithin(ctx context.Context, address, runtimePath string, out any) error {
+	return fetch(ctx, address, runtimePath, out, 0)
+}
+
+func fetch(ctx context.Context, address, runtimePath string, out any, limit int64) error {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
 		return err
