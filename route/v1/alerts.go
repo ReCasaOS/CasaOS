@@ -28,10 +28,11 @@ func GetAlerts(ctx echo.Context) error {
 	})
 }
 
-// PutAlerts sets channels, categories and disk_threshold, each optional; other
-// fields are ignored. channels replaces the list: an entry with an id and no
+// PutAlerts sets channels, categories, disk_threshold and dashboard_url, each optional; other
+// fields are ignored. dashboard_url is the address the messages link to: an http(s) URL, or a
+// host or IP with an optional port; "" goes back to the address the core picks. channels replaces the list: an entry with an id and no
 // url keeps its stored URL, a new entry needs a url. A URL Shoutrrr cannot
-// parse, an unknown id or a threshold outside 50 to 99 is a 400. It answers
+// parse, an unknown id, a threshold outside 50 to 99 or another dashboard_url is a 400. It answers
 // the new settings, as GET does.
 //
 // @Summary push alerts: set the channels, categories and disk threshold

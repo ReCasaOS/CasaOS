@@ -319,10 +319,18 @@ func (h *Hub) compose(category, sentence, link string) (title, message string) {
 	message = sentence
 	if link != "" {
 		message += "\n" + link
-	} else if address := h.Address(); address != "" {
+	} else if address := h.dashboard(); address != "" {
 		message += "\n" + address
 	}
 	return "ReCasaOS · " + hostname + " · " + category, message
+}
+
+// dashboard is the address the owner set for the messages' links, else the one the core picks.
+func (h *Hub) dashboard() string {
+	if address := h.load().DashboardURL; address != "" {
+		return address
+	}
+	return h.Address()
 }
 
 // sendTo sends to one channel. A failure is logged and kept for the

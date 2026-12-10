@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/ReCasaOS/CasaOS/pkg/utils/file"
 )
@@ -33,6 +37,8 @@ type Config struct {
 	Channels      []Channel       `json:"channels"`
 	Categories    map[string]bool `json:"categories"`
 	DiskThreshold int             `json:"disk_threshold"` // a percentage, 50 to 99
+	// DashboardURL is the address the messages link to, as dashboardURL wrote it; "" is the address the core picks.
+	DashboardURL string `json:"dashboard_url,omitempty"`
 }
 
 // Channel is where alerts go: a Shoutrrr URL, never answered back.
@@ -93,6 +99,7 @@ type Status struct {
 	Channels      []ChannelStatus `json:"channels"`
 	Categories    map[string]bool `json:"categories"`
 	DiskThreshold int             `json:"disk_threshold"`
+	DashboardURL  string          `json:"dashboard_url"`
 	LastFailure   *Failure        `json:"last_failure"`
 }
 
@@ -127,7 +134,7 @@ type Failure struct {
 // Status reads alerts.json.
 func (h *Hub) Status() Status {
 	c := h.load()
-	s := Status{Channels: make([]ChannelStatus, 0, len(c.Channels)), Categories: c.Categories, DiskThreshold: c.DiskThreshold}
+	s := Status{Channels: make([]ChannelStatus, 0, len(c.Channels)), Categories: c.Categories, DiskThreshold: c.DiskThreshold, DashboardURL: c.DashboardURL}
 	for _, channel := range c.Channels {
 		status := ChannelStatus{ID: channel.ID, Name: channel.Name}
 		if u, err := url.Parse(channel.URL); err == nil {
@@ -151,6 +158,7 @@ type Change struct {
 	Channels      []Channel       `json:"channels"`
 	Categories    map[string]bool `json:"categories"`
 	DiskThreshold *int            `json:"disk_threshold"`
+	DashboardURL  *string         `json:"dashboard_url"`
 }
 
 // Update applies c, rewriting a malformed alerts.json, and answers the new
@@ -177,10 +185,70 @@ func (h *Hub) Update(change Change) (Status, error) {
 		}
 		c.DiskThreshold = *t
 	}
+	if d := change.DashboardURL; d != nil {
+		address, err := dashboardURL(*d)
+		if err != nil {
+			return Status{}, fmt.Errorf("%w: dashboard_url: %s", ErrInvalid, err)
+		}
+		c.DashboardURL = address
+	}
 	if err := h.save(c); err != nil {
 		return Status{}, err
 	}
 	return h.Status(), nil
+}
+
+// dashboardURL is the address the owner typed for the messages' links, made a URL: "" stays ""
+// (the core picks), an http or https URL is kept, a host or an IP with an optional port gets
+// http://. A user, a query, a fragment or a host that is not a name or an IP is refused.
+func dashboardURL(typed string) (string, error) {
+	typed = strings.TrimSpace(typed)
+	if typed == "" {
+		return "", nil
+	}
+	if !strings.Contains(typed, "://") {
+		typed = "http://" + typed
+	}
+	u, err := url.Parse(typed)
+	switch {
+	case err != nil, strings.IndexFunc(typed, unicode.IsSpace) >= 0:
+		return "", errors.New("not an address")
+	case u.Scheme != "http" && u.Scheme != "https":
+		return "", errors.New("only http and https are allowed")
+	case u.User != nil, strings.ContainsAny(typed, "?#"):
+		return "", errors.New("a user, a query or a fragment is not allowed")
+	case !validHost(u.Hostname()):
+		return "", errors.New("the host is not a name or an IP address")
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return "", errors.New("the port is not 1 to 65535")
+		}
+	} else if strings.HasSuffix(u.Host, ":") {
+		return "", errors.New("the port is empty")
+	}
+	return strings.TrimSuffix(u.String(), "/"), nil
+}
+
+// validHost is an IP, or a DNS name: labels of letters, digits and hyphens, none at a label's ends.
+func validHost(host string) bool {
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(strings.TrimSuffix(host, "."), ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // merge is the channels given, each with its URL: the one given, checked by
