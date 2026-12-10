@@ -163,11 +163,14 @@ func main() {
 	go stopThePlanWhenTheCoreIsToldToStop()
 
 	// smb.conf owned by the host: smb.casa.conf is regenerated from the share
-	// database at every start (an image-built host may start with a fresh /etc)
+	// database at every start (an image-built host may start with a fresh /etc).
+	// smb.conf of CasaOS', with shares: the same regeneration puts the guest
+	// mapping back in step, so a host an earlier release left on "never" next to
+	// guest shares (CasaOS#283) is fixed by the update alone.
 	if v := strings.TrimSpace(config.ServerInfo.SambaMainConfig); v != "" && !strings.EqualFold(v, "managed") && !service.SambaMainConfigExternal() {
 		logger.Warn("[server] SambaMainConfig is neither managed nor external: taken as managed, so CasaOS writes smb.conf", zap.String("value", v))
 	}
-	if service.SambaMainConfigExternal() {
+	if service.SambaMainConfigExternal() || len(service.MyService.Shares().GetSharesList()) > 0 {
 		if err := service.MyService.Shares().UpdateConfigFile(); err != nil {
 			logger.Error("the share configuration could not be regenerated", zap.Error(err))
 		}

@@ -382,3 +382,20 @@ func TestRefusesGuestsOnlyWithoutAGuestShare(t *testing.T) {
 		}
 	}
 }
+
+// #283: the guest mapping line of the smb.conf template, both ways, and the
+// rest of the file untouched.
+func TestWithGuestMapping(t *testing.T) {
+	conf := "[global]\n   multicast dns register = yes\n   map to guest = never\n   include=/etc/samba/smb.casa.conf"
+	open := strings.Replace(conf, "map to guest = never", "map to guest = bad user", 1)
+
+	if got := withGuestMapping(conf, false); got != open {
+		t.Errorf("guest share left: got\n%s\nwant\n%s", got, open)
+	}
+	if got := withGuestMapping(open, true); got != conf {
+		t.Errorf("every share protected: got\n%s\nwant\n%s", got, conf)
+	}
+	if got := withGuestMapping(open, false); got != open {
+		t.Errorf("already bad user: got\n%s", got)
+	}
+}

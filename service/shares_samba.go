@@ -249,17 +249,23 @@ func syncGuestMapping(refuseGuests bool) (bool, error) {
 		return false, err
 	}
 
-	from, to := "map to guest = never", "map to guest = bad user"
-	if refuseGuests {
-		from, to = to, from
-	}
-
-	updated := strings.ReplaceAll(string(content), from, to)
+	updated := withGuestMapping(string(content), refuseGuests)
 	if updated == string(content) {
 		return false, nil
 	}
 
 	return true, os.WriteFile(sambaConfigFile, []byte(updated), 0o644)
+}
+
+// withGuestMapping rewrites the guest mapping line CasaOS' smb.conf template
+// writes, and nothing else.
+func withGuestMapping(conf string, refuseGuests bool) string {
+	from, to := "map to guest = never", "map to guest = bad user"
+	if refuseGuests {
+		from, to = to, from
+	}
+
+	return strings.ReplaceAll(conf, from, to)
 }
 
 // shareKeptOwner says whether a protected share's folder belongs to somebody
