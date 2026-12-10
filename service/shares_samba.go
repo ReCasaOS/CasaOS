@@ -237,8 +237,8 @@ func refusesGuests(shares []model2.SharesDBModel) bool {
 // InitSambaConfig returns early on such hosts, so this is the only route by
 // which the setting can reach an existing installation, and regenerating the
 // whole file would discard the hand edits the upstream issue thread is full of.
-// The service applies the share configuration at every start, so a host left
-// on "never" with guest shares is put back on "bad user" by an update alone.
+// SyncGuestMapping runs this at every start, so a host left on "never" with
+// guest shares is put back on "bad user" by an update alone.
 func syncGuestMapping(refuseGuests bool) (bool, error) {
 	// external: the host's smb.conf, the host's guest mapping
 	if SambaMainConfigExternal() {

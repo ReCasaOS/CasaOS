@@ -36,6 +36,7 @@ type SharesService interface {
 	UpdateShare(id string, owner string, members []model2.ShareMember, timeMachine bool) error
 	DeleteShare(id string) error
 	UpdateConfigFile() error
+	SyncGuestMapping() error
 	InitSambaConfig()
 	DeleteShareByPath(path string) error
 	MergeDuplicateShares() error
@@ -164,6 +165,29 @@ func (s *sharesStruct) UpdateConfigFile() error {
 	defer s.mu.Unlock()
 
 	return s.updateConfigFile()
+}
+
+// SyncGuestMapping puts smb.conf's guest mapping line in step with the shares,
+// and restarts smbd only if the line changed. The share sections are left as
+// they are: rewritten at start, a protected share whose disk is not mounted
+// yet would lose the owner its folder keeps (shareKeptOwner).
+func (s *sharesStruct) SyncGuestMapping() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	shares := []model2.SharesDBModel{}
+	s.db.Find(&shares)
+
+	if len(shares) == 0 {
+		return nil
+	}
+
+	changed, err := syncGuestMapping(refusesGuests(shares))
+	if err != nil || !changed {
+		return err
+	}
+
+	return s.restartSMBD()
 }
 
 func (s *sharesStruct) updateConfigFile() error {
