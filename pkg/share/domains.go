@@ -185,6 +185,11 @@ func (d *Domains) read() (DomainsState, error) {
 // change runs f on the domains, has the Gateway take the result, then saves it. Nothing is saved that the Gateway
 // refused, and the Gateway keeps nothing that is not saved.
 func (d *Domains) change(ctx context.Context, f func(*DomainsState) error) error {
+	return d.commit(ctx, f, nil)
+}
+
+// commit is change, then done once the change is saved, still under the lock of the changes.
+func (d *Domains) commit(ctx context.Context, f func(*DomainsState) error, done func()) error {
 	d.opMu.Lock()
 	defer d.opMu.Unlock()
 
@@ -208,6 +213,9 @@ func (d *Domains) change(ctx context.Context, f func(*DomainsState) error) error
 			d.log("domains: the Gateway keeps a list that is not saved until the next pass", berr)
 		}
 		return err
+	}
+	if done != nil {
+		done()
 	}
 	d.Wake()
 	return nil
@@ -328,15 +336,15 @@ func (d *Domains) Edit(ctx context.Context, host, app, port string) error {
 		return err
 	}
 
-	return d.change(ctx, func(st *DomainsState) error {
-		i := index(st, hostOf(host))
+	host = hostOf(host)
+	return d.commit(ctx, func(st *DomainsState) error {
+		i := index(st, host)
 		if i < 0 {
 			return ErrNoDomain
 		}
 		st.Domains[i].App, st.Domains[i].Port, st.Domains[i].Target = app, port, target
-		d.setWork(st.Domains[i].Host, func(w *domainWork) { w.appErr = "" })
 		return nil
-	})
+	}, func() { d.setWork(host, func(w *domainWork) { w.appErr = "" }) }) // what the app said goes once the edit holds
 }
 
 // Remove forgets host and its certificates.
@@ -603,7 +611,7 @@ func (d *Domains) followApps(ctx context.Context, st DomainsState) {
 		return
 	}
 
-	type found struct{ app, port, to, reason string }
+	type found struct{ app, port, from, to, reason string }
 	seen := map[string]found{}
 	moved := false
 	for _, e := range st.Domains {
@@ -613,7 +621,7 @@ func (d *Domains) followApps(ctx context.Context, st DomainsState) {
 		} else if to, err = domainTarget(ctx, apps[i], e.Port); err != nil {
 			reason = "the app " + e.App + ": " + err.Error()
 		}
-		seen[e.Host] = found{e.App, e.Port, to, reason}
+		seen[e.Host] = found{e.App, e.Port, e.Target, to, reason}
 		moved = moved || to != e.Target
 	}
 	// what was found holds for a domain still pointed at that app and port: one the owner pointed elsewhere since
@@ -636,7 +644,9 @@ func (d *Domains) followApps(ctx context.Context, st DomainsState) {
 	}
 	if err := d.change(ctx, func(st *DomainsState) error {
 		for i, e := range st.Domains {
-			if f, ok := same(e); ok {
+			// a target saved since the list was read (the owner's edit found the app anew) is newer than what this
+			// pass found
+			if f, ok := same(e); ok && f.to != f.from && e.Target == f.from {
 				st.Domains[i].Target = f.to
 			}
 		}
@@ -770,17 +780,21 @@ func (d *Domains) precheck(ctx context.Context, host string) error {
 	}
 
 	// an address of this box's own, even a local one, goes on to the probe: with split-horizon DNS the box finds its
-	// LAN address where Let's Encrypt finds the public one
+	// LAN address where Let's Encrypt finds the public one. The probe connects to the addresses that lead to this
+	// box only: its own, or else its public one (any public one when it is not known), never another in the answer.
+	reach := slices.DeleteFunc(slices.Clone(ips), func(ip net.IP) bool { return !mine(ip) })
 	if !toBox {
 		if allLocal {
 			return fmt.Errorf("%s points to %s, a local address: Let's Encrypt needs this box's public address", host, ips[0])
 		}
-		if pub := d.publicIP(cctx); pub != "" && len(v4) > 0 && !slices.Contains(v4, pub) {
+		pub := d.publicIP(cctx)
+		if pub != "" && len(v4) > 0 && !slices.Contains(v4, pub) {
 			return fmt.Errorf("%s points to %s, but this box's public address is %s: change its A record", host, strings.Join(v4, ", "), pub)
 		}
+		reach = slices.DeleteFunc(slices.Clone(ips), func(ip net.IP) bool { return notPublic(ip) || pub != "" && ip.String() != pub })
 	}
 
-	reached, err := d.probe(ctx, host, ips)
+	reached, err := d.probe(ctx, host, reach)
 	if err != nil {
 		return err
 	}

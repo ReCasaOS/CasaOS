@@ -818,3 +818,95 @@ func TestTheProbeReachesTheAddressesCheckedOnly(t *testing.T) {
 		t.Fatal("no address checked, and the probe reached one")
 	}
 }
+
+func TestTheProbeConnectsToAddressesThatLeadToTheBoxOnly(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		name string
+		ips  []string
+		own  string
+		want []string
+	}{
+		{"the box's own, beside another local one", []string{"192.168.1.20", "10.0.0.99"}, "192.168.1.20", []string{"192.168.1.20"}},
+		{"its public address, beside others", []string{"10.0.0.99", "203.0.113.7", "198.51.100.20"}, "192.168.1.20", []string{"203.0.113.7"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newDomainsFixture(t)
+			var ips []net.IP
+			for _, s := range c.ips {
+				ips = append(ips, net.ParseIP(s))
+			}
+			f.dns["app.example.com"] = ips
+			f.d.OwnAddrs = func() []net.IP { return []net.IP{net.ParseIP(c.own)} }
+			var dialed []string
+			f.d.Fetch = func(_ context.Context, _ string, reach []net.IP) (string, error) {
+				for _, ip := range reach {
+					dialed = append(dialed, ip.String())
+				}
+				return "", errors.New("timeout")
+			}
+			_ = f.d.precheck(ctx, "app.example.com")
+			if !slices.Equal(dialed, c.want) {
+				t.Fatalf("the probe would connect to %v, not %v", dialed, c.want)
+			}
+		})
+	}
+}
+
+func TestAMoveFoundBeforeAnEditKeepsOffTheTargetTheEditSaved(t *testing.T) {
+	ctx := context.Background()
+	f := newDomainsFixture(t)
+	f.ca.SetFail("Order", errors.New("not now"))
+	f.compose.set("other", "9000", "http")
+	for _, h := range []string{"app.example.com", "other.example.com"} {
+		app := map[string]string{"app.example.com": "jellyfin", "other.example.com": "other"}[h]
+		if err := f.d.Add(ctx, h, app, "", true, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.compose.set("other", "9001", "http") // a move this pass follows
+	var edited atomic.Bool
+	f.compose.onList = func() {
+		if edited.CompareAndSwap(false, true) {
+			// meanwhile jellyfin moves, and the owner's edit, on the same app and port, saves where it is now
+			f.compose.set("jellyfin", "8097", "http")
+			if err := f.d.Edit(ctx, "app.example.com", "jellyfin", ""); err != nil {
+				t.Error(err)
+			}
+			f.compose.set("jellyfin", "8096", "http") // what the pass reads is older than the edit
+		}
+	}
+	f.d.pass(ctx)
+	got := map[string]string{}
+	for _, e := range f.saved(t).Domains {
+		got[e.Host] = e.Target
+	}
+	if got["app.example.com"] != "http://127.0.0.1:8097" || got["other.example.com"] != "http://127.0.0.1:9001" {
+		t.Fatalf("targets after the pass: %v", got)
+	}
+}
+
+func TestAnEditTheGatewayRefusesKeepsWhatTheAppSaid(t *testing.T) {
+	ctx := context.Background()
+	f := newDomainsFixture(t)
+	f.ca.SetFail("Order", errors.New("not now"))
+	f.compose.set("other", "9000", "http")
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.compose.remove("jellyfin")
+	f.d.pass(ctx)
+	f.gw.mu.Lock()
+	f.gw.status, f.gw.message = http.StatusBadRequest, "no"
+	f.gw.mu.Unlock()
+	if err := f.d.Edit(ctx, "app.example.com", "other", ""); err == nil {
+		t.Fatal("an edit the Gateway refused said it was done")
+	}
+	v, err := f.d.View(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := v.Domains[0].Error; !strings.Contains(e, "jellyfin is not installed") {
+		t.Fatalf("the domain still on jellyfin says: %q", e)
+	}
+}
