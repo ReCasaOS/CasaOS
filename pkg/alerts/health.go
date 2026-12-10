@@ -16,7 +16,9 @@ import (
 // The disks' SMART health (CasaOS#278): every 15 minutes LocalStorage reads each disk's SMART
 // afresh (GET /v1/disks/health, never waking a disk asleep), and the hub tells a disk too hot for
 // its kind, a count of bad sectors that went up, and SMART that can no longer be read from a disk
-// that could be read before. Disks go by their serial: sdb may be sdc after a reboot.
+// that could be read before; and, from an NVMe disk's health log, its critical warnings, spare
+// space under its threshold and its rated life 90 % then 100 % used. Disks go by their serial:
+// sdb may be sdc after a reboot.
 
 const (
 	healthEvery = 15 * time.Minute
@@ -27,8 +29,8 @@ const (
 	tempHysteresis = 5
 )
 
-// diskHealth is a disk of LocalStorage's GET /v1/disks/health. A counter the disk does not report
-// is nil; a temperature of 0 is no reading.
+// diskHealth is a disk of LocalStorage's GET /v1/disks/health. A counter the disk does not report,
+// or an older LocalStorage does not send, is nil; a temperature of 0 is no reading.
 type diskHealth struct {
 	Name          string `json:"name"`
 	Serial        string `json:"serial"`
@@ -40,6 +42,11 @@ type diskHealth struct {
 	Pending       *int64 `json:"pending"`
 	Uncorrectable *int64 `json:"uncorrectable"`
 	MediaErrors   *int64 `json:"media_errors"`
+	// the rest of an NVMe disk's health log
+	CriticalWarning         *int64 `json:"critical_warning"`
+	AvailableSpare          *int64 `json:"available_spare"`
+	AvailableSpareThreshold *int64 `json:"available_spare_threshold"`
+	PercentageUsed          *int64 `json:"percentage_used"`
 }
 
 func (d diskHealth) String() string {
@@ -67,6 +74,46 @@ var counters = []struct {
 	{"pending", "sectors waiting to be reallocated", func(d diskHealth) *int64 { return d.Pending }},
 	{"uncorrectable", "uncorrectable sectors", func(d diskHealth) *int64 { return d.Uncorrectable }},
 	{"media_errors", "media errors", func(d diskHealth) *int64 { return d.MediaErrors }},
+}
+
+// criticalWarnings are the bits of an NVMe disk's critical_warning, but the first (spare under its
+// threshold), which is told with the spare's numbers. smartctl also fails the SMART check of a disk
+// with any of them, so pollDisks tells that too: these say why.
+var criticalWarnings = []struct {
+	bits          int64
+	words, advice string
+}{
+	{0x02, "temperature outside its limits", "check its cooling"},
+	{0x04, "reliability degraded", "copy its data elsewhere and replace it"},
+	{0x08, "media now read-only", "copy its data elsewhere and replace it"},
+	{0x10, "volatile memory backup failed", "a power cut could lose data, plan to replace it"},
+	{0x20, "persistent memory region read-only or unreliable", "plan to replace it"},
+	{0x40, "of a kind not known here (bit 6)", "check the disk"},
+	{0x80, "of a kind not known here (bit 7)", "check the disk"},
+}
+
+// nvmeAlerts is what an NVMe disk's critical warning and spare space show: nothing, raised or
+// resolved, for a disk that does not send them.
+func nvmeAlerts(d diskHealth) (raise, resolve []alert) {
+	warning, spare, threshold := d.CriticalWarning, d.AvailableSpare, d.AvailableSpareThreshold
+	if warning == nil || spare == nil || threshold == nil {
+		return nil, nil
+	}
+	key := "disk:" + d.Serial + ":spare"
+	if *spare < *threshold || *warning&0x01 != 0 {
+		raise = append(raise, alert{key: key, category: Disks, sentence: fmt.Sprintf("Disk %s is running out of spare space (%d %% left, its maker's threshold is %d %%): copy its data elsewhere and replace it.", d, *spare, *threshold)})
+	} else {
+		resolve = append(resolve, alert{key: key, category: Disks, sentence: fmt.Sprintf("Resolved: disk %s has enough spare space again (%d %% left).", d, *spare)})
+	}
+	for _, w := range criticalWarnings {
+		key := fmt.Sprintf("disk:%s:warning:%x", d.Serial, w.bits)
+		if *warning&w.bits != 0 {
+			raise = append(raise, alert{key: key, category: Disks, sentence: fmt.Sprintf("Disk %s reports a critical warning, %s: %s.", d, w.words, w.advice)})
+		} else {
+			resolve = append(resolve, alert{key: key, category: Disks, sentence: fmt.Sprintf("Resolved: disk %s no longer reports this critical warning: %s.", d, w.words)})
+		}
+	}
+	return raise, resolve
 }
 
 func (h *Hub) watchHealth(ctx context.Context) {
@@ -119,7 +166,7 @@ func (h *Hub) pollHealth(ctx context.Context) {
 	_ = h.saveHealth(after) // not written: the next look compares with the old counts and tells again
 }
 
-// rise is a counter that went up, and what to put back when no channel took its alert.
+// rise is a counter or a wear level that went up, and what to put back when no channel took its alert.
 type rise struct {
 	alert
 	serial, counter string
@@ -189,6 +236,24 @@ func healthAlerts(before map[string]known, disks []diskHealth, tempHDD, tempSSD 
 			}
 			counts[c.key] = *v
 		}
+
+		warned, cleared := nvmeAlerts(d)
+		raise, resolve = append(raise, warned...), append(resolve, cleared...)
+
+		// wear only goes up: each level is told once, and "wear" keeps the highest told. Unlike the
+		// counts, a disk first seen past it is told.
+		if used := d.PercentageUsed; used != nil && *used >= 90 {
+			level, advice := int64(90), "plan to replace it"
+			if *used >= 100 {
+				level, advice = 100, "copy its data elsewhere and replace it"
+			}
+			if previous := counts["wear"]; level > previous {
+				rises = append(rises, rise{alert{key: fmt.Sprintf("disk:%s:wear:%d", d.Serial, level), category: Disks,
+					sentence: fmt.Sprintf("Disk %s has used %d %% of the life its maker rates it for: %s.", d, *used, advice)}, d.Serial, "wear", previous})
+				counts["wear"] = level
+			}
+		}
+
 		if len(counts) > 0 {
 			k.Counts = counts
 		}

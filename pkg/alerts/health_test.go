@@ -6,6 +6,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -187,5 +188,122 @@ func TestTheTemperatureThresholds(t *testing.T) {
 	writeConfigFile(t, h, `{"channels":[],"disk_threshold":90,"disk_temp_hdd":200,"disk_temp_ssd":60}`)
 	if c := h.load(); c.DiskTempHDD != 50 || c.DiskTempSSD != 60 || c.DiskThreshold != 90 {
 		t.Fatalf("a threshold out of bounds: %+v, want the default for it alone", c)
+	}
+}
+
+// nvmeOf is an NVMe disk whose health log reads as given.
+func nvmeOf(warning, spare, threshold, used int64) diskHealth {
+	return diskHealth{Name: "nvme0n1", Serial: "N1", Model: "Samsung 980", State: "ok",
+		CriticalWarning: count(warning), AvailableSpare: count(spare), AvailableSpareThreshold: count(threshold), PercentageUsed: count(used)}
+}
+
+func TestWhatAnNVMeDisksHealthLogRaises(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		disk diskHealth
+		want []string // the keys raised, without "disk:N1:"
+	}{
+		{"healthy, a real Samsung's numbers", nvmeOf(0, 100, 10, 16), nil},
+		{"a real warning: volatile memory backup failed", nvmeOf(16, 100, 10, 0), []string{"warning:10"}},
+		{"spare under its threshold", nvmeOf(0, 5, 10, 0), []string{"spare"}},
+		{"spare at its threshold", nvmeOf(0, 10, 10, 0), nil},
+		{"a threshold of 0, as an Intel Optane's", nvmeOf(0, 100, 0, 0), nil},
+		{"the spare bit alone", nvmeOf(1, 100, 10, 0), []string{"spare"}},
+		{"the spare and its bit are one alert", nvmeOf(1, 5, 10, 0), []string{"spare"}},
+		{"every other bit", nvmeOf(0xfe, 100, 10, 0), []string{"warning:10", "warning:2", "warning:20", "warning:4", "warning:40", "warning:8", "warning:80"}},
+		{"89 % used", nvmeOf(0, 100, 10, 89), nil},
+		{"90 % used", nvmeOf(0, 100, 10, 90), []string{"wear:90"}},
+		{"past 100 at first sight: the 100 alone", nvmeOf(0, 100, 10, 104), []string{"wear:100"}},
+	} {
+		raise, _, rises, _ := healthAlerts(nil, []diskHealth{tc.disk}, 50, 70)
+		for _, r := range rises {
+			raise = append(raise, r.alert)
+		}
+		var got []string
+		for _, a := range raise {
+			got = append(got, strings.TrimPrefix(a.key, "disk:N1:"))
+		}
+		slices.Sort(got)
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: raised %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// each bit resolves on its own, the two unnamed ones too
+func TestAClearedWarningBitIsResolvedAlone(t *testing.T) {
+	_, resolve, _, _ := healthAlerts(nil, []diskHealth{nvmeOf(0x80, 100, 10, 0)}, 50, 70)
+	cleared := map[string]bool{}
+	for _, a := range resolve {
+		cleared[a.key] = true
+	}
+	if !cleared["disk:N1:warning:40"] || cleared["disk:N1:warning:80"] {
+		t.Errorf("resolved %+v", resolve)
+	}
+}
+
+// an ATA disk, or a LocalStorage that does not send the log: nothing raised, resolved or forgotten
+func TestADiskWithoutAnNVMeLogSaysNothingOfIt(t *testing.T) {
+	before := map[string]known{"N1": {Counts: map[string]int64{"wear": 90}}}
+	raise, resolve, rises, after := healthAlerts(before, []diskHealth{{Name: "nvme0n1", Serial: "N1", State: "ok"}}, 50, 70)
+	if len(raise) != 0 || len(rises) != 0 || len(resolve) != 1 || resolve[0].key != "disk:N1:unreadable" || after["N1"].Counts["wear"] != 90 {
+		t.Errorf("raised %+v %+v, resolved %+v, kept %+v", raise, rises, resolve, after["N1"])
+	}
+}
+
+func TestWearIsToldOncePerLevel(t *testing.T) {
+	before := map[string]known{}
+	var told []string
+	for _, used := range []int64{89, 91, 95, 100, 104, 99} {
+		_, _, rises, after := healthAlerts(before, []diskHealth{nvmeOf(0, 100, 10, used)}, 50, 70)
+		for _, r := range rises {
+			told = append(told, r.sentence)
+		}
+		before = after
+	}
+	want := []string{
+		"Disk nvme0n1 (Samsung 980) has used 91 % of the life its maker rates it for: plan to replace it.",
+		"Disk nvme0n1 (Samsung 980) has used 100 % of the life its maker rates it for: copy its data elsewhere and replace it.",
+	}
+	if !reflect.DeepEqual(told, want) {
+		t.Errorf("told %q, want %q", told, want)
+	}
+}
+
+func TestPollingAnNVMeDisk(t *testing.T) {
+	h, o, _ := newHub(t)
+	runtimePath := t.TempDir()
+	h.RuntimePath = func() string { return runtimePath }
+	f := newLocalStorage(t, runtimePath)
+	poll := func(d diskHealth) {
+		t.Helper()
+		f.mu.Lock()
+		f.health = []diskHealth{d}
+		f.mu.Unlock()
+		h.pollHealth(context.Background())
+		h.sending.Wait()
+	}
+
+	// every channel down: the wear level waits for the next look
+	o.fail[phone], o.fail[mail] = errors.New("down"), errors.New("down")
+	poll(nvmeOf(0, 100, 10, 92))
+	delete(o.fail, phone)
+	delete(o.fail, mail)
+	poll(nvmeOf(16, 100, 10, 92))
+	poll(nvmeOf(16, 100, 10, 93))
+	poll(diskHealth{Name: "nvme0n1", Serial: "N1", State: "ok"}) // an older LocalStorage: no "resolved"
+	poll(nvmeOf(0, 100, 10, 93))
+
+	address := "\nhttp://192.168.1.20"
+	got := o.texts(phone)
+	want := []string{
+		"Disk nvme0n1 (Samsung 980) has used 92 % of the life its maker rates it for: plan to replace it." + address,
+		"Disk nvme0n1 (Samsung 980) reports a critical warning, volatile memory backup failed: a power cut could lose data, plan to replace it." + address,
+		"Resolved: disk nvme0n1 (Samsung 980) no longer reports this critical warning: volatile memory backup failed." + address,
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("sent %q, want %q", got, want)
 	}
 }
