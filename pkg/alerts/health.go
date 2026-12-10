@@ -88,7 +88,8 @@ var criticalWarnings = []struct {
 	{0x08, "media now read-only", "copy its data elsewhere and replace it"},
 	{0x10, "volatile memory backup failed", "a power cut could lose data, plan to replace it"},
 	{0x20, "persistent memory region read-only or unreliable", "plan to replace it"},
-	{0xc0, "of a kind not known here (bit 6 or 7)", "check the disk"},
+	{0x40, "of a kind not known here (bit 6)", "check the disk"},
+	{0x80, "of a kind not known here (bit 7)", "check the disk"},
 }
 
 // nvmeAlerts is what an NVMe disk's critical warning and spare space show: nothing, raised or

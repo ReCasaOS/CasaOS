@@ -210,7 +210,7 @@ func TestWhatAnNVMeDisksHealthLogRaises(t *testing.T) {
 		{"a threshold of 0, as an Intel Optane's", nvmeOf(0, 100, 0, 0), nil},
 		{"the spare bit alone", nvmeOf(1, 100, 10, 0), []string{"spare"}},
 		{"the spare and its bit are one alert", nvmeOf(1, 5, 10, 0), []string{"spare"}},
-		{"every other bit", nvmeOf(0xbe, 100, 10, 0), []string{"warning:10", "warning:2", "warning:20", "warning:4", "warning:8", "warning:c0"}},
+		{"every other bit", nvmeOf(0xfe, 100, 10, 0), []string{"warning:10", "warning:2", "warning:20", "warning:4", "warning:40", "warning:8", "warning:80"}},
 		{"89 % used", nvmeOf(0, 100, 10, 89), nil},
 		{"90 % used", nvmeOf(0, 100, 10, 90), []string{"wear:90"}},
 		{"past 100 at first sight: the 100 alone", nvmeOf(0, 100, 10, 104), []string{"wear:100"}},
@@ -227,6 +227,18 @@ func TestWhatAnNVMeDisksHealthLogRaises(t *testing.T) {
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: raised %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+// each bit resolves on its own, the two unnamed ones too
+func TestAClearedWarningBitIsResolvedAlone(t *testing.T) {
+	_, resolve, _, _ := healthAlerts(nil, []diskHealth{nvmeOf(0x80, 100, 10, 0)}, 50, 70)
+	cleared := map[string]bool{}
+	for _, a := range resolve {
+		cleared[a.key] = true
+	}
+	if !cleared["disk:N1:warning:40"] || cleared["disk:N1:warning:80"] {
+		t.Errorf("resolved %+v", resolve)
 	}
 }
 
