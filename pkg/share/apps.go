@@ -82,12 +82,13 @@ func speaksTLS(ctx context.Context, port string) bool {
 	return !errors.As(err, &notTLS)
 }
 
-// publishedPorts are the TCP ports the services of a compose project publish on the host, as AppManagement's list
-// gives it; nil when it does not read.
+// publishedPorts are the TCP ports the services of a compose project publish on the host's loopback (all its
+// addresses, or 127.0.0.1), as AppManagement's list gives it; nil when it does not read.
 func publishedPorts(compose json.RawMessage) []string {
 	var project struct {
 		Services map[string]struct {
 			Ports []struct {
+				HostIP    string `json:"host_ip"`
 				Published string `json:"published"`
 				Protocol  string `json:"protocol"`
 			} `json:"ports"`
@@ -99,7 +100,10 @@ func publishedPorts(compose json.RawMessage) []string {
 	var ports []string
 	for _, svc := range project.Services {
 		for _, p := range svc.Ports {
-			if validPort(p.Published) && (p.Protocol == "" || p.Protocol == "tcp") && !slices.Contains(ports, p.Published) {
+			// the Gateway reaches the app on 127.0.0.1: a port published on another address only may be another
+			// listener's there
+			onLoopback := p.HostIP == "" || p.HostIP == "0.0.0.0" || p.HostIP == "127.0.0.1"
+			if onLoopback && validPort(p.Published) && (p.Protocol == "" || p.Protocol == "tcp") && !slices.Contains(ports, p.Published) {
 				ports = append(ports, p.Published)
 			}
 		}

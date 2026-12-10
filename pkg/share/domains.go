@@ -108,14 +108,14 @@ type Domains struct {
 
 	// What is checked before Let's Encrypt is asked; nil is the real one. Tests replace them.
 	LookupIP func(ctx context.Context, host string) ([]net.IP, error)
-	PublicIP func(ctx context.Context) string // this box's public IPv4, "" when unknown
-	OwnAddrs func() []net.IP                  // the addresses of this box's interfaces
-	Fetch    func(ctx context.Context, url string) (string, error)
+	PublicIP func(ctx context.Context) string                                    // this box's public IPv4, "" when unknown
+	OwnAddrs func() []net.IP                                                     // the addresses of this box's interfaces
+	Fetch    func(ctx context.Context, url string, ips []net.IP) (string, error) // url from one of ips only
 
 	newClient func(key crypto.Signer) acmeAPI // nil: Let's Encrypt; tests: a fake CA
 
+	certMu sync.Mutex // an import, or a sweep: the sweep never sees an import's file before its domain says so
 	opMu   sync.Mutex // one change at a time, across its calls to the Gateway and its save
-	pushed bool       // the Gateway has the list of this run: a pass pushes it until then
 
 	mu         sync.Mutex // work, emptySince
 	work       map[string]*domainWork
@@ -183,7 +183,7 @@ func (d *Domains) read() (DomainsState, error) {
 }
 
 // change runs f on the domains, has the Gateway take the result, then saves it. Nothing is saved that the Gateway
-// refused.
+// refused, and the Gateway keeps nothing that is not saved.
 func (d *Domains) change(ctx context.Context, f func(*DomainsState) error) error {
 	d.opMu.Lock()
 	defer d.opMu.Unlock()
@@ -192,6 +192,7 @@ func (d *Domains) change(ctx context.Context, f func(*DomainsState) error) error
 	if err != nil {
 		return err
 	}
+	was := DomainsState{DashboardPublic: st.DashboardPublic, Domains: slices.Clone(st.Domains)}
 	if err := f(&st); err != nil {
 		return err
 	}
@@ -199,12 +200,15 @@ func (d *Domains) change(ctx context.Context, f func(*DomainsState) error) error
 		return err
 	}
 	if err := d.save(st); err != nil {
-		// the Gateway took a list that is not saved: the next pass gives it the saved one again
-		d.pushed = false
-		d.Wake()
+		// the Gateway gets the saved list back. Nothing wakes the loop, which would try the same change again at
+		// once: a change of its own is tried again at the next tick, and each pass pushes the saved list anyway.
+		bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if berr := d.Gateway.SetDomains(bctx, gatewayDomains(was)); berr != nil {
+			d.log("domains: the Gateway keeps a list that is not saved until the next pass", berr)
+		}
 		return err
 	}
-	d.pushed = true
 	d.Wake()
 	return nil
 }
@@ -220,14 +224,11 @@ func (d *Domains) save(st DomainsState) error {
 	return file.WriteFileAtomic(d.path(), data)
 }
 
-// pushOnce has the Gateway take the domains once a run: it keeps them over its own restarts, and every change
-// pushes them again.
-func (d *Domains) pushOnce(ctx context.Context) error {
+// push has the Gateway take the saved domains. Each pass pushes them: the Gateway keeps them over its restarts,
+// but one whose own copy does not read keeps the dashboard closed, and serves no domain, until it is pushed.
+func (d *Domains) push(ctx context.Context) error {
 	d.opMu.Lock()
 	defer d.opMu.Unlock()
-	if d.pushed {
-		return nil
-	}
 	st, err := d.read()
 	if err != nil {
 		return err
@@ -236,7 +237,6 @@ func (d *Domains) pushOnce(ctx context.Context) error {
 	if errors.Is(err, ErrGatewayNoDomains) && len(st.Domains) == 0 {
 		err = nil // an older Gateway, and nothing to serve
 	}
-	d.pushed = err == nil
 	return err
 }
 
@@ -328,18 +328,15 @@ func (d *Domains) Edit(ctx context.Context, host, app, port string) error {
 		return err
 	}
 
-	err = d.change(ctx, func(st *DomainsState) error {
+	return d.change(ctx, func(st *DomainsState) error {
 		i := index(st, hostOf(host))
 		if i < 0 {
 			return ErrNoDomain
 		}
 		st.Domains[i].App, st.Domains[i].Port, st.Domains[i].Target = app, port, target
+		d.setWork(st.Domains[i].Host, func(w *domainWork) { w.appErr = "" })
 		return nil
 	})
-	if err == nil {
-		d.setWork(hostOf(host), func(w *domainWork) { w.appErr = "" })
-	}
-	return err
 }
 
 // Remove forgets host and its certificates.
@@ -367,6 +364,8 @@ func (d *Domains) Remove(ctx context.Context, host string) error {
 // Import serves the owner's own certificate for host instead of Let's Encrypt's. The Gateway checks it as the
 // HTTPS port's, and keeps it.
 func (d *Domains) Import(ctx context.Context, host, certPEM, keyPEM string) error {
+	d.certMu.Lock() // the Gateway writes the file before the domain says imported
+	defer d.certMu.Unlock()
 	host = hostOf(host)
 	st, err := d.read()
 	if err != nil {
@@ -383,13 +382,10 @@ func (d *Domains) Import(ctx context.Context, host, certPEM, keyPEM string) erro
 
 // UseLetsEncrypt goes back to Let's Encrypt for host, and forgets its import.
 func (d *Domains) UseLetsEncrypt(ctx context.Context, host string) error {
-	host = hostOf(host)
-	if err := d.setCert(ctx, host, CertLetsEncrypt); err != nil {
+	if err := d.setCert(ctx, hostOf(host), CertLetsEncrypt); err != nil {
 		return err
 	}
-	if err := os.Remove(d.certPath(host, true)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		d.log("domains: cannot remove an imported certificate", err)
-	}
+	d.sweep() // the import goes, unless the owner imported again meanwhile
 	return nil
 }
 
@@ -560,15 +556,15 @@ func (d *Domains) Run(ctx context.Context) {
 	}
 }
 
-// pass pushes the domains once a run (the Gateway keeps them over its restarts), follows the apps to their
-// ports, sweeps the certificates of domains gone, and gets or renews what Let's Encrypt must issue.
+// pass pushes the domains, sweeps the certificates no domain uses, follows the apps to their ports, and gets or
+// renews what Let's Encrypt must issue.
 func (d *Domains) pass(ctx context.Context) error {
 	st, err := d.read()
 	if err != nil {
 		return err
 	}
 
-	if err := d.pushOnce(ctx); err != nil {
+	if err := d.push(ctx); err != nil {
 		return err
 	}
 	d.sweep() // also once the last domain is gone: a request under way as it went may have left its files
@@ -607,8 +603,9 @@ func (d *Domains) followApps(ctx context.Context, st DomainsState) {
 		return
 	}
 
-	type move struct{ app, port, to string }
-	targets := map[string]move{}
+	type found struct{ app, port, to, reason string }
+	seen := map[string]found{}
+	moved := false
 	for _, e := range st.Domains {
 		reason, to := "", ""
 		if i := slices.IndexFunc(apps, func(a Installed) bool { return a.Name == e.App }); i < 0 {
@@ -616,19 +613,31 @@ func (d *Domains) followApps(ctx context.Context, st DomainsState) {
 		} else if to, err = domainTarget(ctx, apps[i], e.Port); err != nil {
 			reason = "the app " + e.App + ": " + err.Error()
 		}
-		d.setWork(e.Host, func(w *domainWork) { w.appErr = reason })
-		if to != e.Target {
-			targets[e.Host] = move{e.App, e.Port, to}
+		seen[e.Host] = found{e.App, e.Port, to, reason}
+		moved = moved || to != e.Target
+	}
+	// what was found holds for a domain still pointed at that app and port: one the owner pointed elsewhere since
+	// the list was read keeps what they chose, and says nothing of the app it left
+	same := func(e DomainEntry) (found, bool) {
+		f, ok := seen[e.Host]
+		return f, ok && f.app == e.App && f.port == e.Port
+	}
+	d.opMu.Lock()
+	if cur, err := d.read(); err == nil {
+		for _, e := range cur.Domains {
+			if f, ok := same(e); ok {
+				d.setWork(e.Host, func(w *domainWork) { w.appErr = f.reason })
+			}
 		}
 	}
-	if len(targets) == 0 {
+	d.opMu.Unlock()
+	if !moved {
 		return
 	}
 	if err := d.change(ctx, func(st *DomainsState) error {
 		for i, e := range st.Domains {
-			// a domain the owner pointed elsewhere since the list was read keeps what they chose
-			if m, ok := targets[e.Host]; ok && m.app == e.App && m.port == e.Port {
-				st.Domains[i].Target = m.to
+			if f, ok := same(e); ok {
+				st.Domains[i].Target = f.to
 			}
 		}
 		return nil
@@ -637,9 +646,12 @@ func (d *Domains) followApps(ctx context.Context, st DomainsState) {
 	}
 }
 
-// sweep removes the certificates of domains no longer set (one being issued as its domain was removed). It reads
-// the list under the lock of the changes: a domain added and imported meanwhile keeps its files.
+// sweep removes the certificates no domain uses: those of domains gone (one being issued as its domain was
+// removed), and the import of a domain back on Let's Encrypt. It reads the list under the lock of the changes,
+// after any import under way: what a domain uses then stays.
 func (d *Domains) sweep() {
+	d.certMu.Lock()
+	defer d.certMu.Unlock()
 	d.opMu.Lock()
 	defer d.opMu.Unlock()
 	st, err := d.read()
@@ -649,11 +661,14 @@ func (d *Domains) sweep() {
 	dir := filepath.Dir(d.certPath("x", false))
 	entries, _ := os.ReadDir(dir)
 	for _, f := range entries {
-		host, ok := strings.CutSuffix(f.Name(), ".acme.pem")
-		if !ok {
-			host, ok = strings.CutSuffix(f.Name(), ".imported.pem")
+		keep := true
+		if host, ok := strings.CutSuffix(f.Name(), ".acme.pem"); ok {
+			keep = index(&st, host) >= 0
+		} else if host, ok := strings.CutSuffix(f.Name(), ".imported.pem"); ok {
+			i := index(&st, host)
+			keep = i >= 0 && st.Domains[i].Cert == CertImported
 		}
-		if ok && index(&st, host) < 0 {
+		if !keep {
 			_ = os.Remove(filepath.Join(dir, f.Name()))
 		}
 	}
@@ -765,7 +780,7 @@ func (d *Domains) precheck(ctx context.Context, host string) error {
 		}
 	}
 
-	reached, err := d.probe(ctx, host)
+	reached, err := d.probe(ctx, host, ips)
 	if err != nil {
 		return err
 	}
@@ -782,8 +797,9 @@ func notPublic(ip net.IP) bool {
 	return !a.IsValid() || a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsUnspecified() || cgnat.Contains(a)
 }
 
-// probe serves a token of its own as a challenge of host and fetches it as Let's Encrypt would, from this box.
-func (d *Domains) probe(ctx context.Context, host string) (bool, error) {
+// probe serves a token of its own as a challenge of host and fetches it as Let's Encrypt would, from this box, at
+// the addresses precheck looked at.
+func (d *Domains) probe(ctx context.Context, host string, ips []net.IP) (bool, error) {
 	token, keyAuth := randomToken(), randomToken()+"."+randomToken()
 	if err := d.Gateway.SetChallenge(ctx, host, token, keyAuth); err != nil {
 		return false, err
@@ -800,7 +816,7 @@ func (d *Domains) probe(ctx context.Context, host string) (bool, error) {
 	if fetch == nil {
 		fetch = fetchPlain
 	}
-	body, err := fetch(fctx, "http://"+host+"/.well-known/acme-challenge/"+token)
+	body, err := fetch(fctx, "http://"+host+"/.well-known/acme-challenge/"+token, ips)
 	return err == nil && body == keyAuth, nil
 }
 
@@ -810,13 +826,31 @@ func randomToken() string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-// fetchPlain is the body of a 200 at url, redirects not followed.
-func fetchPlain(ctx context.Context, url string) (string, error) {
+// fetchPlain is the body of a 200 at url, redirects not followed. It connects to ips only: DNS asked a second time
+// could answer another address than the one checked.
+func fetchPlain(ctx context.Context, url string, ips []net.IP) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", err
 	}
-	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	var dialer net.Dialer
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+		_, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		err = errors.New("no address to reach")
+		for _, ip := range ips {
+			conn, derr := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			err = derr
+		}
+		return nil, err
+	}}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err

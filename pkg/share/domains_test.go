@@ -95,7 +95,7 @@ func (g *fakeDomainGateway) seen() []string {
 }
 
 // fetch is port 80 of the box as Let's Encrypt reaches it: the challenges the Gateway serves.
-func (g *fakeDomainGateway) fetch(_ context.Context, raw string) (string, error) {
+func (g *fakeDomainGateway) fetch(_ context.Context, raw string, _ []net.IP) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return "", err
@@ -412,7 +412,7 @@ func TestPrecheckSaysWhatIsInTheWayWithoutAskingLetsEncrypt(t *testing.T) {
 				c.want = "port 80 of app.example.com does not answer"
 			}
 			if !c.port {
-				f.d.Fetch = func(context.Context, string) (string, error) { return "", errors.New("timeout") }
+				f.d.Fetch = func(context.Context, string, []net.IP) (string, error) { return "", errors.New("timeout") }
 			}
 			if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
 				t.Fatal(err)
@@ -503,7 +503,20 @@ func TestAnImportedCertificateStopsLetsEncrypt(t *testing.T) {
 	if got := f.gw.last(t).Domains[0].Cert; got != CertImported {
 		t.Fatalf("the Gateway serves %s", got)
 	}
+	// the files the Gateway and Let's Encrypt left: both stay while the import is served
+	imported, issued := f.d.certPath("app.example.com", true), f.d.certPath("app.example.com", false)
+	os.MkdirAll(filepath.Dir(imported), 0o700)
+	for _, p := range []string{imported, issued} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	f.d.pass(ctx)
+	for _, p := range []string{imported, issued} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("a pass removed a certificate the domain uses: %v", err)
+		}
+	}
 	if strings.Contains(f.log.joined(), "Order:") {
 		t.Fatalf("Let's Encrypt was asked for an imported domain: %s", f.log.joined())
 	}
@@ -512,6 +525,9 @@ func TestAnImportedCertificateStopsLetsEncrypt(t *testing.T) {
 	}
 	if err := f.d.UseLetsEncrypt(ctx, "app.example.com"); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(imported); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("back to Let's Encrypt, the import stays: %v", err)
 	}
 	f.d.pass(ctx)
 	if !strings.Contains(f.log.joined(), "Order:app.example.com") {
@@ -560,22 +576,23 @@ func TestAnOlderGatewayWithoutDomains(t *testing.T) {
 	}
 }
 
-func TestDomainsPushOnceARunAndAfterAFailure(t *testing.T) {
+func TestEachPassGivesTheGatewayTheSavedList(t *testing.T) {
 	ctx := context.Background()
 	f := newDomainsFixture(t)
 	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	f.ca.SetFail("Order", errors.New("not now"))
-	// A new run of casaos pushes the list once, then only on changes.
+	// A new run of casaos pushes the list, and so does each pass: a Gateway whose own copy did not read has
+	// nothing, and keeps the dashboard closed, until it is pushed.
 	d2 := &Domains{Root: f.d.Root, Gateway: f.d.Gateway, Apps: f.d.Apps, Now: f.clock, work: map[string]*domainWork{},
 		wake: make(chan struct{}, 1), newClient: f.ca.newClient, LookupIP: f.d.LookupIP, PublicIP: f.d.PublicIP,
 		OwnAddrs: f.d.OwnAddrs, Fetch: f.d.Fetch}
 	before := f.gw.pushed()
 	d2.pass(ctx)
 	d2.pass(ctx)
-	if n := f.gw.pushed() - before; n != 1 {
-		t.Fatalf("pushed %d times in a run with no change", n)
+	if n := f.gw.pushed() - before; n != 2 {
+		t.Fatalf("pushed %d times in 2 passes", n)
 	}
 }
 
@@ -585,6 +602,7 @@ func TestAListTheBoxCannotSaveIsPushedBackToTheGateway(t *testing.T) {
 	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
+	<-f.d.wake
 	// the Gateway takes the next list, then the disk refuses it: a folder stands where domains.json goes
 	path := f.d.path()
 	f.gw.onPush = func() {
@@ -595,14 +613,49 @@ func TestAListTheBoxCannotSaveIsPushedBackToTheGateway(t *testing.T) {
 	if err := f.d.SetDashboardPublic(ctx, true, true); err == nil {
 		t.Fatal("a change that was not saved said it was")
 	}
-	os.RemoveAll(path)
-	os.Rename(path+".kept", path)
-
-	if err := f.d.pass(ctx); err != nil {
-		t.Fatal(err)
-	}
 	if f.gw.last(t).DashboardPublic {
 		t.Fatal("the Gateway keeps the list that was not saved")
+	}
+	if len(f.d.wake) > 0 {
+		t.Fatal("a change that was not saved wakes the loop, which would try it again at once")
+	}
+}
+
+func TestAMoveTheBoxCannotSaveIsTriedAtTheTickOnly(t *testing.T) {
+	ctx := context.Background()
+	f := newDomainsFixture(t)
+	f.ca.SetFail("Order", errors.New("not now"))
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	<-f.d.wake
+	f.compose.set("jellyfin", "8097", "http") // a move to follow, which the disk refuses
+	path := f.d.path()
+	n := 0
+	f.gw.onPush = func() {
+		switch n++; n % 3 {
+		case 2: // the move: a folder stands where domains.json goes
+			os.Rename(path, path+".kept")
+			os.MkdirAll(filepath.Join(path, "busy"), 0o700)
+		case 0: // the saved list goes back
+			os.RemoveAll(path)
+			os.Rename(path+".kept", path)
+		}
+	}
+	before := f.gw.pushed()
+	for range 3 {
+		if err := f.d.pass(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if len(f.d.wake) > 0 {
+			t.Fatal("a move that was not saved wakes the loop at once")
+		}
+	}
+	if got := f.gw.pushed() - before; got != 9 {
+		t.Fatalf("%d pushes in 3 passes: each pass pushes the list, the move and the saved list back", got)
+	}
+	if got := f.gw.last(t).Domains[0].Target; got != "http://127.0.0.1:8096" {
+		t.Fatalf("the Gateway keeps a target that is not saved: %s", got)
 	}
 }
 
@@ -710,5 +763,58 @@ func TestAnAppIsToldHTTPSByTheCertificateItShows(t *testing.T) {
 	}
 	if answersTLS(ctx, portOf(plain)) {
 		t.Fatal("an app over plain HTTP was taken for HTTPS")
+	}
+}
+
+func TestAnAppErrorIsNotPinnedOnTheAppTheOwnerChoseSince(t *testing.T) {
+	ctx := context.Background()
+	f := newDomainsFixture(t)
+	f.ca.SetFail("Order", errors.New("not now"))
+	f.compose.set("other", "9000", "http")
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.compose.remove("jellyfin")
+	var edited atomic.Bool // the owner points the domain at an app that is there while the pass looks
+	f.compose.onList = func() {
+		if edited.CompareAndSwap(false, true) {
+			if err := f.d.Edit(ctx, "app.example.com", "other", ""); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	f.d.pass(ctx)
+	v, err := f.d.View(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := v.Domains[0].Error; strings.Contains(e, "jellyfin") {
+		t.Fatalf("a domain on the app chosen says: %s", e)
+	}
+}
+
+func TestPortsPublishedOnAnotherAddressOnlyAreNotTheAppsOnLoopback(t *testing.T) {
+	compose := json.RawMessage(`{"services":{"app":{"ports":[
+		{"published":"8080"},
+		{"host_ip":"0.0.0.0","published":"8081"},
+		{"host_ip":"127.0.0.1","published":"8082"},
+		{"host_ip":"192.168.1.10","published":"8083"},
+		{"host_ip":"::","published":"8084"},
+		{"published":"8085","protocol":"udp"}]}}}`)
+	if got := publishedPorts(compose); !slices.Equal(got, []string{"8080", "8081", "8082"}) {
+		t.Fatalf("published on loopback: %v", got)
+	}
+}
+
+func TestTheProbeReachesTheAddressesCheckedOnly(t *testing.T) {
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "token.key") }))
+	t.Cleanup(app.Close)
+	_, port, _ := net.SplitHostPort(app.Listener.Addr().String())
+	url := "http://box.invalid:" + port + "/.well-known/acme-challenge/token" // a name DNS does not answer
+	if got, err := fetchPlain(context.Background(), url, []net.IP{net.ParseIP("127.0.0.1")}); err != nil || got != "token.key" {
+		t.Fatalf("the address checked was not reached: %q, %v", got, err)
+	}
+	if _, err := fetchPlain(context.Background(), url, nil); err == nil {
+		t.Fatal("no address checked, and the probe reached one")
 	}
 }
