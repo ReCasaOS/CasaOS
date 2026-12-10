@@ -103,23 +103,33 @@ func (h *Hub) pollHealth(ctx context.Context) {
 	if getWithin(ctx, address+"/v1/disks/health", runtimePath, &model.Result{Data: &disks}) != nil {
 		return
 	}
-	before := h.loadHealth()
-	raise, resolve, after := healthAlerts(before, disks, c.DiskTempHDD, c.DiskTempSSD)
-	if err := h.saveHealth(after); err != nil {
-		return // told again next time rather than lost: the counts stay the old ones
-	}
+	raise, resolve, rises, after := healthAlerts(h.loadHealth(), disks, c.DiskTempHDD, c.DiskTempSSD)
 	for _, a := range resolve {
 		h.resolve(a)
 	}
 	for _, a := range raise {
 		h.raise(a)
 	}
+	// a rise is told once, for good: one no channel took keeps the old count, to be told at the next look
+	for _, r := range rises {
+		if !h.raiseAs(r.alert, true, "") {
+			after[r.serial].Counts[r.counter] = r.previous
+		}
+	}
+	_ = h.saveHealth(after) // not written: the next look compares with the old counts and tells again
+}
+
+// rise is a counter that went up, and what to put back when no channel took its alert.
+type rise struct {
+	alert
+	serial, counter string
+	previous        int64
 }
 
 // healthAlerts is what one look shows, given what the previous ones left (by serial), and what the
 // next one compares with. A disk without a serial is not followed: nothing would tell it apart
 // after a reboot; nor are disks that share one, as some cheap USB enclosures do.
-func healthAlerts(before map[string]known, disks []diskHealth, tempHDD, tempSSD int) (raise, resolve []alert, after map[string]known) {
+func healthAlerts(before map[string]known, disks []diskHealth, tempHDD, tempSSD int) (raise, resolve []alert, rises []rise, after map[string]known) {
 	after = make(map[string]known, len(before))
 	for serial, k := range before {
 		after[serial] = k // a disk absent from this look keeps what it had
@@ -174,8 +184,8 @@ func healthAlerts(before map[string]known, disks []diskHealth, tempHDD, tempSSD 
 			}
 			if previous, seen := counts[c.key]; seen && *v > previous {
 				// each new count is its own alert: a second rise within six hours is not held back
-				raise = append(raise, alert{key: fmt.Sprintf("disk:%s:%s:%d", d.Serial, c.key, *v), category: Disks,
-					sentence: fmt.Sprintf("Disk %s has %d %s, up from %d: copy its data elsewhere and plan to replace it.", d, *v, c.words, previous)})
+				rises = append(rises, rise{alert{key: fmt.Sprintf("disk:%s:%s:%d", d.Serial, c.key, *v), category: Disks,
+					sentence: fmt.Sprintf("Disk %s has %d %s, up from %d: copy its data elsewhere and plan to replace it.", d, *v, c.words, previous)}, d.Serial, c.key, previous})
 			}
 			counts[c.key] = *v
 		}
@@ -184,7 +194,7 @@ func healthAlerts(before map[string]known, disks []diskHealth, tempHDD, tempSSD 
 		}
 		after[d.Serial] = k
 	}
-	return raise, resolve, after
+	return raise, resolve, rises, after
 }
 
 func (h *Hub) healthPath() string {

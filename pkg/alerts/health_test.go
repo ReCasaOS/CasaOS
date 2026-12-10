@@ -2,6 +2,7 @@ package alerts
 
 import (
 	"context"
+	"errors"
 	"os"
 	"reflect"
 	"slices"
@@ -32,11 +33,14 @@ func TestWhatTheDisksHealthShows(t *testing.T) {
 	// two enclosures that give the same serial: neither is followed
 	twins := []diskHealth{{Name: "sdx", Serial: "TWIN", Temperature: 99, State: "ok"}, {Name: "sdy", Serial: "TWIN", Temperature: 30, State: "ok"}}
 
-	raise, resolve, after := healthAlerts(before, append([]diskHealth{usb, nvme, hdd, {Name: "sdz", State: "ok", Temperature: 99}}, twins...), 50, 70)
+	raise, resolve, rises, after := healthAlerts(before, append([]diskHealth{usb, nvme, hdd, {Name: "sdz", State: "ok", Temperature: 99}}, twins...), 50, 70)
 
+	if len(rises) != 1 || rises[0].key != "disk:WD-1:reallocated:8" || rises[0].previous != 3 || rises[0].counter != "reallocated" ||
+		rises[0].sentence != "Disk sdb (WDC WD40) has 8 reallocated sectors, up from 3: copy its data elsewhere and plan to replace it." {
+		t.Errorf("rises %+v", rises)
+	}
 	if got, want := sentences(raise), []string{
 		"disk:U1:unreadable The SMART of disk sdc (Elements) can no longer be read: check its cable, its enclosure or its power.",
-		"disk:WD-1:reallocated:8 Disk sdb (WDC WD40) has 8 reallocated sectors, up from 3: copy its data elsewhere and plan to replace it.",
 		"disk:WD-1:temp Disk sdb (WDC WD40) is at 51 °C, at or above the 50 °C set for a hard disk: check its cooling.",
 	}; !reflect.DeepEqual(got, want) {
 		t.Errorf("raised %q, want %q", got, want)
@@ -71,7 +75,7 @@ func TestADiskNeverReadOrAsleepOrMissedOnceIsNotToldUnreadable(t *testing.T) {
 		{"asleep", known{Readable: true, Misses: 1}, "asleep"},
 		{"no SMART", known{Readable: true}, "no_smart"},
 	} {
-		raise, _, after := healthAlerts(map[string]known{"S": tc.before}, []diskHealth{{Name: "sdb", Serial: "S", State: tc.state}}, 50, 70)
+		raise, _, _, after := healthAlerts(map[string]known{"S": tc.before}, []diskHealth{{Name: "sdb", Serial: "S", State: tc.state}}, 50, 70)
 		if len(raise) != 0 || after["S"].Readable != tc.before.Readable {
 			t.Errorf("%s: raised %+v, kept %+v", tc.name, raise, after["S"])
 		}
@@ -80,7 +84,7 @@ func TestADiskNeverReadOrAsleepOrMissedOnceIsNotToldUnreadable(t *testing.T) {
 
 func TestATemperatureBetweenTheThresholdAndFiveUnderSaysNothing(t *testing.T) {
 	for temp, want := range map[int]string{0: "", 49: "", 46: "", 45: "resolve", 50: "raise"} {
-		raise, resolve, _ := healthAlerts(nil, []diskHealth{{Name: "sdb", Serial: "S", Rotational: true, Temperature: temp, State: "asleep"}}, 50, 70)
+		raise, resolve, _, _ := healthAlerts(nil, []diskHealth{{Name: "sdb", Serial: "S", Rotational: true, Temperature: temp, State: "asleep"}}, 50, 70)
 		got := ""
 		if len(raise) > 0 {
 			got = "raise"
@@ -126,6 +130,11 @@ func TestPollingTheDisksHealth(t *testing.T) {
 	h2.pollHealth(context.Background())
 	h = h2
 	poll(hot(44, 2))
+	// every channel down: the rise to 5 is kept for the next look, not lost
+	o.fail[phone], o.fail[mail] = errors.New("down"), errors.New("down")
+	poll(hot(44, 5))
+	delete(o.fail, phone)
+	delete(o.fail, mail)
 	poll(hot(44, 5))
 
 	got := o.texts(phone)
