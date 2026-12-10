@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -257,15 +258,20 @@ func syncGuestMapping(refuseGuests bool) (bool, error) {
 	return true, os.WriteFile(sambaConfigFile, []byte(updated), 0o644)
 }
 
+var (
+	guestMappingNever   = regexp.MustCompile(`(?m)^([ \t]*)map to guest = never([ \t]*)$`)
+	guestMappingBadUser = regexp.MustCompile(`(?m)^([ \t]*)map to guest = bad user([ \t]*)$`)
+)
+
 // withGuestMapping rewrites the guest mapping line CasaOS' smb.conf template
-// writes, and nothing else.
+// writes, as a whole line only: the same words inside another setting's value
+// are left alone.
 func withGuestMapping(conf string, refuseGuests bool) string {
-	from, to := "map to guest = never", "map to guest = bad user"
 	if refuseGuests {
-		from, to = to, from
+		return guestMappingBadUser.ReplaceAllString(conf, "${1}map to guest = never${2}")
 	}
 
-	return strings.ReplaceAll(conf, from, to)
+	return guestMappingNever.ReplaceAllString(conf, "${1}map to guest = bad user${2}")
 }
 
 // shareKeptOwner says whether a protected share's folder belongs to somebody

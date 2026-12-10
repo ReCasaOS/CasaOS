@@ -398,4 +398,10 @@ func TestWithGuestMapping(t *testing.T) {
 	if got := withGuestMapping(open, false); got != open {
 		t.Errorf("already bad user: got\n%s", got)
 	}
+
+	other := "[global]\n   comment = map to guest = never\n   map to guest = never\n"
+	want := "[global]\n   comment = map to guest = never\n   map to guest = bad user\n"
+	if got := withGuestMapping(other, false); got != want {
+		t.Errorf("the words inside another value changed: got\n%s", got)
+	}
 }
