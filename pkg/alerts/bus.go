@@ -233,7 +233,7 @@ func (h *Hub) onEvent(name string, properties map[string]string) {
 		h.resolve(a)
 	case slices.Contains(logsEvents, name):
 		m, b, _ := h.MasterLink()
-		h.raiseWith(a, logsLink(m, b, h.Address(), properties["app:name"], h.Now()))
+		h.raiseWith(a, logsLink(m, b, h.dashboard(), properties["app:name"], h.Now()))
 	default:
 		h.raise(a)
 	}

@@ -286,3 +286,57 @@ func TestResourcesCanBeTurnedOffAndAnUnknownCategoryIsIgnored(t *testing.T) {
 		t.Fatalf("file = %s, want no weather", data)
 	}
 }
+
+func TestTheDashboardAddressTypedIsMadeAURLOrRefused(t *testing.T) {
+	for typed, want := range map[string]string{
+		"":                            "",
+		"  ":                          "",
+		"192.168.1.10":                "http://192.168.1.10",
+		"192.168.1.10:8080":           "http://192.168.1.10:8080",
+		"nas.lan":                     "http://nas.lan",
+		"[fd00::1]:81":                "http://[fd00::1]:81",
+		" https://nas.example.com/ ":  "https://nas.example.com",
+		"https://example.com/casaos/": "https://example.com/casaos",
+		"HTTP://Nas.Lan:80":           "http://Nas.Lan:80",
+	} {
+		if got, err := dashboardURL(typed); err != nil || got != want {
+			t.Errorf("dashboardURL(%q) = %q, %v, want %q", typed, got, err, want)
+		}
+	}
+	for _, typed := range []string{
+		"ftp://nas.lan", "javascript:alert(1)", "file:///etc/passwd", "https://user:pw@nas.lan",
+		"https://nas.lan/?x=1", "https://nas.lan/#/apps", "nas lan", "nas.lan:0", "nas.lan:70000",
+		"nas.lan:", "-nas.lan", "256.1.1.1", "192.168.1", "http://10.0.0.300:81", "nas_box.lan", "https://", "http://<b>/", "nas.lan\n.evil",
+	} {
+		if got, err := dashboardURL(typed); err == nil {
+			t.Errorf("dashboardURL(%q) = %q, want a refusal", typed, got)
+		}
+	}
+}
+
+func TestTheDashboardAddressSetReplacesThePickedOneAndCanBeCleared(t *testing.T) {
+	h, o, _ := newHub(t)
+
+	status, err := h.Update(Change{DashboardURL: new("https://nas.example.com")})
+	if err != nil || status.DashboardURL != "https://nas.example.com" {
+		t.Fatalf("PUT answered %+v, %v", status, err)
+	}
+	raise(h, alert{key: "full", category: Disks, sentence: "Full."})
+	died(h, "app:container-died")
+	if _, err := h.Update(Change{DashboardURL: new("")}); err != nil {
+		t.Fatal(err)
+	}
+	raise(h, alert{key: "other", category: Apps, sentence: "Other."})
+
+	want := []string{
+		"Full.\nhttps://nas.example.com",
+		"Immich stopped unexpectedly (container immich-server), exit code 1.\nhttps://nas.example.com/#/logs?app=immich&at=2026-09-25T06:00:00Z",
+		"Other.\nhttp://192.168.1.20",
+	}
+	if got := o.texts(phone); !reflect.DeepEqual(got, want) {
+		t.Fatalf("sent %q, want %q", got, want)
+	}
+	if _, err := h.Update(Change{DashboardURL: new("ftp://nas")}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("an ftp address: %v, want ErrInvalid", err)
+	}
+}
