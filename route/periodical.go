@@ -37,6 +37,7 @@ func SendAllHardwareStatusBySocket() {
 			}
 		}
 	}
+	service.MarkDefaultRoute(newNet)
 	cpu := service.MyService.System().GetCpuPercent()
 
 	var cpuModel = "arm"

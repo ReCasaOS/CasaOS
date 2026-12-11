@@ -16,6 +16,7 @@ type IOCountersStat struct {
 	Fifoout     uint64 `json:"fifoout"`     // total number of FIFO buffers errors while sending
 	State       string `json:"state"`
 	Time        int64  `json:"time"`
+	Default     bool   `json:"default"` // the box's default route leaves by this card
 }
 
 // IOCountersFrom copies what gopsutil counted for one interface. It used to be a
