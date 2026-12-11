@@ -19,10 +19,10 @@ var (
 const routeUp = 0x1
 
 // MarkDefaultRoute sets Default on the card the box's default route leaves by: IPv4's,
-// or IPv6's when IPv4 has none on any card. Among several the lowest metric wins, as in
-// the kernel. A route on anything that is not a listed card (a VPN) is passed over.
-// shortcut: a default route on a bridge, a bond or a VLAN marks no card; follow
-// /sys/class/net/<name>/lower_* if boxes need it.
+// or IPv6's when IPv4 has none. Among several the lowest metric wins, as in the kernel.
+// A default route that leaves by something that is not a listed card (a bridge, a bond,
+// a VLAN, a VPN) marks none: another card's higher route is not the one in use.
+// shortcut: follow /sys/class/net/<name>/lower_* if boxes behind a bridge need the mark.
 func MarkDefaultRoute(cards []model.IOCountersStat) {
 	for _, table := range []struct {
 		path string
@@ -36,7 +36,7 @@ func MarkDefaultRoute(cards []model.IOCountersStat) {
 		if err != nil {
 			continue
 		}
-		best, lowest := -1, uint64(math.MaxUint64)
+		via, lowest := "", uint64(math.MaxUint64)
 		for _, line := range strings.Split(string(content), "\n") {
 			f := strings.Fields(line)
 			if len(f) < table.columns || strings.Trim(f[table.destination], "0") != "" || strings.Trim(f[table.mask], "0") != "" {
@@ -47,14 +47,12 @@ func MarkDefaultRoute(cards []model.IOCountersStat) {
 			if flagsErr != nil || metricErr != nil || flags&routeUp == 0 || metric >= lowest {
 				continue
 			}
-			for i := range cards {
-				if cards[i].Name == f[table.iface] {
-					best, lowest = i, metric
-				}
-			}
+			via, lowest = f[table.iface], metric
 		}
-		if best >= 0 {
-			cards[best].Default = true
+		if via != "" {
+			for i := range cards {
+				cards[i].Default = cards[i].Name == via
+			}
 			return
 		}
 	}

@@ -14,7 +14,8 @@ func TestMarkDefaultRoute(t *testing.T) {
 	t.Cleanup(func() { procNetRoute, procNetIPv6Route = v4, v6 })
 
 	for _, test := range []struct{ name, ipv4, ipv6, want string }{
-		{"the lowest metric of a card wins, over a VPN and over IPv6", "ipv4-two-cards", "ipv6-wifi", "eth0"},
+		{"the lowest metric wins, over IPv6", "ipv4-two-cards", "ipv6-wifi", "eth0"},
+		{"the preferred route leaves by a bridge: no card is marked, whatever else has a route", "ipv4-bridge", "ipv6-wifi", ""},
 		{"IPv6 alone, a route that is down does not count", "ipv4-down", "ipv6-wifi", "wlan0"},
 		{"no default route", "ipv4-down", "missing", ""},
 	} {
