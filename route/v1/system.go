@@ -483,6 +483,7 @@ func GetSystemUtilization(ctx echo.Context) error {
 			}
 		}
 	}
+	service.MarkDefaultRoute(newNet)
 
 	data["net"] = newNet
 	systemMap := service.MyService.Notify().GetSystemTempMap()
@@ -554,6 +555,7 @@ func GetSystemNetInfo(ctx echo.Context) error {
 			}
 		}
 	}
+	service.MarkDefaultRoute(newNet)
 
 	return ctx.JSON(http.StatusOK, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: newNet})
 }
