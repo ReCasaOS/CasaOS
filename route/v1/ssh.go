@@ -217,6 +217,26 @@ var wsLoginWait = 10 * time.Second
 
 const wsLoginMaxBytes = 64 << 10
 
+// A shell where nothing is typed or printed sends nothing, and a reverse proxy cuts a silent
+// websocket (nginx after 60 s by default): a ping holds it open, and the browser answers it itself.
+var wsPingEvery = 30 * time.Second
+
+// pingWs pings until done is closed or the socket takes no more. WriteControl may run beside the writer of the output.
+func pingWs(wsConn *websocket.Conn, done <-chan struct{}) {
+	tick := time.NewTicker(wsPingEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-tick.C:
+			if wsConn.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)) != nil {
+				return
+			}
+		}
+	}
+}
+
 // readWsLogin reads the login the dashboard sends as the socket's first message.
 func readWsLogin(wsConn *websocket.Conn, l *sshLogin) bool {
 	wsConn.SetReadLimit(wsLoginMaxBytes)
@@ -284,6 +304,9 @@ func WsSsh(ctx echo.Context) error {
 	go ssConn.ReceiveWsMsg(wsConn, logBuff, quitChan)
 	go ssConn.SendComboOutput(wsConn, quitChan)
 	go ssConn.SessionWait(quitChan)
+	done := make(chan struct{})
+	defer close(done)
+	go pingWs(wsConn, done)
 
 	<-quitChan
 	return nil

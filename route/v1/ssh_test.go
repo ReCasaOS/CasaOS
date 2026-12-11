@@ -230,6 +230,39 @@ func TestWsSshFirstMessageLogin(t *testing.T) {
 	}
 }
 
+func TestWsSshPingsAnIdleShell(t *testing.T) {
+	every := wsPingEvery
+	wsPingEvery = 20 * time.Millisecond
+	t.Cleanup(func() { wsPingEvery = every })
+	box := newTestBox(t)
+	c, _, err := websocket.DefaultDialer.Dial(wsServer(t)+"?username=pwuser&port="+box.port+"&password=pw", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	pings := make(chan struct{}, 1)
+	c.SetPingHandler(func(string) error {
+		select {
+		case pings <- struct{}{}:
+		default:
+		}
+		return nil
+	})
+	// the handler runs while the socket is read
+	go func() {
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+	select {
+	case <-pings:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no ping on an idle shell")
+	}
+}
+
 func TestWsSshPasswordInQueryStillWorks(t *testing.T) {
 	box := newTestBox(t)
 	c, _, err := websocket.DefaultDialer.Dial(wsServer(t)+"?username=pwuser&password=pw&port="+box.port, nil)
