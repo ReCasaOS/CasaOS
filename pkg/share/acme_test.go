@@ -99,6 +99,15 @@ func (f *fakeACME) DNS01(ctx context.Context, authzURL string) (string, string, 
 	}
 	return "chal-1", "txt-value-1", nil
 }
+
+// HTTP01 is DNS01 for an HTTP-01 challenge: a token and its key authorization.
+func (f *fakeACME) HTTP01(ctx context.Context, authzURL string) (string, string, string, error) {
+	if err := f.step("HTTP01", ":"+authzURL); err != nil || f.AuthzValid {
+		return "", "", "", err
+	}
+	return "chal-1", "token-1", "token-1.thumbprint", nil
+}
+
 func (f *fakeACME) Accept(ctx context.Context, challengeURI, authzURL string) error {
 	return f.step("Accept", "")
 }

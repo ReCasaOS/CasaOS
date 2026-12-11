@@ -1,0 +1,926 @@
+package share
+
+import (
+	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ReCasaOS/CasaOS/pkg/utils/file"
+)
+
+// The owner's domains (CasaOS#294): a name the owner holds, pointed at an app of this box and served by the
+// Gateway over HTTPS, with a certificate from Let's Encrypt by HTTP-01 or one the owner imports. Domains keeps
+// the list, gets and renews the certificates, and pushes the list to the Gateway, which serves it. Once there is
+// a domain, the Gateway answers the dashboard on local addresses only, unless the owner keeps it open.
+
+const (
+	CertLetsEncrypt = "letsencrypt"
+	CertImported    = "imported"
+
+	DomainsFile = "domains.json"
+
+	maxDomains  = 100
+	domainsTick = 15 * time.Minute
+	// an empty list of apps that lasts this long is the last app removed, not AppManagement loading at boot
+	appsGoneAfter = 5 * time.Minute
+	retryFloor    = 15 * time.Minute // Let's Encrypt takes 5 failed validations of a name an hour: never sooner than this
+	checkTimeout  = 10 * time.Second
+)
+
+var (
+	ErrBadDomain        = errors.New("this is not a domain name: type it as app.example.com")
+	ErrDomainExists     = errors.New("this domain is already set")
+	ErrNoDomain         = errors.New("no such domain")
+	ErrDomainShared     = errors.New("this name belongs to public sharing: choose a name of your own")
+	ErrDomainDashboard  = errors.New("you are opening the dashboard by this name, and the domain would take it over: open the dashboard by its address first")
+	ErrTooManyDomains   = fmt.Errorf("no more than %d domains", maxDomains)
+	ErrPortNotPublished = errors.New("the app does not publish this port")
+	ErrNotLocal         = errors.New("you are connected from outside your network: closing the dashboard to the internet would cut you off. Connect from your network or through a VPN first")
+	ErrGatewayNoDomains = errors.New("the gateway on this box does not support domains yet: update ReCasaOS")
+)
+
+// ErrGatewaySaid is a refusal of the Gateway, in its own words: a certificate that does not check, a plain port
+// that speaks HTTPS. Its text never quotes a key.
+type ErrGatewaySaid struct{ Message string }
+
+func (e ErrGatewaySaid) Error() string { return e.Message }
+
+// DomainsState is domains.json.
+type DomainsState struct {
+	DashboardPublic bool          `json:"dashboard_public"` // the owner keeps the dashboard open to the internet
+	Domains         []DomainEntry `json:"domains"`
+}
+
+type DomainEntry struct {
+	Host   string `json:"host"`
+	App    string `json:"app"`
+	Port   string `json:"port,omitempty"` // "" follows the app's web port
+	Cert   string `json:"cert"`           // CertLetsEncrypt or CertImported
+	Target string `json:"target"`         // where the app was last found; "" when it is gone
+}
+
+// DomainsView is what the API answers.
+type DomainsView struct {
+	DashboardPublic bool         `json:"dashboard_public"`
+	Locked          bool         `json:"locked"`       // the dashboard answers local addresses only
+	CallerLocal     bool         `json:"caller_local"` // the one asking is on the local network or a VPN, as the Gateway says
+	TOSURL          string       `json:"tos_url"`
+	Domains         []DomainView `json:"domains"`
+}
+
+type DomainView struct {
+	Host     string     `json:"host"`
+	App      string     `json:"app"`
+	Port     string     `json:"port"`
+	Cert     string     `json:"cert"`
+	State    string     `json:"state"` // pending, valid, expired or none
+	NotAfter *time.Time `json:"not_after"`
+	Issuer   string     `json:"issuer"`
+	Error    string     `json:"error"`
+	NextTry  *time.Time `json:"next_try"` // no request to Let's Encrypt before
+}
+
+// Domains is the owner's domains; DefaultDomains is the box's.
+type Domains struct {
+	Root    string
+	Gateway Gateway
+	Apps    Apps
+	Share   *Service // whose names are not the owner's to take; nil: none
+	Now     func() time.Time
+	Log     func(msg string, err error)
+
+	// What is checked before Let's Encrypt is asked; nil is the real one. Tests replace them.
+	LookupIP func(ctx context.Context, host string) ([]net.IP, error)
+	PublicIP func(ctx context.Context) string                                    // this box's public IPv4, "" when unknown
+	OwnAddrs func() []net.IP                                                     // the addresses of this box's interfaces
+	Fetch    func(ctx context.Context, url string, ips []net.IP) (string, error) // url from one of ips only
+
+	newClient func(key crypto.Signer) acmeAPI // nil: Let's Encrypt; tests: a fake CA
+
+	certMu sync.Mutex // an import, or a sweep: the sweep never sees an import's file before its domain says so
+	opMu   sync.Mutex // one change at a time, across its calls to the Gateway and its save
+
+	mu         sync.Mutex // work, emptySince
+	work       map[string]*domainWork
+	emptySince time.Time // since when AppManagement lists no app at all; zero: it lists some
+	wake       chan struct{}
+}
+
+// domainWork is where a domain's certificate stands in this run; the loop's, read by View under mu.
+type domainWork struct {
+	acme     *ACME
+	checking bool
+	checkErr string    // why Let's Encrypt was not asked
+	appErr   string    // the app is gone, or no longer publishes the port
+	next     time.Time // no attempt before
+	last     time.Time // the last attempt
+	delay    time.Duration
+}
+
+var DefaultDomains = NewDomains("/", Default)
+
+// NewDomains keeps the domains and their certificates under root, beside sh's sharing, through its Gateway and Apps.
+func NewDomains(root string, sh *Service) *Domains {
+	return &Domains{Root: root, Gateway: sh.Gateway, Apps: sh.Apps, Share: sh, work: map[string]*domainWork{}, wake: make(chan struct{}, 1)}
+}
+
+func (d *Domains) now() time.Time {
+	if d.Now != nil {
+		return d.Now()
+	}
+	return time.Now()
+}
+
+func (d *Domains) log(msg string, err error) {
+	if d.Log != nil {
+		d.Log(msg, err)
+	}
+}
+
+func (d *Domains) path() string { return filepath.Join(d.Root, "var/lib/casaos/domains", DomainsFile) }
+
+// certPath is the file of host's certificate and key from one source; the Gateway names it the same
+// (common.DomainCertPath).
+func (d *Domains) certPath(host string, imported bool) string {
+	ext := ".acme.pem"
+	if imported {
+		ext = ".imported.pem"
+	}
+	return filepath.Join(d.Root, "var/lib/casaos/tls/domains", filepath.Base(host)+ext) // a checked name: Base changes nothing
+}
+
+// read is domains.json; none is no domain. A file that does not read is an error, and changes nothing anywhere.
+func (d *Domains) read() (DomainsState, error) {
+	var st DomainsState
+	data, err := os.ReadFile(d.path())
+	if errors.Is(err, fs.ErrNotExist) {
+		return st, nil
+	}
+	if err == nil {
+		err = json.Unmarshal(data, &st)
+	}
+	if err != nil {
+		return DomainsState{}, fmt.Errorf("the domains could not be read: %w", err)
+	}
+	return st, nil
+}
+
+// change runs f on the domains, has the Gateway take the result, then saves it. Nothing is saved that the Gateway
+// refused, and the Gateway keeps nothing that is not saved.
+func (d *Domains) change(ctx context.Context, f func(*DomainsState) error) error {
+	return d.commit(ctx, f, nil)
+}
+
+// commit is change, then done once the change is saved, still under the lock of the changes.
+func (d *Domains) commit(ctx context.Context, f func(*DomainsState) error, done func()) error {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+
+	st, err := d.read()
+	if err != nil {
+		return err
+	}
+	was := DomainsState{DashboardPublic: st.DashboardPublic, Domains: slices.Clone(st.Domains)}
+	if err := f(&st); err != nil {
+		return err
+	}
+	if err := d.Gateway.SetDomains(ctx, gatewayDomains(st)); err != nil {
+		return err
+	}
+	if err := d.save(st); err != nil {
+		// the Gateway gets the saved list back. Nothing wakes the loop, which would try the same change again at
+		// once: a change of its own is tried again at the next tick, and each pass pushes the saved list anyway.
+		bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if berr := d.Gateway.SetDomains(bctx, gatewayDomains(was)); berr != nil {
+			d.log("domains: the Gateway keeps a list that is not saved until the next pass", berr)
+		}
+		return err
+	}
+	if done != nil {
+		done()
+	}
+	d.Wake()
+	return nil
+}
+
+func (d *Domains) save(st DomainsState) error {
+	data, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(d.path()), 0o700); err != nil {
+		return err
+	}
+	return file.WriteFileAtomic(d.path(), data)
+}
+
+// push has the Gateway take the saved domains. Each pass pushes them: the Gateway keeps them over its restarts,
+// but one whose own copy does not read keeps the dashboard closed, and serves no domain, until it is pushed.
+func (d *Domains) push(ctx context.Context) error {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+	st, err := d.read()
+	if err != nil {
+		return err
+	}
+	err = d.Gateway.SetDomains(ctx, gatewayDomains(st))
+	if errors.Is(err, ErrGatewayNoDomains) && len(st.Domains) == 0 {
+		err = nil // an older Gateway, and nothing to serve
+	}
+	return err
+}
+
+func gatewayDomains(st DomainsState) GatewayDomains {
+	c := GatewayDomains{DashboardPublic: st.DashboardPublic, Domains: make([]GatewayDomain, 0, len(st.Domains))}
+	for _, e := range st.Domains {
+		c.Domains = append(c.Domains, GatewayDomain{Host: e.Host, Target: e.Target, Cert: e.Cert})
+	}
+	return c
+}
+
+func index(st *DomainsState, host string) int {
+	return slices.IndexFunc(st.Domains, func(e DomainEntry) bool { return e.Host == host })
+}
+
+var domainPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
+
+// domainName is s lowercased, without a trailing dot, when it is a name Let's Encrypt can issue for alone (not
+// an address, not a wildcard).
+func domainName(s string) (string, error) {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
+	if len(h) > 253 || !domainPattern.MatchString(h) || net.ParseIP(h) != nil {
+		return "", ErrBadDomain
+	}
+	return h, nil
+}
+
+// hostOf is the name in a Host header, without its port.
+func hostOf(h string) string {
+	if name, _, err := net.SplitHostPort(h); err == nil {
+		h = name
+	}
+	return strings.TrimSuffix(strings.ToLower(h), ".")
+}
+
+// Add points host at app: its web port when port is "", else one it publishes. dashboardHost is the name the
+// owner is using for the dashboard. The first domain closes the dashboard to the internet (Option A) only when
+// the owner adds it from a local address: from outside, they would be cut off (a server rented in a data
+// centre, reached by its public address alone), so it stays open, and the page says how to close it.
+func (d *Domains) Add(ctx context.Context, host, app, port string, callerLocal bool, dashboardHost string) error {
+	host, err := domainName(host)
+	if err != nil {
+		return err
+	}
+	if host == hostOf(dashboardHost) {
+		return ErrDomainDashboard
+	}
+	if d.shared(host) {
+		return ErrDomainShared
+	}
+	target, err := d.target(ctx, app, port)
+	if err != nil {
+		return err
+	}
+
+	return d.change(ctx, func(st *DomainsState) error {
+		if index(st, host) >= 0 {
+			return ErrDomainExists
+		}
+		if len(st.Domains) >= maxDomains {
+			return ErrTooManyDomains
+		}
+		if len(st.Domains) == 0 {
+			st.DashboardPublic = !callerLocal
+		}
+		st.Domains = append(st.Domains, DomainEntry{Host: host, App: app, Port: port, Cert: CertLetsEncrypt, Target: target})
+		return nil
+	})
+}
+
+// shared reports a name under the domain of public sharing: the relay's, not the owner's.
+func (d *Domains) shared(host string) bool {
+	if d.Share == nil {
+		return false
+	}
+	st := d.Share.read()
+	for _, under := range []string{st.Host, shareDomain(st)} {
+		if under != "" && (host == under || strings.HasSuffix(host, "."+under)) {
+			return true
+		}
+	}
+	return false
+}
+
+// Edit points host at another app or port.
+func (d *Domains) Edit(ctx context.Context, host, app, port string) error {
+	target, err := d.target(ctx, app, port)
+	if err != nil {
+		return err
+	}
+
+	host = hostOf(host)
+	return d.commit(ctx, func(st *DomainsState) error {
+		i := index(st, host)
+		if i < 0 {
+			return ErrNoDomain
+		}
+		st.Domains[i].App, st.Domains[i].Port, st.Domains[i].Target = app, port, target
+		return nil
+	}, func() { d.setWork(host, func(w *domainWork) { w.appErr = "" }) }) // what the app said goes once the edit holds
+}
+
+// Remove forgets host and its certificates.
+func (d *Domains) Remove(ctx context.Context, host string) error {
+	host = hostOf(host)
+	err := d.change(ctx, func(st *DomainsState) error {
+		i := index(st, host)
+		if i < 0 {
+			return ErrNoDomain
+		}
+		st.Domains = slices.Delete(st.Domains, i, i+1)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	d.mu.Lock()
+	delete(d.work, host)
+	d.mu.Unlock()
+	d.sweep() // against the list as it is then: the same name added again keeps its certificates
+	return nil
+}
+
+// Import serves the owner's own certificate for host instead of Let's Encrypt's. The Gateway checks it as the
+// HTTPS port's, and keeps it.
+func (d *Domains) Import(ctx context.Context, host, certPEM, keyPEM string) error {
+	d.certMu.Lock() // the Gateway writes the file before the domain says imported
+	defer d.certMu.Unlock()
+	host = hostOf(host)
+	st, err := d.read()
+	if err != nil {
+		return err
+	}
+	if index(&st, host) < 0 {
+		return ErrNoDomain
+	}
+	if err := d.Gateway.ImportDomainCert(ctx, host, certPEM, keyPEM); err != nil {
+		return err
+	}
+	return d.setCert(ctx, host, CertImported)
+}
+
+// UseLetsEncrypt goes back to Let's Encrypt for host, and forgets its import.
+func (d *Domains) UseLetsEncrypt(ctx context.Context, host string) error {
+	if err := d.setCert(ctx, hostOf(host), CertLetsEncrypt); err != nil {
+		return err
+	}
+	d.sweep() // the import goes, unless the owner imported again meanwhile
+	return nil
+}
+
+func (d *Domains) setCert(ctx context.Context, host, cert string) error {
+	return d.change(ctx, func(st *DomainsState) error {
+		i := index(st, host)
+		if i < 0 {
+			return ErrNoDomain
+		}
+		st.Domains[i].Cert = cert
+		return nil
+	})
+}
+
+// Retry asks for host's certificate again at once, or 15 minutes after the last request to Let's Encrypt.
+func (d *Domains) Retry(host string) error {
+	host = hostOf(host)
+	st, err := d.read()
+	if err != nil {
+		return err
+	}
+	if index(&st, host) < 0 {
+		return ErrNoDomain
+	}
+	d.setWork(host, func(w *domainWork) {
+		if floor := w.last.Add(retryFloor); w.next.After(floor) {
+			w.next = floor
+		}
+	})
+	d.Wake()
+	return nil
+}
+
+// SetDashboardPublic keeps the dashboard open to the internet, or closes it to all but local addresses; closing
+// it is refused to a caller who is not local, who would be cut off.
+func (d *Domains) SetDashboardPublic(ctx context.Context, public, callerLocal bool) error {
+	if !public && !callerLocal {
+		return ErrNotLocal
+	}
+	return d.change(ctx, func(st *DomainsState) error {
+		st.DashboardPublic = public
+		return nil
+	})
+}
+
+// target is where the Gateway reaches app on port ("" its web port).
+func (d *Domains) target(ctx context.Context, app, port string) (string, error) {
+	apps, err := d.Apps.List(ctx)
+	if err != nil {
+		return "", err
+	}
+	i := slices.IndexFunc(apps, func(a Installed) bool { return a.Name == app })
+	if i < 0 {
+		return "", ErrUnknownApp
+	}
+	return domainTarget(ctx, apps[i], port)
+}
+
+func domainTarget(ctx context.Context, a Installed, port string) (string, error) {
+	if port == "" || port == a.Port {
+		if a.Port == "" {
+			return "", ErrNoPort
+		}
+		return target(a), nil
+	}
+	if !slices.Contains(a.Ports, port) {
+		return "", ErrPortNotPublished
+	}
+	if answersTLS(ctx, port) {
+		return "https://127.0.0.1:" + port, nil
+	}
+	return "http://127.0.0.1:" + port, nil
+}
+
+// answersTLS reports a TLS server on 127.0.0.1:port: one that shows a certificate, trusted or not (an app's is
+// mostly its own); nothing is sent.
+func answersTLS(ctx context.Context, port string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	d := tls.Dialer{Config: &tls.Config{ServerName: "localhost"}}
+	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", port))
+	var shown *tls.CertificateVerificationError
+	if errors.As(err, &shown) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
+// Wake makes Run look at the domains now. It never blocks.
+func (d *Domains) Wake() {
+	select {
+	case d.wake <- struct{}{}:
+	default:
+	}
+}
+
+// View is the domains and where each certificate stands.
+func (d *Domains) View(callerLocal bool) (DomainsView, error) {
+	st, err := d.read()
+	if err != nil {
+		return DomainsView{}, err
+	}
+	v := DomainsView{DashboardPublic: st.DashboardPublic, Locked: len(st.Domains) > 0 && !st.DashboardPublic,
+		CallerLocal: callerLocal, TOSURL: TOSURL, Domains: make([]DomainView, 0, len(st.Domains))}
+	now := d.now()
+	for _, e := range st.Domains {
+		dv := DomainView{Host: e.Host, App: e.App, Port: e.Port, Cert: e.Cert, State: "none"}
+		var w domainWork
+		var acmeErr string
+		d.mu.Lock()
+		if p := d.work[e.Host]; p != nil {
+			w = *p
+		}
+		d.mu.Unlock()
+		if w.acme != nil {
+			st := w.acme.Status()
+			w.checking = w.checking || st.Pending
+			acmeErr = st.Error
+		}
+
+		if leaf := readLeaf(d.certPath(e.Host, e.Cert == CertImported)); leaf != nil {
+			dv.NotAfter, dv.Issuer, dv.State = &leaf.NotAfter, leaf.Issuer.CommonName, "valid"
+			if now.After(leaf.NotAfter) {
+				dv.State = "expired"
+			}
+		}
+		if e.Cert == CertLetsEncrypt {
+			if w.checking {
+				dv.State = "pending"
+			}
+			if w.next.After(now) {
+				dv.NextTry = &w.next
+			}
+		}
+		for _, msg := range []string{w.appErr, w.checkErr, acmeErr} {
+			if msg != "" && (e.Cert == CertLetsEncrypt || msg == w.appErr) {
+				dv.Error = msg
+				break
+			}
+		}
+		v.Domains = append(v.Domains, dv)
+	}
+	return v, nil
+}
+
+// Run keeps the Gateway to the domains and their certificates until ctx is done: at once, every 15 minutes and
+// on every change; sooner after the Gateway did not answer.
+func (d *Domains) Run(ctx context.Context) {
+	for {
+		wait := domainsTick
+		if err := d.pass(ctx); err != nil && ctx.Err() == nil {
+			d.log("domains: the Gateway does not take the domains yet", err)
+			wait = 30 * time.Second
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		case <-d.wake:
+			t.Stop()
+		}
+	}
+}
+
+// pass pushes the domains, sweeps the certificates no domain uses, follows the apps to their ports, and gets or
+// renews what Let's Encrypt must issue.
+func (d *Domains) pass(ctx context.Context) error {
+	st, err := d.read()
+	if err != nil {
+		return err
+	}
+
+	if err := d.push(ctx); err != nil {
+		return err
+	}
+	d.sweep() // also once the last domain is gone: a request under way as it went may have left its files
+	if len(st.Domains) == 0 {
+		return nil
+	}
+
+	d.followApps(ctx, st)
+
+	for _, e := range st.Domains {
+		if e.Cert == CertLetsEncrypt {
+			d.renew(ctx, e.Host)
+		}
+	}
+	return nil
+}
+
+// followApps moves each domain to its app's port when the app changed it, and to nowhere when the app is gone.
+// AppManagement lists no app while it loads at boot: an empty list counts once it has lasted appsGoneAfter, as
+// when the last app was removed.
+func (d *Domains) followApps(ctx context.Context, st DomainsState) {
+	apps, err := d.Apps.List(ctx)
+	if err != nil {
+		return
+	}
+	d.mu.Lock()
+	since := d.emptySince
+	switch {
+	case len(apps) > 0:
+		d.emptySince = time.Time{}
+	case since.IsZero():
+		d.emptySince = d.now()
+	}
+	d.mu.Unlock()
+	if len(apps) == 0 && (since.IsZero() || d.now().Sub(since) < appsGoneAfter) {
+		return
+	}
+
+	type found struct{ app, port, from, to, reason string }
+	seen := map[string]found{}
+	moved := false
+	for _, e := range st.Domains {
+		reason, to := "", ""
+		if i := slices.IndexFunc(apps, func(a Installed) bool { return a.Name == e.App }); i < 0 {
+			reason = "the app " + e.App + " is not installed"
+		} else if to, err = domainTarget(ctx, apps[i], e.Port); err != nil {
+			reason = "the app " + e.App + ": " + err.Error()
+		}
+		seen[e.Host] = found{e.App, e.Port, e.Target, to, reason}
+		moved = moved || to != e.Target
+	}
+	// what was found holds for a domain still pointed at that app and port: one the owner pointed elsewhere since
+	// the list was read keeps what they chose, and says nothing of the app it left
+	same := func(e DomainEntry) (found, bool) {
+		f, ok := seen[e.Host]
+		return f, ok && f.app == e.App && f.port == e.Port
+	}
+	d.opMu.Lock()
+	if cur, err := d.read(); err == nil {
+		for _, e := range cur.Domains {
+			if f, ok := same(e); ok {
+				d.setWork(e.Host, func(w *domainWork) { w.appErr = f.reason })
+			}
+		}
+	}
+	d.opMu.Unlock()
+	if !moved {
+		return
+	}
+	if err := d.change(ctx, func(st *DomainsState) error {
+		for i, e := range st.Domains {
+			// a target saved since the list was read (the owner's edit found the app anew) is newer than what this
+			// pass found
+			if f, ok := same(e); ok && f.to != f.from && e.Target == f.from {
+				st.Domains[i].Target = f.to
+			}
+		}
+		return nil
+	}); err != nil {
+		d.log("domains: cannot follow an app to its port", err)
+	}
+}
+
+// sweep removes the certificates no domain uses: those of domains gone (one being issued as its domain was
+// removed), and the import of a domain back on Let's Encrypt. It reads the list under the lock of the changes,
+// after any import under way: what a domain uses then stays.
+func (d *Domains) sweep() {
+	d.certMu.Lock()
+	defer d.certMu.Unlock()
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+	st, err := d.read()
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(d.certPath("x", false))
+	entries, _ := os.ReadDir(dir)
+	for _, f := range entries {
+		keep := true
+		if host, ok := strings.CutSuffix(f.Name(), ".acme.pem"); ok {
+			keep = index(&st, host) >= 0
+		} else if host, ok := strings.CutSuffix(f.Name(), ".imported.pem"); ok {
+			i := index(&st, host)
+			keep = i >= 0 && st.Domains[i].Cert == CertImported
+		}
+		if !keep {
+			_ = os.Remove(filepath.Join(dir, f.Name()))
+		}
+	}
+}
+
+func (d *Domains) setWork(host string, f func(*domainWork)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	w := d.work[host]
+	if w == nil {
+		path := d.certPath(host, false)
+		w = &domainWork{delay: retryMin, acme: &ACME{AccountFile: filepath.Join(d.Root, "var/lib/casaos/domains/acme-account.json"),
+			KeyFile: path, CertFile: path, HTTP: d.Gateway, Now: d.Now, newClient: d.newClient}}
+		d.work[host] = w
+	}
+	f(w)
+}
+
+// renew gets host's certificate when there is none or it ends within 30 days. Let's Encrypt is asked only once
+// precheck finds nothing in the way; after it refused, again in an hour, then two, up to a day.
+func (d *Domains) renew(ctx context.Context, host string) {
+	// the pass read the list before an earlier domain's request: one removed or imported since asks nothing
+	if !d.wantsLetsEncrypt(host) {
+		return
+	}
+
+	var a *ACME
+	var next time.Time
+	d.setWork(host, func(w *domainWork) { a, next = w.acme, w.next })
+	now := d.now()
+	if !a.Needs(host, now) {
+		d.setWork(host, func(w *domainWork) { w.checkErr = "" })
+		return
+	}
+	if now.Before(next) {
+		return
+	}
+
+	d.setWork(host, func(w *domainWork) { w.checking = true })
+	defer d.setWork(host, func(w *domainWork) { w.checking = false })
+
+	if err := d.precheck(ctx, host); err != nil {
+		d.setWork(host, func(w *domainWork) { w.checkErr = err.Error() })
+		return
+	}
+	if !d.wantsLetsEncrypt(host) { // removed or imported while it was checked
+		return
+	}
+	d.setWork(host, func(w *domainWork) { w.checkErr, w.last = "", now })
+
+	actx, cancel := context.WithTimeout(ctx, attemptTimeout)
+	err := a.ObtainName(actx, host)
+	cancel()
+	d.setWork(host, func(w *domainWork) {
+		switch {
+		case err == nil:
+			w.next, w.delay = time.Time{}, retryMin
+		case ctx.Err() == nil:
+			w.next, w.delay = d.now().Add(w.delay), min(w.delay*2, retryMax)
+		}
+	})
+}
+
+// wantsLetsEncrypt reports that host is set, with a certificate from Let's Encrypt.
+func (d *Domains) wantsLetsEncrypt(host string) bool {
+	st, err := d.read()
+	i := index(&st, host)
+	return err == nil && i >= 0 && st.Domains[i].Cert == CertLetsEncrypt
+}
+
+// precheck says why Let's Encrypt cannot validate host now, without asking it: no attempt is spent on a domain
+// that does not point to this box, or whose port 80 does not answer. nil when nothing is in the way, or when
+// this box cannot tell: a router does not always let a box reach its own public address.
+func (d *Domains) precheck(ctx context.Context, host string) error {
+	cctx, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
+
+	ips, err := d.lookupIP(cctx, host)
+	if err != nil || len(ips) == 0 {
+		return fmt.Errorf("%s has no address in DNS yet: add an A record that points to this box's public address", host)
+	}
+
+	own := d.ownAddrs()
+	mine := func(ip net.IP) bool { return slices.ContainsFunc(own, ip.Equal) }
+	var v4 []string
+	var toBox, toBoxPublic, allLocal = false, false, true
+	for _, ip := range ips {
+		switch {
+		case mine(ip):
+			toBox = true
+			toBoxPublic = toBoxPublic || !notPublic(ip)
+		case ip.To4() == nil && !notPublic(ip):
+			return fmt.Errorf("%s has an AAAA record, %s, that is not this box, and Let's Encrypt tries it first: remove it, or point it to this box's IPv6 address", host, ip)
+		}
+		allLocal = allLocal && notPublic(ip)
+		if ip.To4() != nil {
+			v4 = append(v4, ip.String())
+		}
+	}
+
+	// an address of this box's own, even a local one, goes on to the probe: with split-horizon DNS the box finds its
+	// LAN address where Let's Encrypt finds the public one. The probe connects to the addresses that lead to this
+	// box only: its own, or else its public one (any public one when it is not known), never another in the answer.
+	reach := slices.DeleteFunc(slices.Clone(ips), func(ip net.IP) bool { return !mine(ip) })
+	if !toBox {
+		if allLocal {
+			return fmt.Errorf("%s points to %s, a local address: Let's Encrypt needs this box's public address", host, ips[0])
+		}
+		pub := d.publicIP(cctx)
+		if pub != "" && len(v4) > 0 && !slices.Contains(v4, pub) {
+			return fmt.Errorf("%s points to %s, but this box's public address is %s: change its A record", host, strings.Join(v4, ", "), pub)
+		}
+		reach = slices.DeleteFunc(slices.Clone(ips), func(ip net.IP) bool { return notPublic(ip) || pub != "" && ip.String() != pub })
+	}
+
+	reached, err := d.probe(ctx, host, reach)
+	if err != nil {
+		return err
+	}
+	if !reached && toBoxPublic {
+		return fmt.Errorf("port 80 of %s does not answer: the dashboard must listen on port 80, and the firewall let it through", host)
+	}
+	return nil
+}
+
+// notPublic is an address Let's Encrypt cannot reach: loopback, private, link-local or CGNAT.
+func notPublic(ip net.IP) bool {
+	a, _ := netip.AddrFromSlice(ip)
+	a = a.Unmap()
+	return !a.IsValid() || a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsUnspecified() || cgnat.Contains(a)
+}
+
+// probe serves a token of its own as a challenge of host and fetches it as Let's Encrypt would, from this box, at
+// the addresses precheck looked at.
+func (d *Domains) probe(ctx context.Context, host string, ips []net.IP) (bool, error) {
+	token, keyAuth := randomToken(), randomToken()+"."+randomToken()
+	if err := d.Gateway.SetChallenge(ctx, host, token, keyAuth); err != nil {
+		return false, err
+	}
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		_ = d.Gateway.ClearChallenge(cctx, host, token)
+	}()
+
+	fctx, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
+	fetch := d.Fetch
+	if fetch == nil {
+		fetch = fetchPlain
+	}
+	body, err := fetch(fctx, "http://"+host+"/.well-known/acme-challenge/"+token, ips)
+	return err == nil && body == keyAuth, nil
+}
+
+func randomToken() string {
+	b := make([]byte, 32)
+	_, _ = rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// fetchPlain is the body of a 200 at url, redirects not followed. It connects to ips only: DNS asked a second time
+// could answer another address than the one checked.
+func fetchPlain(ctx context.Context, url string, ips []net.IP) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", err
+	}
+	var dialer net.Dialer
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+		_, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		err = errors.New("no address to reach")
+		for _, ip := range ips {
+			conn, derr := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			err = derr
+		}
+		return nil, err
+	}}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("answered %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	return strings.TrimSpace(string(body)), err
+}
+
+func (d *Domains) lookupIP(ctx context.Context, host string) ([]net.IP, error) {
+	if d.LookupIP != nil {
+		return d.LookupIP(ctx, host)
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	ips := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		ips = append(ips, a.IP)
+	}
+	return ips, err
+}
+
+func (d *Domains) ownAddrs() []net.IP {
+	if d.OwnAddrs != nil {
+		return d.OwnAddrs()
+	}
+	addrs, _ := net.InterfaceAddrs()
+	ips := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok {
+			ips = append(ips, n.IP)
+		}
+	}
+	return ips
+}
+
+// publicIP asks api.ipify.org, as CasaOS always did (pkg/utils/ip_helper), only while a domain waits for a
+// certificate.
+func (d *Domains) publicIP(ctx context.Context) string {
+	if d.PublicIP != nil {
+		return d.PublicIP(ctx)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.ipify.org", nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64))
+	if ip := net.ParseIP(strings.TrimSpace(string(body))); ip != nil && ip.To4() != nil {
+		return ip.String()
+	}
+	return ""
+}

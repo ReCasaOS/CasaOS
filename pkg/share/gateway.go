@@ -247,3 +247,60 @@ type errGatewayAnswer struct {
 func (e errGatewayAnswer) Error() string {
 	return fmt.Sprintf("gateway answered %d: %s", e.status, e.message)
 }
+
+// GatewayDomains is the body of PUT /v1/gateway/domains: the owner's domains, pushed whole.
+type GatewayDomains struct {
+	DashboardPublic bool            `json:"dashboard_public"`
+	Domains         []GatewayDomain `json:"domains"`
+}
+
+type GatewayDomain struct {
+	Host   string `json:"host"`
+	Target string `json:"target"`
+	Cert   string `json:"cert"`
+}
+
+// SetDomains replaces the Gateway's domains.
+func (g Gateway) SetDomains(ctx context.Context, c GatewayDomains) error {
+	body, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	return g.domainCall(ctx, http.MethodPut, "/v1/gateway/domains", body, http.StatusNoContent)
+}
+
+// SetChallenge serves keyAuth at http://<host>/.well-known/acme-challenge/<token> (ACME's HTTPChallenges).
+func (g Gateway) SetChallenge(ctx context.Context, host, token, keyAuth string) error {
+	body, _ := json.Marshal(map[string]string{"key_authorization": keyAuth})
+	return g.domainCall(ctx, http.MethodPut, "/v1/gateway/domains/"+url.PathEscape(host)+"/challenges/"+url.PathEscape(token), body, http.StatusNoContent)
+}
+
+// ClearChallenge stops serving token for host.
+func (g Gateway) ClearChallenge(ctx context.Context, host, token string) error {
+	return g.domainCall(ctx, http.MethodDelete, "/v1/gateway/domains/"+url.PathEscape(host)+"/challenges/"+url.PathEscape(token), nil, http.StatusNoContent)
+}
+
+// ImportDomainCert has the Gateway check and keep the owner's certificate for host.
+func (g Gateway) ImportDomainCert(ctx context.Context, host, certPEM, keyPEM string) error {
+	body, _ := json.Marshal(map[string]string{"certificate": certPEM, "key": keyPEM})
+	return g.domainCall(ctx, http.MethodPut, "/v1/gateway/domains/"+url.PathEscape(host)+"/certificate", body, http.StatusOK)
+}
+
+// domainCall is call for the domain routes: a Gateway without them answers 404 or 405 (one with them says
+// "no such domain"), and its refusals come back in its words.
+func (g Gateway) domainCall(ctx context.Context, method, path string, body []byte, ok int) error {
+	status, message, err := internalCall(ctx, g.RuntimePath(), external.ManagementURLFilename, method, path, body, callTimeout)
+	switch {
+	case err != nil:
+		return fmt.Errorf("gateway: %w", err)
+	case status == ok:
+		return nil
+	case status == http.StatusNotFound && message == ErrNoDomain.Error():
+		return ErrNoDomain
+	case status == http.StatusNotFound || status == http.StatusMethodNotAllowed:
+		return ErrGatewayNoDomains
+	case status == http.StatusBadRequest && message != "":
+		return ErrGatewaySaid{message}
+	}
+	return fmt.Errorf("gateway answered %d: %s", status, message)
+}

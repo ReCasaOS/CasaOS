@@ -1,0 +1,189 @@
+package v1
+
+import (
+	"errors"
+	"net/http"
+
+	"github.com/ReCasaOS/CasaOS/pkg/share"
+	"github.com/labstack/echo/v4"
+)
+
+// Domains is the owner's domains the routes answer for; tests replace it.
+var Domains = share.DefaultDomains
+
+// localHeader is set to "1" by the Gateway on a request from a local address (its rule, the one that closes
+// the dashboard to the internet); it never passes on what a client sent.
+const localHeader = "X-Casaos-Local"
+
+func callerLocal(ctx echo.Context) bool { return ctx.Request().Header.Get(localHeader) == "1" }
+
+// GetDomains answers the owner's domains, the state of each certificate, and whether the dashboard is closed to
+// the internet.
+//
+// @Summary domains: the owner's domains
+// @Produce application/json
+// @Tags domains
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Router /domains [get]
+func GetDomains(ctx echo.Context) error {
+	v, err := Domains.View(callerLocal(ctx))
+	if err != nil {
+		return domainFail(ctx, err)
+	}
+	return ok(ctx, v)
+}
+
+func domainsAnswer(ctx echo.Context, err error) error {
+	if err != nil {
+		return domainFail(ctx, err)
+	}
+	return GetDomains(ctx)
+}
+
+// PostDomain points a domain at an installed app: {host, app, port}; port "" is the app's web port.
+//
+// @Summary domains: add a domain
+// @Accept application/json
+// @Produce application/json
+// @Tags domains
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Router /domains [post]
+func PostDomain(ctx echo.Context) error {
+	var body struct {
+		Host string `json:"host"`
+		App  string `json:"app"`
+		Port string `json:"port"`
+	}
+	if err := ctx.Bind(&body); err != nil {
+		return bad(ctx, err)
+	}
+	c, cancel := detached(ctx)
+	defer cancel()
+	return domainsAnswer(ctx, Domains.Add(c, body.Host, body.App, body.Port, callerLocal(ctx), ctx.Request().Host))
+}
+
+// PutDomain points a domain at another app or port: {app, port}.
+//
+// @Summary domains: change a domain's app
+// @Accept application/json
+// @Produce application/json
+// @Tags domains
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Router /domains/{host} [put]
+func PutDomain(ctx echo.Context) error {
+	var body struct {
+		App  string `json:"app"`
+		Port string `json:"port"`
+	}
+	if err := ctx.Bind(&body); err != nil {
+		return bad(ctx, err)
+	}
+	c, cancel := detached(ctx)
+	defer cancel()
+	return domainsAnswer(ctx, Domains.Edit(c, ctx.Param("host"), body.App, body.Port))
+}
+
+// DeleteDomain removes a domain and its certificates.
+//
+// @Summary domains: remove a domain
+// @Produce application/json
+// @Tags domains
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Router /domains/{host} [delete]
+func DeleteDomain(ctx echo.Context) error {
+	c, cancel := detached(ctx)
+	defer cancel()
+	return domainsAnswer(ctx, Domains.Remove(c, ctx.Param("host")))
+}
+
+// PutDomainCertificate serves the owner's own certificate for a domain: {certificate, key}, PEM.
+//
+// @Summary domains: import a certificate for a domain
+// @Accept application/json
+// @Produce application/json
+// @Tags domains
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Router /domains/{host}/certificate [put]
+func PutDomainCertificate(ctx echo.Context) error {
+	var body struct {
+		Certificate string `json:"certificate"`
+		Key         string `json:"key"`
+	}
+	if err := ctx.Bind(&body); err != nil { // its text may quote the body: not sent back
+		return domainFail(ctx, share.ErrGatewaySaid{Message: "a certificate and its private key are required, as PEM text"})
+	}
+	c, cancel := detached(ctx)
+	defer cancel()
+	return domainsAnswer(ctx, Domains.Import(c, ctx.Param("host"), body.Certificate, body.Key))
+}
+
+// DeleteDomainCertificate goes back to Let's Encrypt for a domain.
+//
+// @Summary domains: back to Let's Encrypt
+// @Produce application/json
+// @Tags domains
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Router /domains/{host}/certificate [delete]
+func DeleteDomainCertificate(ctx echo.Context) error {
+	c, cancel := detached(ctx)
+	defer cancel()
+	return domainsAnswer(ctx, Domains.UseLetsEncrypt(c, ctx.Param("host")))
+}
+
+// PostDomainRetry asks Let's Encrypt again for a domain, no sooner than 15 minutes after the last time.
+//
+// @Summary domains: try again
+// @Produce application/json
+// @Tags domains
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Router /domains/{host}/retry [post]
+func PostDomainRetry(ctx echo.Context) error {
+	return domainsAnswer(ctx, Domains.Retry(ctx.Param("host")))
+}
+
+// PutDomainsAccess keeps the dashboard open to the internet, or closes it to all but the local network and VPNs:
+// {dashboard_public}. Closing it is refused to a caller who is not local.
+//
+// @Summary domains: the dashboard from the internet
+// @Accept application/json
+// @Produce application/json
+// @Tags domains
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Router /domains/access [put]
+func PutDomainsAccess(ctx echo.Context) error {
+	var body struct {
+		DashboardPublic *bool `json:"dashboard_public"`
+	}
+	if err := ctx.Bind(&body); err != nil || body.DashboardPublic == nil {
+		return domainFail(ctx, share.ErrGatewaySaid{Message: "dashboard_public is required, true or false"})
+	}
+	c, cancel := detached(ctx)
+	defer cancel()
+	return domainsAnswer(ctx, Domains.SetDashboardPublic(c, *body.DashboardPublic, callerLocal(ctx)))
+}
+
+func domainFail(ctx echo.Context, err error) error {
+	status := http.StatusInternalServerError
+	var said share.ErrGatewaySaid
+	switch {
+	case errors.Is(err, share.ErrBadDomain), errors.Is(err, share.ErrPortNotPublished), errors.Is(err, share.ErrNoPort),
+		errors.Is(err, share.ErrTooManyDomains), errors.As(err, &said):
+		status = http.StatusBadRequest
+	case errors.Is(err, share.ErrNoDomain), errors.Is(err, share.ErrUnknownApp):
+		status = http.StatusNotFound
+	case errors.Is(err, share.ErrDomainExists), errors.Is(err, share.ErrDomainShared), errors.Is(err, share.ErrDomainDashboard),
+		errors.Is(err, share.ErrNotLocal):
+		status = http.StatusConflict
+	case errors.Is(err, share.ErrGatewayNoDomains):
+		status = http.StatusServiceUnavailable
+	}
+	return fail(ctx, status, err)
+}

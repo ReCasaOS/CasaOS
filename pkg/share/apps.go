@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,8 +20,11 @@ import (
 // Apps is AppManagement, reached through the runtime directory.
 type Apps struct{ RuntimePath func() string }
 
-// Installed is an installed app, by its compose name.
-type Installed struct{ Name, Title, Port, Scheme string }
+// Installed is an installed app, by its compose name. Port is its web port; Ports every TCP port it publishes.
+type Installed struct {
+	Name, Title, Port, Scheme string
+	Ports                     []string
+}
 
 // List returns the installed apps, sorted by name.
 func (a Apps) List(ctx context.Context) ([]Installed, error) {
@@ -38,6 +42,7 @@ func (a Apps) List(ctx context.Context) ([]Installed, error) {
 				Scheme  string            `json:"scheme"`
 				Title   map[string]string `json:"title"`
 			} `json:"store_info"`
+			Compose json.RawMessage `json:"compose"` // read apart: a compose this does not read never hides the list
 		} `json:"data"`
 	}
 	if err := json.Unmarshal([]byte(data), &body); err != nil {
@@ -54,7 +59,7 @@ func (a Apps) List(ctx context.Context) ([]Installed, error) {
 		} else if info.Scheme == "https" && !speaksTLS(ctx, info.PortMap) {
 			info.Scheme = "http"
 		}
-		apps = append(apps, Installed{name, info.Title["en_us"], info.PortMap, info.Scheme})
+		apps = append(apps, Installed{name, info.Title["en_us"], info.PortMap, info.Scheme, publishedPorts(app.Compose)})
 	}
 	sort.Slice(apps, func(i, j int) bool { return apps[i].Name < apps[j].Name })
 	return apps, nil
@@ -75,6 +80,36 @@ func speaksTLS(ctx context.Context, port string) bool {
 	}
 	var notTLS tls.RecordHeaderError
 	return !errors.As(err, &notTLS)
+}
+
+// publishedPorts are the TCP ports the services of a compose project publish on the host's loopback (all its
+// addresses, or 127.0.0.1), as AppManagement's list gives it; nil when it does not read.
+func publishedPorts(compose json.RawMessage) []string {
+	var project struct {
+		Services map[string]struct {
+			Ports []struct {
+				HostIP    string `json:"host_ip"`
+				Published string `json:"published"`
+				Protocol  string `json:"protocol"`
+			} `json:"ports"`
+		} `json:"services"`
+	}
+	if json.Unmarshal(compose, &project) != nil {
+		return nil
+	}
+	var ports []string
+	for _, svc := range project.Services {
+		for _, p := range svc.Ports {
+			// the Gateway reaches the app on 127.0.0.1: a port published on another address only may be another
+			// listener's there
+			onLoopback := p.HostIP == "" || p.HostIP == "0.0.0.0" || p.HostIP == "127.0.0.1"
+			if onLoopback && validPort(p.Published) && (p.Protocol == "" || p.Protocol == "tcp") && !slices.Contains(ports, p.Published) {
+				ports = append(ports, p.Published)
+			}
+		}
+	}
+	sort.Strings(ports)
+	return ports
 }
 
 // validPort is digits only, 1 to 65535.

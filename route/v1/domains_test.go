@@ -1,0 +1,116 @@
+package v1
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ReCasaOS/CasaOS-Common/external"
+	"github.com/ReCasaOS/CasaOS/model"
+	"github.com/ReCasaOS/CasaOS/pkg/share"
+	"github.com/labstack/echo/v4"
+)
+
+// useDomains swaps Domains for one of its own, beside a Gateway that takes every list and AppManagement with
+// jellyfin (port 8096).
+func useDomains(t *testing.T) {
+	t.Helper()
+	runtimePath := t.TempDir()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/app_management/compose":
+			_, _ = w.Write([]byte(`{"data":{"jellyfin":{"store_info":{"port_map":"8096"}}}}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/gateway/domains":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+	for _, file := range []string{external.AppManageURLFilename, external.ManagementURLFilename} {
+		if err := os.WriteFile(filepath.Join(runtimePath, file), []byte(server.URL), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := share.New(t.TempDir())
+	s.RuntimePath = func() string { return runtimePath }
+	original := Domains
+	Domains = share.NewDomains(t.TempDir(), s)
+	t.Cleanup(func() { Domains = original })
+}
+
+// callDomains calls handler from a local address or not, as the Gateway says with its header.
+func callDomains(t *testing.T, handler echo.HandlerFunc, method, target, body string, local bool, host string) (int, map[string]any) {
+	t.Helper()
+	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	if local {
+		req.Header.Set(localHeader, "1")
+	}
+	rec := httptest.NewRecorder()
+	ctx := echo.New().NewContext(req, rec)
+	if host != "" {
+		ctx.SetParamNames("host")
+		ctx.SetParamValues(host)
+	}
+	if err := handler(ctx); err != nil {
+		t.Fatalf("%s %s: %v", method, target, err)
+	}
+	var result model.Result
+	json.Unmarshal(rec.Body.Bytes(), &result)
+	data, _ := result.Data.(map[string]any)
+	return rec.Code, data
+}
+
+func TestDomainRoutesKeepTheOwnerInFromOutside(t *testing.T) {
+	useDomains(t)
+
+	code, data := callDomains(t, PostDomain, http.MethodPost, "/v1/domains", `{"host":"app.example.com","app":"jellyfin"}`, false, "")
+	if code != http.StatusOK || data["dashboard_public"] != true || data["locked"] != false || data["caller_local"] != false {
+		t.Fatalf("first domain from outside: %d %v", code, data)
+	}
+	if code, _ := callDomains(t, PutDomainsAccess, http.MethodPut, "/v1/domains/access", `{"dashboard_public":false}`, false, ""); code != http.StatusConflict {
+		t.Fatalf("closing the dashboard from outside: %d", code)
+	}
+	code, data = callDomains(t, PutDomainsAccess, http.MethodPut, "/v1/domains/access", `{"dashboard_public":false}`, true, "")
+	if code != http.StatusOK || data["locked"] != true || data["caller_local"] != true {
+		t.Fatalf("closing the dashboard from home: %d %v", code, data)
+	}
+	if code, _ := callDomains(t, PutDomainsAccess, http.MethodPut, "/v1/domains/access", `{}`, true, ""); code != http.StatusBadRequest {
+		t.Fatalf("no dashboard_public: %d", code)
+	}
+}
+
+func TestDomainRoutesMapRefusals(t *testing.T) {
+	useDomains(t)
+	if code, _ := callDomains(t, PostDomain, http.MethodPost, "/v1/domains", `{"host":"app.example.com","app":"jellyfin"}`, true, ""); code != http.StatusOK {
+		t.Fatalf("add: %d", code)
+	}
+	for _, c := range []struct {
+		name    string
+		handler echo.HandlerFunc
+		method  string
+		body    string
+		host    string
+		want    int
+	}{
+		{"not a name", PostDomain, http.MethodPost, `{"host":"10.0.0.1","app":"jellyfin"}`, "", http.StatusBadRequest},
+		{"twice", PostDomain, http.MethodPost, `{"host":"app.example.com","app":"jellyfin"}`, "", http.StatusConflict},
+		{"an app not installed", PostDomain, http.MethodPost, `{"host":"tv.example.com","app":"plex"}`, "", http.StatusNotFound},
+		{"a port not published", PostDomain, http.MethodPost, `{"host":"tv.example.com","app":"jellyfin","port":"22"}`, "", http.StatusBadRequest},
+		{"remove an unknown one", DeleteDomain, http.MethodDelete, "", "tv.example.com", http.StatusNotFound},
+		{"retry an unknown one", PostDomainRetry, http.MethodPost, "", "tv.example.com", http.StatusNotFound},
+		{"import with no body", PutDomainCertificate, http.MethodPut, `{`, "app.example.com", http.StatusBadRequest},
+	} {
+		if code, _ := callDomains(t, c.handler, c.method, "/v1/domains", c.body, true, c.host); code != c.want {
+			t.Errorf("%s: %d, want %d", c.name, code, c.want)
+		}
+	}
+	if code, data := callDomains(t, DeleteDomain, http.MethodDelete, "/v1/domains/app.example.com", "", true, "app.example.com"); code != http.StatusOK || len(data["domains"].([]any)) != 0 {
+		t.Fatalf("remove: %d %v", code, data)
+	}
+}
