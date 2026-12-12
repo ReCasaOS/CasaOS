@@ -2,6 +2,7 @@ package share
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -361,5 +362,101 @@ func TestRemovingAWildcardLetsAnImportedDomainGo(t *testing.T) {
 	}
 	if got := f.log.joined(); !strings.Contains(got, "Order:app.home.example.com") || strings.Contains(got, "Order:*.") {
 		t.Fatalf("calls: %s", got)
+	}
+}
+
+func TestAnOlderGatewayDoesNotStopTheRenewals(t *testing.T) {
+	ctx := context.Background()
+	f, _ := wildcardFixture(t)
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", ChallengeDNS, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.AddUnderWildcard(ctx, "tv.home.example.com", "nextcloud", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	// the Gateway is replaced by one released before wildcards: it keeps the list it took before
+	f.gw.status = http.StatusBadRequest
+	f.gw.message = `invalid domains: tv.home.example.com: cert is "wildcard", not letsencrypt or imported`
+	if err := f.d.pass(ctx); !errors.Is(err, ErrGatewayNoWildcard) {
+		t.Fatalf("the pass says: %v", err)
+	}
+	if got := f.log.joined(); !strings.Contains(got, "Order:app.example.com") {
+		t.Fatalf("a domain of its own was not renewed behind an older Gateway: %s", got)
+	}
+}
+
+func TestAParentItsDomainsNameIsKept(t *testing.T) {
+	ctx := context.Background()
+	f, _ := wildcardFixture(t)
+	if err := f.d.AddUnderWildcard(ctx, "app.home.example.com", "jellyfin", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	// a file edited by hand, or partly restored: the domain names its parent, the list of wildcards does not
+	st := f.saved(t)
+	st.Wildcards = nil
+	data, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.d.path(), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.log.joined(); !strings.Contains(got, "Order:*.home.example.com") {
+		t.Fatalf("the parent a domain names was not issued: %s", got)
+	}
+	if w := f.wildcardView(t, "home.example.com"); w.State != "valid" {
+		t.Fatalf("its card: %+v", w)
+	}
+}
+
+func TestASavedTokenEndsTheBackoffOfAWildcard(t *testing.T) {
+	ctx := context.Background()
+	f, cf := wildcardFixture(t)
+	if err := f.d.AddUnderWildcard(ctx, "app.home.example.com", "jellyfin", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	cf.mu.Lock()
+	cf.denyEdit = true
+	cf.mu.Unlock()
+	if err := f.d.pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if w := f.wildcardView(t, "home.example.com"); w.NextTry == nil || !w.NextTry.Equal(f.clock().Add(time.Hour)) {
+		t.Fatalf("after a token without DNS Edit: %+v", w)
+	}
+	cf.mu.Lock()
+	cf.denyEdit = false
+	cf.mu.Unlock()
+	if err := f.d.SetCloudflareToken(ctx, testToken); err != nil {
+		t.Fatal(err)
+	}
+	if w := f.wildcardView(t, "home.example.com"); w.NextTry == nil || !w.NextTry.Equal(f.clock().Add(retryFloor)) {
+		t.Fatalf("after the token was saved again: %+v", w)
+	}
+}
+
+func TestAWildcardClearsTheBoxsLeftRecordsAtItsParent(t *testing.T) {
+	ctx := context.Background()
+	f, cf := wildcardFixture(t)
+	if err := f.d.AddUnderWildcard(ctx, "app.home.example.com", "jellyfin", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	cf.mu.Lock()
+	cf.records["left"] = cfRecord{ID: "left", Type: "TXT", Name: "_acme-challenge.home.example.com", Content: `"old"`, Comment: cfMark}
+	cf.records["owner"] = cfRecord{ID: "owner", Type: "TXT", Name: "_acme-challenge.home.example.com", Content: `"theirs"`}
+	cf.mu.Unlock()
+	if err := f.d.pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if w := f.wildcardView(t, "home.example.com"); w.State != "valid" {
+		t.Fatalf("the wildcard: %+v", w)
+	}
+	cf.mu.Lock()
+	defer cf.mu.Unlock()
+	if _, ok := cf.records["owner"]; !ok || len(cf.records) != 1 {
+		t.Fatalf("records after the wildcard's attempt: %+v", cf.records)
 	}
 }

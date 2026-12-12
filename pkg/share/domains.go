@@ -232,6 +232,11 @@ func (d *Domains) read() (DomainsState, error) {
 	if err != nil {
 		return DomainsState{}, fmt.Errorf("the domains could not be read: %w", err)
 	}
+	for _, e := range st.Domains { // a parent its domains name is kept, from a file edited by hand or partly restored
+		if e.Wildcard != "" && !slices.Contains(st.Wildcards, e.Wildcard) {
+			st.Wildcards = append(st.Wildcards, e.Wildcard)
+		}
+	}
 	return st, nil
 }
 
@@ -754,17 +759,21 @@ func (d *Domains) SetCloudflareToken(ctx context.Context, token string) error {
 	if err := file.WriteFileAtomic(d.dnsPath(), data); err != nil { // 0600, as its temporary file is made
 		return err
 	}
-	// a domain that failed for the token before is tried again as an edit asks, not after its backoff
+	// a domain or wildcard that failed for the token before is tried again as an edit asks, not after its backoff
+	again := func(w *domainWork) {
+		w.edits++
+		w.checkErr = ""
+		if floor := w.last.Add(retryFloor); w.next.After(floor) {
+			w.next = floor
+		}
+	}
 	for _, e := range domains.Domains {
 		if e.Challenge == ChallengeDNS {
-			d.setWork(e.Host, func(w *domainWork) {
-				w.edits++
-				w.checkErr = ""
-				if floor := w.last.Add(retryFloor); w.next.After(floor) {
-					w.next = floor
-				}
-			})
+			d.setWork(e.Host, again)
 		}
+	}
+	for _, p := range domains.Wildcards {
+		d.setWork("*."+p, again)
 	}
 	d.Wake()
 	return nil
@@ -904,8 +913,10 @@ func (d *Domains) pass(ctx context.Context) error {
 		return err
 	}
 
-	if err := d.push(ctx); err != nil {
-		return err
+	// a Gateway older than wildcards keeps the list it took before: its names are still renewed, the owner told why
+	pushed := d.push(ctx)
+	if pushed != nil && !errors.Is(pushed, ErrGatewayNoWildcard) {
+		return pushed
 	}
 	d.sweep() // also once the last domain is gone: a request under way as it went may have left its files
 	if len(st.Domains) > 0 {
@@ -920,7 +931,7 @@ func (d *Domains) pass(ctx context.Context) error {
 			d.renew(ctx, e.Host)
 		}
 	}
-	return nil
+	return pushed
 }
 
 // followApps moves each domain to its app's port when the app changed it, and to nowhere when the app is gone.
