@@ -41,7 +41,8 @@ func domainsAnswer(ctx echo.Context, err error) error {
 	return GetDomains(ctx)
 }
 
-// PostDomain points a domain at an installed app: {host, app, port}; port "" is the app's web port.
+// PostDomain points a domain at an installed app: {host, app, port, challenge}; port "" is the app's web port,
+// challenge "" or "http" is port 80, "dns" a TXT record through the saved Cloudflare token.
 //
 // @Summary domains: add a domain
 // @Accept application/json
@@ -52,19 +53,20 @@ func domainsAnswer(ctx echo.Context, err error) error {
 // @Router /domains [post]
 func PostDomain(ctx echo.Context) error {
 	var body struct {
-		Host string `json:"host"`
-		App  string `json:"app"`
-		Port string `json:"port"`
+		Host      string `json:"host"`
+		App       string `json:"app"`
+		Port      string `json:"port"`
+		Challenge string `json:"challenge"`
 	}
 	if err := ctx.Bind(&body); err != nil {
 		return bad(ctx, err)
 	}
 	c, cancel := detached(ctx)
 	defer cancel()
-	return domainsAnswer(ctx, Domains.Add(c, body.Host, body.App, body.Port, callerLocal(ctx), ctx.Request().Host))
+	return domainsAnswer(ctx, Domains.Add(c, body.Host, body.App, body.Port, body.Challenge, callerLocal(ctx), ctx.Request().Host))
 }
 
-// PutDomain points a domain at another app or port: {app, port}.
+// PutDomain points a domain at another app or port: {app, port, challenge}; no challenge keeps the one it has.
 //
 // @Summary domains: change a domain's app
 // @Accept application/json
@@ -75,15 +77,16 @@ func PostDomain(ctx echo.Context) error {
 // @Router /domains/{host} [put]
 func PutDomain(ctx echo.Context) error {
 	var body struct {
-		App  string `json:"app"`
-		Port string `json:"port"`
+		App       string  `json:"app"`
+		Port      string  `json:"port"`
+		Challenge *string `json:"challenge"`
 	}
 	if err := ctx.Bind(&body); err != nil {
 		return bad(ctx, err)
 	}
 	c, cancel := detached(ctx)
 	defer cancel()
-	return domainsAnswer(ctx, Domains.Edit(c, ctx.Param("host"), body.App, body.Port))
+	return domainsAnswer(ctx, Domains.Edit(c, ctx.Param("host"), body.App, body.Port, body.Challenge))
 }
 
 // DeleteDomain removes a domain and its certificates.
@@ -170,17 +173,65 @@ func PutDomainsAccess(ctx echo.Context) error {
 	return domainsAnswer(ctx, Domains.SetDashboardPublic(c, *body.DashboardPublic, callerLocal(ctx)))
 }
 
+// GetDomainsCloudflare says whether a Cloudflare token is saved, and the zones it saw: never the token.
+//
+// @Summary domains: the Cloudflare token, without it
+// @Produce application/json
+// @Tags domains
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Router /domains/dns/cloudflare [get]
+func GetDomainsCloudflare(ctx echo.Context) error {
+	return ok(ctx, Domains.CloudflareView())
+}
+
+// PutDomainsCloudflare saves a Cloudflare API token, once Cloudflare showed it sees a zone: {token}. It is never
+// answered back.
+//
+// @Summary domains: save the Cloudflare token
+// @Accept application/json
+// @Produce application/json
+// @Tags domains
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Router /domains/dns/cloudflare [put]
+func PutDomainsCloudflare(ctx echo.Context) error {
+	var body struct {
+		Token string `json:"token"`
+	}
+	if err := ctx.Bind(&body); err != nil { // its text may quote the body: not sent back
+		return domainFail(ctx, share.ErrCloudflare{Message: "the token is required, as {\"token\": \"...\"}"})
+	}
+	c, cancel := detached(ctx)
+	defer cancel()
+	return domainsAnswer(ctx, Domains.SetCloudflareToken(c, body.Token))
+}
+
+// DeleteDomainsCloudflare forgets the Cloudflare token; refused while a domain is checked through it.
+//
+// @Summary domains: remove the Cloudflare token
+// @Produce application/json
+// @Tags domains
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Router /domains/dns/cloudflare [delete]
+func DeleteDomainsCloudflare(ctx echo.Context) error {
+	return domainsAnswer(ctx, Domains.RemoveCloudflareToken())
+}
+
 func domainFail(ctx echo.Context, err error) error {
 	status := http.StatusInternalServerError
 	var said share.ErrGatewaySaid
+	var cf share.ErrCloudflare
 	switch {
 	case errors.Is(err, share.ErrBadDomain), errors.Is(err, share.ErrPortNotPublished), errors.Is(err, share.ErrNoPort),
-		errors.Is(err, share.ErrTooManyDomains), errors.As(err, &said):
+		errors.Is(err, share.ErrTooManyDomains), errors.As(err, &said), errors.Is(err, share.ErrBadChallenge),
+		errors.Is(err, share.ErrNoDNSToken), errors.As(err, &cf):
 		status = http.StatusBadRequest
 	case errors.Is(err, share.ErrNoDomain), errors.Is(err, share.ErrUnknownApp):
 		status = http.StatusNotFound
 	case errors.Is(err, share.ErrDomainExists), errors.Is(err, share.ErrDomainShared), errors.Is(err, share.ErrDomainDashboard),
-		errors.Is(err, share.ErrNotLocal):
+		errors.Is(err, share.ErrNotLocal), errors.Is(err, share.ErrDNSInUse):
 		status = http.StatusConflict
 	case errors.Is(err, share.ErrGatewayNoDomains):
 		status = http.StatusServiceUnavailable

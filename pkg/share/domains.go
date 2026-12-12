@@ -26,7 +26,8 @@ import (
 )
 
 // The owner's domains (CasaOS#294): a name the owner holds, pointed at an app of this box and served by the
-// Gateway over HTTPS, with a certificate from Let's Encrypt by HTTP-01 or one the owner imports. Domains keeps
+// Gateway over HTTPS, with a certificate from Let's Encrypt by HTTP-01, by DNS-01 through the owner's Cloudflare
+// zone, or one the owner imports. Domains keeps
 // the list, gets and renews the certificates, and pushes the list to the Gateway, which serves it. Once there is
 // a domain, the Gateway answers the dashboard on local addresses only, unless the owner keeps it open.
 
@@ -34,7 +35,14 @@ const (
 	CertLetsEncrypt = "letsencrypt"
 	CertImported    = "imported"
 
+	// ChallengeDNS has Let's Encrypt check a domain by a TXT record in its Cloudflare zone (DNS-01): the name may
+	// point to a local address, and ports 80 and 443 stay closed. "" is HTTP-01, on port 80.
+	ChallengeDNS = "dns"
+
 	DomainsFile = "domains.json"
+	// DNSFile holds the Cloudflare token: root's alone, and left out of the box's backups (AppManagement), so a
+	// restore asks for it again.
+	DNSFile = "dns.json"
 
 	maxDomains  = 100
 	domainsTick = 15 * time.Minute
@@ -54,6 +62,9 @@ var (
 	ErrPortNotPublished = errors.New("the app does not publish this port")
 	ErrNotLocal         = errors.New("you are connected from outside your network: closing the dashboard to the internet would cut you off. Connect from your network or through a VPN first")
 	ErrGatewayNoDomains = errors.New("the gateway on this box does not support domains yet: update ReCasaOS")
+	ErrBadChallenge     = errors.New("the check is http or dns")
+	ErrNoDNSToken       = errors.New("no Cloudflare token is saved on this box: save one in Domains first")
+	ErrDNSInUse         = errors.New("a domain is checked through Cloudflare: change its check to port 80, or remove it, first")
 )
 
 // ErrGatewaySaid is a refusal of the Gateway, in its own words: a certificate that does not check, a plain port
@@ -69,11 +80,12 @@ type DomainsState struct {
 }
 
 type DomainEntry struct {
-	Host   string `json:"host"`
-	App    string `json:"app"`
-	Port   string `json:"port,omitempty"` // "" follows the app's web port
-	Cert   string `json:"cert"`           // CertLetsEncrypt or CertImported
-	Target string `json:"target"`         // where the app was last found; "" when it is gone
+	Host      string `json:"host"`
+	App       string `json:"app"`
+	Port      string `json:"port,omitempty"`      // "" follows the app's web port
+	Cert      string `json:"cert"`                // CertLetsEncrypt or CertImported
+	Target    string `json:"target"`              // where the app was last found; "" when it is gone
+	Challenge string `json:"challenge,omitempty"` // "" HTTP-01, or ChallengeDNS; the Gateway is not told
 }
 
 // DomainsView is what the API answers.
@@ -83,18 +95,30 @@ type DomainsView struct {
 	CallerLocal     bool         `json:"caller_local"` // the one asking is on the local network or a VPN, as the Gateway says
 	TOSURL          string       `json:"tos_url"`
 	Domains         []DomainView `json:"domains"`
+	DNS             DNSView      `json:"dns"`
+}
+
+// DNSView is what the box holds to make TXT records: never the token itself.
+type DNSView struct {
+	Cloudflare CloudflareView `json:"cloudflare"`
+}
+
+type CloudflareView struct {
+	Set   bool     `json:"set"`
+	Zones []string `json:"zones"` // as the token saw them when it was saved
 }
 
 type DomainView struct {
-	Host     string     `json:"host"`
-	App      string     `json:"app"`
-	Port     string     `json:"port"`
-	Cert     string     `json:"cert"`
-	State    string     `json:"state"` // pending, valid, expired or none
-	NotAfter *time.Time `json:"not_after"`
-	Issuer   string     `json:"issuer"`
-	Error    string     `json:"error"`
-	NextTry  *time.Time `json:"next_try"` // no request to Let's Encrypt before
+	Host      string     `json:"host"`
+	App       string     `json:"app"`
+	Port      string     `json:"port"`
+	Cert      string     `json:"cert"`
+	Challenge string     `json:"challenge"` // http or dns
+	State     string     `json:"state"`     // pending, valid, expired or none
+	NotAfter  *time.Time `json:"not_after"`
+	Issuer    string     `json:"issuer"`
+	Error     string     `json:"error"`
+	NextTry   *time.Time `json:"next_try"` // no request to Let's Encrypt before
 }
 
 // Domains is the owner's domains; DefaultDomains is the box's.
@@ -112,7 +136,8 @@ type Domains struct {
 	OwnAddrs func() []net.IP                                                     // the addresses of this box's interfaces
 	Fetch    func(ctx context.Context, url string, ips []net.IP) (string, error) // url from one of ips only
 
-	newClient func(key crypto.Signer) acmeAPI // nil: Let's Encrypt; tests: a fake CA
+	newClient func(key crypto.Signer) acmeAPI                                  // nil: Let's Encrypt; tests: a fake CA
+	lookupTXT func(ctx context.Context, server, name string) ([]string, error) // nil: asks the zone's servers; tests: a fake
 
 	certMu sync.Mutex // an import, or a sweep: the sweep never sees an import's file before its domain says so
 	opMu   sync.Mutex // one change at a time, across its calls to the Gateway and its save
@@ -155,6 +180,8 @@ func (d *Domains) log(msg string, err error) {
 }
 
 func (d *Domains) path() string { return filepath.Join(d.Root, "var/lib/casaos/domains", DomainsFile) }
+
+func (d *Domains) dnsPath() string { return filepath.Join(d.Root, "var/lib/casaos/domains", DNSFile) }
 
 // certPath is the file of host's certificate and key from one source; the Gateway names it the same
 // (common.DomainCertPath).
@@ -280,13 +307,17 @@ func hostOf(h string) string {
 	return strings.TrimSuffix(strings.ToLower(h), ".")
 }
 
-// Add points host at app: its web port when port is "", else one it publishes. dashboardHost is the name the
+// Add points host at app: its web port when port is "", else one it publishes; checked by challenge ("" or
+// "http": port 80, "dns": Cloudflare, whose token must see the name's zone). dashboardHost is the name the
 // owner is using for the dashboard. The first domain closes the dashboard to the internet (Option A) only when
 // the owner adds it from a local address: from outside, they would be cut off (a server rented in a data
 // centre, reached by its public address alone), so it stays open, and the page says how to close it.
-func (d *Domains) Add(ctx context.Context, host, app, port string, callerLocal bool, dashboardHost string) error {
+func (d *Domains) Add(ctx context.Context, host, app, port, challenge string, callerLocal bool, dashboardHost string) error {
 	host, err := domainName(host)
 	if err != nil {
+		return err
+	}
+	if challenge, err = d.checkChallenge(ctx, host, challenge); err != nil {
 		return err
 	}
 	if host == hostOf(dashboardHost) {
@@ -307,10 +338,13 @@ func (d *Domains) Add(ctx context.Context, host, app, port string, callerLocal b
 		if len(st.Domains) >= maxDomains {
 			return ErrTooManyDomains
 		}
+		if challenge == ChallengeDNS && !d.hasToken() { // the token was removed while the zone was looked up
+			return ErrNoDNSToken
+		}
 		if len(st.Domains) == 0 {
 			st.DashboardPublic = !callerLocal
 		}
-		st.Domains = append(st.Domains, DomainEntry{Host: host, App: app, Port: port, Cert: CertLetsEncrypt, Target: target})
+		st.Domains = append(st.Domains, DomainEntry{Host: host, App: app, Port: port, Cert: CertLetsEncrypt, Target: target, Challenge: challenge})
 		return nil
 	})
 }
@@ -329,22 +363,66 @@ func (d *Domains) shared(host string) bool {
 	return false
 }
 
-// Edit points host at another app or port.
-func (d *Domains) Edit(ctx context.Context, host, app, port string) error {
+// Edit points host at another app or port, and changes how Let's Encrypt checks it unless challenge is nil.
+func (d *Domains) Edit(ctx context.Context, host, app, port string, challenge *string) error {
 	target, err := d.target(ctx, app, port)
 	if err != nil {
 		return err
 	}
 
 	host = hostOf(host)
+	var method string
+	if challenge != nil {
+		if method, err = d.checkChallenge(ctx, host, *challenge); err != nil {
+			return err
+		}
+	}
+	changed := false
 	return d.commit(ctx, func(st *DomainsState) error {
 		i := index(st, host)
 		if i < 0 {
 			return ErrNoDomain
 		}
 		st.Domains[i].App, st.Domains[i].Port, st.Domains[i].Target = app, port, target
+		if challenge != nil {
+			if method == ChallengeDNS && !d.hasToken() {
+				return ErrNoDNSToken
+			}
+			changed = st.Domains[i].Challenge != method
+			st.Domains[i].Challenge = method
+		}
 		return nil
-	}, func() { d.setWork(host, func(w *domainWork) { w.appErr = "" }) }) // what the app said goes once the edit holds
+	}, func() { // what the app said goes once the edit holds; a new check is tried as Retry would
+		d.setWork(host, func(w *domainWork) {
+			w.appErr = ""
+			if changed {
+				w.checkErr = ""
+				if floor := w.last.Add(retryFloor); w.next.After(floor) {
+					w.next = floor
+				}
+			}
+		})
+	})
+}
+
+// checkChallenge is challenge as saved ("" for port 80), once Cloudflare said the token sees host's zone.
+func (d *Domains) checkChallenge(ctx context.Context, host, challenge string) (string, error) {
+	switch challenge {
+	case "", "http":
+		return "", nil
+	case ChallengeDNS:
+		cf := d.cloudflare()
+		if cf == nil {
+			return "", ErrNoDNSToken
+		}
+		cctx, cancel := context.WithTimeout(ctx, checkTimeout)
+		defer cancel()
+		if _, err := cf.zoneOf(cctx, host); err != nil {
+			return "", err
+		}
+		return ChallengeDNS, nil
+	}
+	return "", ErrBadChallenge
 }
 
 // Remove forgets host and its certificates.
@@ -486,6 +564,98 @@ func answersTLS(ctx context.Context, port string) bool {
 	return true
 }
 
+// dnsState is dns.json.
+type dnsState struct {
+	Cloudflare *struct {
+		Token string   `json:"token"`
+		Zones []string `json:"zones"`
+	} `json:"cloudflare,omitempty"`
+}
+
+// readDNS is dns.json; none, or one that does not read, is no token.
+func (d *Domains) readDNS() dnsState {
+	var st dnsState
+	if data, err := os.ReadFile(d.dnsPath()); err == nil && json.Unmarshal(data, &st) == nil && st.Cloudflare != nil && st.Cloudflare.Token != "" {
+		return st
+	}
+	return dnsState{}
+}
+
+// cloudflare is the API with the saved token; nil when there is none.
+func (d *Domains) cloudflare() *Cloudflare {
+	if st := d.readDNS(); st.Cloudflare != nil {
+		return &Cloudflare{Token: st.Cloudflare.Token}
+	}
+	return nil
+}
+
+func (d *Domains) hasToken() bool { return d.readDNS().Cloudflare != nil }
+
+// tokenPattern is printable ASCII without spaces: it goes in a header.
+var tokenPattern = regexp.MustCompile(`^[!-~]{1,512}$`)
+
+// SetCloudflareToken saves token once Cloudflare showed it sees a zone at least, with those zones' names.
+func (d *Domains) SetCloudflareToken(ctx context.Context, token string) error {
+	token = strings.TrimSpace(token)
+	if !tokenPattern.MatchString(token) {
+		return ErrCloudflare{Message: "this is not a Cloudflare API token: paste the token Cloudflare showed when you made it"}
+	}
+	cctx, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
+	zones, err := (&Cloudflare{Token: token}).Zones(cctx)
+	if err != nil {
+		return err
+	}
+	if len(zones) == 0 {
+		return ErrCloudflare{Message: "Cloudflare takes this token, but it sees no zone: give it Zone Read and DNS Edit on your zone"}
+	}
+	var st dnsState
+	st.Cloudflare = &struct {
+		Token string   `json:"token"`
+		Zones []string `json:"zones"`
+	}{token, zones}
+	data, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	d.opMu.Lock() // beside a domain being added to Cloudflare, or the token being removed
+	defer d.opMu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(d.dnsPath()), 0o700); err != nil {
+		return err
+	}
+	if err := file.WriteFileAtomic(d.dnsPath(), data); err != nil { // 0600, as its temporary file is made
+		return err
+	}
+	d.Wake()
+	return nil
+}
+
+// RemoveCloudflareToken forgets the token, unless a domain is checked through it.
+func (d *Domains) RemoveCloudflareToken() error {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+	st, err := d.read()
+	if err != nil {
+		return err
+	}
+	if slices.ContainsFunc(st.Domains, func(e DomainEntry) bool { return e.Challenge == ChallengeDNS }) {
+		return ErrDNSInUse
+	}
+	if err := os.Remove(d.dnsPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// CloudflareView says whether a token is saved, and the zones it saw then. Cloudflare is not asked.
+func (d *Domains) CloudflareView() CloudflareView {
+	v := CloudflareView{Zones: []string{}}
+	if st := d.readDNS(); st.Cloudflare != nil {
+		v.Set, v.Zones = true, append(v.Zones, st.Cloudflare.Zones...)
+	}
+	return v
+}
+
 // Wake makes Run look at the domains now. It never blocks.
 func (d *Domains) Wake() {
 	select {
@@ -501,10 +671,14 @@ func (d *Domains) View(callerLocal bool) (DomainsView, error) {
 		return DomainsView{}, err
 	}
 	v := DomainsView{DashboardPublic: st.DashboardPublic, Locked: len(st.Domains) > 0 && !st.DashboardPublic,
-		CallerLocal: callerLocal, TOSURL: TOSURL, Domains: make([]DomainView, 0, len(st.Domains))}
+		CallerLocal: callerLocal, TOSURL: TOSURL, Domains: make([]DomainView, 0, len(st.Domains)),
+		DNS: DNSView{Cloudflare: d.CloudflareView()}}
 	now := d.now()
 	for _, e := range st.Domains {
-		dv := DomainView{Host: e.Host, App: e.App, Port: e.Port, Cert: e.Cert, State: "none"}
+		dv := DomainView{Host: e.Host, App: e.App, Port: e.Port, Cert: e.Cert, Challenge: "http", State: "none"}
+		if e.Challenge == ChallengeDNS {
+			dv.Challenge = ChallengeDNS
+		}
 		var w domainWork
 		var acmeErr string
 		d.mu.Lock()
@@ -701,7 +875,8 @@ func (d *Domains) setWork(host string, f func(*domainWork)) {
 // precheck finds nothing in the way; after it refused, again in an hour, then two, up to a day.
 func (d *Domains) renew(ctx context.Context, host string) {
 	// the pass read the list before an earlier domain's request: one removed or imported since asks nothing
-	if !d.wantsLetsEncrypt(host) {
+	e, ok := d.wantsLetsEncrypt(host)
+	if !ok {
 		return
 	}
 
@@ -720,17 +895,29 @@ func (d *Domains) renew(ctx context.Context, host string) {
 	d.setWork(host, func(w *domainWork) { w.checking = true })
 	defer d.setWork(host, func(w *domainWork) { w.checking = false })
 
-	if err := d.precheck(ctx, host); err != nil {
+	// the check is read from the list at each attempt: an edit changes it at once
+	var txt TXT
+	var err error
+	if e.Challenge == ChallengeDNS {
+		txt, err = d.precheckDNS(ctx, host)
+	} else {
+		err = d.precheck(ctx, host)
+	}
+	if err != nil {
 		d.setWork(host, func(w *domainWork) { w.checkErr = err.Error() })
 		return
 	}
-	if !d.wantsLetsEncrypt(host) { // removed or imported while it was checked
+	if now, ok := d.wantsLetsEncrypt(host); !ok || now.Challenge != e.Challenge { // removed, imported or changed while it was checked
 		return
 	}
 	d.setWork(host, func(w *domainWork) { w.checkErr, w.last = "", now })
 
 	actx, cancel := context.WithTimeout(ctx, attemptTimeout)
-	err := a.ObtainName(actx, host)
+	if txt != nil {
+		err = a.ObtainNameDNS(actx, host, txt)
+	} else {
+		err = a.ObtainName(actx, host)
+	}
 	cancel()
 	d.setWork(host, func(w *domainWork) {
 		switch {
@@ -742,11 +929,30 @@ func (d *Domains) renew(ctx context.Context, host string) {
 	})
 }
 
-// wantsLetsEncrypt reports that host is set, with a certificate from Let's Encrypt.
-func (d *Domains) wantsLetsEncrypt(host string) bool {
+// wantsLetsEncrypt is host's entry, when it is set with a certificate from Let's Encrypt.
+func (d *Domains) wantsLetsEncrypt(host string) (DomainEntry, bool) {
 	st, err := d.read()
 	i := index(&st, host)
-	return err == nil && i >= 0 && st.Domains[i].Cert == CertLetsEncrypt
+	if err != nil || i < 0 || st.Domains[i].Cert != CertLetsEncrypt {
+		return DomainEntry{}, false
+	}
+	return st.Domains[i], true
+}
+
+// precheckDNS is the TXT of host's DNS-01, once Cloudflare showed the token sees its zone. Where the name
+// points does not matter: Let's Encrypt reads the record, never connects to the box.
+func (d *Domains) precheckDNS(ctx context.Context, host string) (TXT, error) {
+	cf := d.cloudflare()
+	if cf == nil {
+		return nil, errors.New("no Cloudflare token on this box (a restore leaves it out): save it again in Domains")
+	}
+	cctx, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
+	zone, err := cf.zoneOf(cctx, host)
+	if err != nil {
+		return nil, err
+	}
+	return &cloudflareTXT{cf: cf, zone: zone, name: "_acme-challenge." + host, lookup: d.lookupTXT}, nil
 }
 
 // precheck says why Let's Encrypt cannot validate host now, without asking it: no attempt is spent on a domain

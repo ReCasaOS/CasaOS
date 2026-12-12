@@ -188,7 +188,7 @@ func TestTheFirstDomainClosesTheDashboardOnlyFromALocalAddress(t *testing.T) {
 
 	t.Run("from home", func(t *testing.T) {
 		f := newDomainsFixture(t)
-		if err := f.d.Add(ctx, "App.Example.com.", "jellyfin", "", true, "192.168.1.5"); err != nil {
+		if err := f.d.Add(ctx, "App.Example.com.", "jellyfin", "", "", true, "192.168.1.5"); err != nil {
 			t.Fatal(err)
 		}
 		got := f.gw.last(t)
@@ -202,7 +202,7 @@ func TestTheFirstDomainClosesTheDashboardOnlyFromALocalAddress(t *testing.T) {
 
 	t.Run("from outside, as on a rented server", func(t *testing.T) {
 		f := newDomainsFixture(t)
-		if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", false, "203.0.113.7"); err != nil {
+		if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", false, "203.0.113.7"); err != nil {
 			t.Fatal(err)
 		}
 		if !f.gw.last(t).DashboardPublic || !f.saved(t).DashboardPublic {
@@ -210,7 +210,7 @@ func TestTheFirstDomainClosesTheDashboardOnlyFromALocalAddress(t *testing.T) {
 		}
 		// A second domain, from home, leaves the owner's choice as it is.
 		f.dns["tv.example.com"] = f.dns["app.example.com"]
-		if err := f.d.Add(ctx, "tv.example.com", "jellyfin", "8920", true, "192.168.1.5"); err != nil {
+		if err := f.d.Add(ctx, "tv.example.com", "jellyfin", "8920", "", true, "192.168.1.5"); err != nil {
 			t.Fatal(err)
 		}
 		if !f.saved(t).DashboardPublic {
@@ -244,7 +244,7 @@ func TestADomainIsCheckedBeforeAnythingIsSaved(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.d.Share = share
-	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	pushes := f.gw.pushed()
@@ -262,7 +262,7 @@ func TestADomainIsCheckedBeforeAnythingIsSaved(t *testing.T) {
 		{"a port the app does not publish", "tv.example.com", "jellyfin", "22", "", ErrPortNotPublished},
 		{"a domain already set", "app.example.com", "jellyfin", "", "", ErrDomainExists},
 	} {
-		if err := f.d.Add(ctx, c.host, c.app, c.port, true, c.dashboard); !errors.Is(err, c.want) {
+		if err := f.d.Add(ctx, c.host, c.app, c.port, "", true, c.dashboard); !errors.Is(err, c.want) {
 			t.Errorf("%s: %v, want %v", c.name, err, c.want)
 		}
 	}
@@ -272,7 +272,7 @@ func TestADomainIsCheckedBeforeAnythingIsSaved(t *testing.T) {
 	f.gw.status, f.gw.message = http.StatusBadRequest, "the plain port speaks HTTPS"
 	f.gw.mu.Unlock()
 	var said ErrGatewaySaid
-	if err := f.d.Add(ctx, "tv.example.com", "jellyfin", "", true, ""); !errors.As(err, &said) || said.Message != "the plain port speaks HTTPS" {
+	if err := f.d.Add(ctx, "tv.example.com", "jellyfin", "", "", true, ""); !errors.As(err, &said) || said.Message != "the plain port speaks HTTPS" {
 		t.Fatalf("the Gateway's refusal: %v", err)
 	}
 	if st := f.saved(t); len(st.Domains) != 1 || f.gw.pushed() != pushes {
@@ -283,7 +283,7 @@ func TestADomainIsCheckedBeforeAnythingIsSaved(t *testing.T) {
 func TestADomainGetsItsCertificateByHTTP01(t *testing.T) {
 	ctx := context.Background()
 	f := newDomainsFixture(t)
-	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if dv := f.view(t, "app.example.com"); dv.State != "none" {
@@ -343,7 +343,7 @@ func TestADomainGetsItsCertificateByHTTP01(t *testing.T) {
 func TestRefusedAttemptsBackOffAndRetryKeepsLetsEncryptsPace(t *testing.T) {
 	ctx := context.Background()
 	f := newDomainsFixture(t)
-	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	f.ca.SetFail("Accept", errors.New("acme: urn:ietf:params:acme:error:connection: Fetching http://app.example.com/.well-known/acme-challenge/token-1: Timeout"))
@@ -414,7 +414,7 @@ func TestPrecheckSaysWhatIsInTheWayWithoutAskingLetsEncrypt(t *testing.T) {
 			if !c.port {
 				f.d.Fetch = func(context.Context, string, []net.IP) (string, error) { return "", errors.New("timeout") }
 			}
-			if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+			if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
 				t.Fatal(err)
 			}
 			f.d.pass(ctx)
@@ -436,7 +436,7 @@ func TestADomainFollowsItsApp(t *testing.T) {
 	ctx := context.Background()
 	f := newDomainsFixture(t)
 	f.ca.SetFail("Order", errors.New("not now")) // this test is about the target
-	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	f.compose.set("jellyfin", "8097", "http")
@@ -459,7 +459,7 @@ func TestADomainFollowsItsApp(t *testing.T) {
 func TestRemovingADomainForgetsItsCertificates(t *testing.T) {
 	ctx := context.Background()
 	f := newDomainsFixture(t)
-	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.d.pass(ctx); err != nil {
@@ -479,7 +479,7 @@ func TestRemovingADomainForgetsItsCertificates(t *testing.T) {
 		t.Fatalf("the Gateway still serves %+v", got)
 	}
 	// The next pass sweeps what was left beside.
-	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	f.d.pass(ctx)
@@ -494,7 +494,7 @@ func TestRemovingADomainForgetsItsCertificates(t *testing.T) {
 func TestAnImportedCertificateStopsLetsEncrypt(t *testing.T) {
 	ctx := context.Background()
 	f := newDomainsFixture(t)
-	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.d.Import(ctx, "app.example.com", "CERT", "KEY"); err != nil {
@@ -541,7 +541,7 @@ func TestAnImportedCertificateStopsLetsEncrypt(t *testing.T) {
 func TestADomainChangedDuringAPassAsksNothing(t *testing.T) {
 	ctx := context.Background()
 	f := newDomainsFixture(t)
-	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	// as a pass does with the list it read before the owner imported a certificate, then removed the domain
@@ -568,7 +568,7 @@ func TestAnOlderGatewayWithoutDomains(t *testing.T) {
 	if err := f.d.pass(ctx); err != nil {
 		t.Fatalf("no domain, an older Gateway: %v", err)
 	}
-	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); !errors.Is(err, ErrGatewayNoDomains) {
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); !errors.Is(err, ErrGatewayNoDomains) {
 		t.Fatalf("adding a domain on an older Gateway: %v", err)
 	}
 	if st := f.saved(t); len(st.Domains) != 0 {
@@ -579,7 +579,7 @@ func TestAnOlderGatewayWithoutDomains(t *testing.T) {
 func TestEachPassGivesTheGatewayTheSavedList(t *testing.T) {
 	ctx := context.Background()
 	f := newDomainsFixture(t)
-	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	f.ca.SetFail("Order", errors.New("not now"))
@@ -599,7 +599,7 @@ func TestEachPassGivesTheGatewayTheSavedList(t *testing.T) {
 func TestAListTheBoxCannotSaveIsPushedBackToTheGateway(t *testing.T) {
 	ctx := context.Background()
 	f := newDomainsFixture(t)
-	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	<-f.d.wake
@@ -625,7 +625,7 @@ func TestAMoveTheBoxCannotSaveIsTriedAtTheTickOnly(t *testing.T) {
 	ctx := context.Background()
 	f := newDomainsFixture(t)
 	f.ca.SetFail("Order", errors.New("not now"))
-	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	<-f.d.wake
@@ -662,7 +662,7 @@ func TestAMoveTheBoxCannotSaveIsTriedAtTheTickOnly(t *testing.T) {
 func TestCertificatesLeftByADomainGoneAreSweptOnceNoneIsLeft(t *testing.T) {
 	ctx := context.Background()
 	f := newDomainsFixture(t)
-	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.d.Remove(ctx, "app.example.com"); err != nil {
@@ -685,7 +685,7 @@ func TestCertificatesLeftByADomainGoneAreSweptOnceNoneIsLeft(t *testing.T) {
 func TestADomainImportedWhileItIsCheckedAsksNothing(t *testing.T) {
 	ctx := context.Background()
 	f := newDomainsFixture(t)
-	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	lookup := f.d.LookupIP
@@ -706,14 +706,14 @@ func TestAPortMoveKeepsOffADomainPointedElsewhereMeanwhile(t *testing.T) {
 	f := newDomainsFixture(t)
 	f.ca.SetFail("Order", errors.New("not now"))
 	f.compose.set("other", "9000", "http")
-	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	f.compose.set("jellyfin", "8097", "http") // a move to follow
 	var edited atomic.Bool                    // the Edit asks AppManagement too
 	f.compose.onList = func() {
 		if edited.CompareAndSwap(false, true) {
-			if err := f.d.Edit(ctx, "app.example.com", "other", ""); err != nil {
+			if err := f.d.Edit(ctx, "app.example.com", "other", "", nil); err != nil {
 				t.Error(err)
 			}
 		}
@@ -728,7 +728,7 @@ func TestADomainWhoseLastAppIsGoneSaysSo(t *testing.T) {
 	ctx := context.Background()
 	f := newDomainsFixture(t)
 	f.ca.SetFail("Order", errors.New("not now"))
-	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	f.compose.remove("jellyfin")
@@ -771,14 +771,14 @@ func TestAnAppErrorIsNotPinnedOnTheAppTheOwnerChoseSince(t *testing.T) {
 	f := newDomainsFixture(t)
 	f.ca.SetFail("Order", errors.New("not now"))
 	f.compose.set("other", "9000", "http")
-	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	f.compose.remove("jellyfin")
 	var edited atomic.Bool // the owner points the domain at an app that is there while the pass looks
 	f.compose.onList = func() {
 		if edited.CompareAndSwap(false, true) {
-			if err := f.d.Edit(ctx, "app.example.com", "other", ""); err != nil {
+			if err := f.d.Edit(ctx, "app.example.com", "other", "", nil); err != nil {
 				t.Error(err)
 			}
 		}
@@ -860,7 +860,7 @@ func TestAMoveFoundBeforeAnEditKeepsOffTheTargetTheEditSaved(t *testing.T) {
 	f.compose.set("other", "9000", "http")
 	for _, h := range []string{"app.example.com", "other.example.com"} {
 		app := map[string]string{"app.example.com": "jellyfin", "other.example.com": "other"}[h]
-		if err := f.d.Add(ctx, h, app, "", true, ""); err != nil {
+		if err := f.d.Add(ctx, h, app, "", "", true, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -870,7 +870,7 @@ func TestAMoveFoundBeforeAnEditKeepsOffTheTargetTheEditSaved(t *testing.T) {
 		if edited.CompareAndSwap(false, true) {
 			// meanwhile jellyfin moves, and the owner's edit, on the same app and port, saves where it is now
 			f.compose.set("jellyfin", "8097", "http")
-			if err := f.d.Edit(ctx, "app.example.com", "jellyfin", ""); err != nil {
+			if err := f.d.Edit(ctx, "app.example.com", "jellyfin", "", nil); err != nil {
 				t.Error(err)
 			}
 			f.compose.set("jellyfin", "8096", "http") // what the pass reads is older than the edit
@@ -891,7 +891,7 @@ func TestAnEditTheGatewayRefusesKeepsWhatTheAppSaid(t *testing.T) {
 	f := newDomainsFixture(t)
 	f.ca.SetFail("Order", errors.New("not now"))
 	f.compose.set("other", "9000", "http")
-	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", true, ""); err != nil {
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	f.compose.remove("jellyfin")
@@ -899,7 +899,7 @@ func TestAnEditTheGatewayRefusesKeepsWhatTheAppSaid(t *testing.T) {
 	f.gw.mu.Lock()
 	f.gw.status, f.gw.message = http.StatusBadRequest, "no"
 	f.gw.mu.Unlock()
-	if err := f.d.Edit(ctx, "app.example.com", "other", ""); err == nil {
+	if err := f.d.Edit(ctx, "app.example.com", "other", "", nil); err == nil {
 		t.Fatal("an edit the Gateway refused said it was done")
 	}
 	v, err := f.d.View(true)
