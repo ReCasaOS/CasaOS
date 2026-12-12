@@ -424,7 +424,7 @@ func TestASavedTokenEndsTheBackoffOfAWildcard(t *testing.T) {
 	if err := f.d.pass(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if w := f.wildcardView(t, "home.example.com"); w.NextTry == nil || !w.NextTry.Equal(f.clock().Add(time.Hour)) {
+	if w := f.wildcardView(t, "home.example.com"); w.NextTry == nil || !w.NextTry.Equal(f.clock().Add(time.Hour)) || !strings.Contains(w.Error, "the token cannot edit the DNS of example.com") {
 		t.Fatalf("after a token without DNS Edit: %+v", w)
 	}
 	cf.mu.Lock()
