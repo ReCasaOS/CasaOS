@@ -191,3 +191,49 @@ func TestTheCloudflareTokenIsSavedAndNeverAnswered(t *testing.T) {
 		t.Fatalf("remove: %d %s", code, body)
 	}
 }
+
+func TestADomainUnderAWildcardThroughTheRoutes(t *testing.T) {
+	useDomains(t)
+	const token = "tok-Sentinel-0123456789abcdefghijklmnop"
+	fakeCloudflareZones(t, token)
+	if code, body := callRaw(t, PutDomainsCloudflare, http.MethodPut, `{"token":"`+token+`"}`); code != http.StatusOK {
+		t.Fatalf("save the token: %d %s", code, body)
+	}
+
+	code, data := callDomains(t, PostDomain, http.MethodPost, "/v1/domains", `{"host":"app.home.example.com","app":"jellyfin","wildcard":true}`, true, "")
+	if code != http.StatusOK {
+		t.Fatalf("add under a wildcard: %d %v", code, data)
+	}
+	domain := data["domains"].([]any)[0].(map[string]any)
+	wildcards := data["wildcards"].([]any)
+	if domain["wildcard"] != "home.example.com" || domain["challenge"] != "dns" || len(wildcards) != 1 || wildcards[0].(map[string]any)["host"] != "*.home.example.com" {
+		t.Fatalf("the view: %v", data)
+	}
+	if code, _ := callDomains(t, PostDomain, http.MethodPost, "/v1/domains", `{"host":"example.com","app":"jellyfin","wildcard":true}`, true, ""); code != http.StatusBadRequest {
+		t.Fatalf("*.com: %d", code)
+	}
+
+	removeWildcard := func(parent string) int {
+		req := httptest.NewRequest(http.MethodDelete, "/v1/domains/wildcards/"+parent, nil)
+		rec := httptest.NewRecorder()
+		ctx := echo.New().NewContext(req, rec)
+		ctx.SetParamNames("parent")
+		ctx.SetParamValues(parent)
+		if err := DeleteDomainWildcard(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return rec.Code
+	}
+	if code := removeWildcard("home.example.com"); code != http.StatusConflict {
+		t.Fatalf("remove a wildcard in use: %d", code)
+	}
+	if code, _ := callDomains(t, DeleteDomain, http.MethodDelete, "/v1/domains/app.home.example.com", "", true, "app.home.example.com"); code != http.StatusOK {
+		t.Fatalf("remove the domain: %d", code)
+	}
+	if code := removeWildcard("home.example.com"); code != http.StatusOK {
+		t.Fatalf("remove the wildcard: %d", code)
+	}
+	if code := removeWildcard("home.example.com"); code != http.StatusNotFound {
+		t.Fatalf("remove it twice: %d", code)
+	}
+}

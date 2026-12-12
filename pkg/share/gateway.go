@@ -255,9 +255,10 @@ type GatewayDomains struct {
 }
 
 type GatewayDomain struct {
-	Host   string `json:"host"`
-	Target string `json:"target"`
-	Cert   string `json:"cert"`
+	Host     string `json:"host"`
+	Target   string `json:"target"`
+	Cert     string `json:"cert"`
+	Wildcard string `json:"wildcard,omitempty"` // with CertWildcard: the parent
 }
 
 // SetDomains replaces the Gateway's domains.
@@ -266,7 +267,12 @@ func (g Gateway) SetDomains(ctx context.Context, c GatewayDomains) error {
 	if err != nil {
 		return err
 	}
-	return g.domainCall(ctx, http.MethodPut, "/v1/gateway/domains", body, http.StatusNoContent)
+	err = g.domainCall(ctx, http.MethodPut, "/v1/gateway/domains", body, http.StatusNoContent)
+	// a Gateway older than wildcards says: invalid domains: <host>: cert is "wildcard", not letsencrypt or imported
+	if said := (ErrGatewaySaid{}); errors.As(err, &said) && strings.Contains(said.Message, `cert is "`+CertWildcard+`"`) {
+		return ErrGatewayNoWildcard
+	}
+	return err
 }
 
 // SetChallenge serves keyAuth at http://<host>/.well-known/acme-challenge/<token> (ACME's HTTPChallenges).
