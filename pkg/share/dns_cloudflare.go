@@ -135,20 +135,26 @@ func (c *Cloudflare) scrub(s string) string {
 	return s
 }
 
-// Zones are the names of the zones the token sees.
-// shortcut: the first 50 zones only (the API's page), ask each page when an owner has more
+// Zones are the names of the zones the token sees, page after page.
+// shortcut: 20 pages of 50, 1000 zones at most; a zone past them is still found by name (zoneOf), only not listed
 func (c *Cloudflare) Zones(ctx context.Context) ([]string, error) {
-	var zones []cfZone
-	err := c.call(ctx, http.MethodGet, "/zones?per_page=50", nil, &zones)
-	if denied(err) {
-		return nil, ErrCloudflare{Message: "Cloudflare refused this token: " + err.Error()}
-	}
-	if err != nil {
-		return nil, wordCloudflare(err)
-	}
-	names := make([]string, 0, len(zones))
-	for _, z := range zones {
-		names = append(names, z.Name)
+	const perPage = 50
+	var names []string
+	for page := 1; page <= 20; page++ {
+		var zones []cfZone
+		err := c.call(ctx, http.MethodGet, fmt.Sprintf("/zones?per_page=%d&page=%d", perPage, page), nil, &zones)
+		if denied(err) {
+			return nil, ErrCloudflare{Message: "Cloudflare refused this token: " + err.Error()}
+		}
+		if err != nil {
+			return nil, wordCloudflare(err)
+		}
+		for _, z := range zones {
+			names = append(names, z.Name)
+		}
+		if len(zones) < perPage {
+			break
+		}
 	}
 	return names, nil
 }

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -32,6 +33,7 @@ type fakeCloudflare struct {
 	echo      bool     // a refused token is quoted back in the error, as a careless API might
 	asked     []string // the names asked of /zones?name=
 	lastToken string   // the token of the last call
+	onName    func()   // runs when a zone is asked by name, before the answer
 }
 
 func newFakeCloudflare(t *testing.T, log *callLog, token string, zones ...string) *fakeCloudflare {
@@ -70,15 +72,24 @@ func (c *fakeCloudflare) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/client/v4")
 	switch {
 	case r.Method == http.MethodGet && path == "/zones":
-		name := r.URL.Query().Get("name")
+		q := r.URL.Query()
+		name := q.Get("name")
 		if name != "" {
 			c.asked = append(c.asked, name)
+			if c.onName != nil {
+				c.onName()
+			}
 		}
 		found := []cfZone{}
 		for _, z := range c.zones {
 			if name == "" || z.Name == name {
 				found = append(found, z)
 			}
+		}
+		if per, _ := strconv.Atoi(q.Get("per_page")); per > 0 { // the API's pages, the first one when none is named
+			page, _ := strconv.Atoi(q.Get("page"))
+			lo := min(max(page-1, 0)*per, len(found))
+			found = found[lo:min(lo+per, len(found))]
 		}
 		answer(http.StatusOK, found, 0, "")
 	case strings.HasSuffix(path, "/dns_records") && r.Method == http.MethodPost:
@@ -486,4 +497,87 @@ func TestWaitTXTAsksTheZoneServers(t *testing.T) {
 			t.Fatalf("calls %d in %s", calls, time.Since(start))
 		}
 	})
+}
+
+func TestEveryPageOfZonesIsListed(t *testing.T) {
+	f := newDomainsFixture(t)
+	var zones []string
+	for i := range 60 {
+		zones = append(zones, fmt.Sprintf("zone%02d.example", i))
+	}
+	newFakeCloudflare(t, f.log, testToken, zones...)
+	if err := f.d.SetCloudflareToken(context.Background(), testToken); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.d.CloudflareView().Zones; len(got) != 60 || got[59] != "zone59.example" {
+		t.Fatalf("zones listed: %d %v", len(got), got)
+	}
+}
+
+// A token is saved only when it sees the zone of every domain checked through Cloudflare; the one before stays.
+func TestANewTokenMustSeeTheZonesOfTheDomainsCheckedByDNS(t *testing.T) {
+	ctx := context.Background()
+	f := newDomainsFixture(t)
+	withCloudflare(t, f)
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", ChallengeDNS, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	newFakeCloudflare(t, f.log, "cfut_other-token-0123456789", "example.org")
+	err := f.d.SetCloudflareToken(ctx, "cfut_other-token-0123456789")
+	if err == nil || !strings.Contains(err.Error(), "does not see the zone of app.example.com") {
+		t.Fatalf("a token without the zone in use: %v", err)
+	}
+	if cf := f.d.cloudflare(); cf == nil || cf.Token != testToken {
+		t.Fatalf("the token before was not kept: %+v", cf)
+	}
+	newFakeCloudflare(t, f.log, "cfut_other-token-0123456789", "example.org", "example.com")
+	if err := f.d.SetCloudflareToken(ctx, "cfut_other-token-0123456789"); err != nil {
+		t.Fatalf("a token with the zone in use: %v", err)
+	}
+}
+
+// The token that saw the zone is the one saved when the domain is: replaced meanwhile, the domain is not added.
+func TestADomainIsNotAddedWhenTheTokenChangedWhileItWasChecked(t *testing.T) {
+	ctx := context.Background()
+	f := newDomainsFixture(t)
+	cf := withCloudflare(t, f)
+	cf.onName = func() {
+		cf.onName = nil
+		if err := os.WriteFile(f.d.dnsPath(), []byte(`{"cloudflare":{"token":"cfut_another","zones":["example.org"]}}`), 0o600); err != nil {
+			t.Error(err)
+		}
+	}
+	err := f.d.Add(ctx, "app.example.com", "jellyfin", "", ChallengeDNS, true, "")
+	if err == nil || !strings.Contains(err.Error(), "token changed") {
+		t.Fatalf("added with another token: %v", err)
+	}
+	if n := len(f.saved(t).Domains); n != 0 {
+		t.Fatalf("%d domains saved", n)
+	}
+}
+
+// A check changed while an attempt is under way is tried as the edit asked, not after that attempt's backoff.
+func TestACheckChangedDuringAnAttemptIsNotKeptWaiting(t *testing.T) {
+	ctx := context.Background()
+	f := newDomainsFixture(t)
+	withCloudflare(t, f)
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.ca.SetFail("Accept", errors.New("acme: urn:ietf:params:acme:error:connection: Timeout"))
+	dns := ChallengeDNS
+	f.ca.OnStep = func(name string) {
+		if name == "Accept" {
+			f.ca.OnStep = nil
+			if err := f.d.Edit(ctx, "app.example.com", "jellyfin", "", &dns); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	if err := f.d.pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if dv := f.view(t, "app.example.com"); dv.Challenge != "dns" || dv.NextTry == nil || !dv.NextTry.Equal(f.clock().Add(retryFloor)) {
+		t.Fatalf("after a port-80 attempt refused while the check became DNS: %+v", dv)
+	}
 }

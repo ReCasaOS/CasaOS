@@ -317,7 +317,8 @@ func (d *Domains) Add(ctx context.Context, host, app, port, challenge string, ca
 	if err != nil {
 		return err
 	}
-	if challenge, err = d.checkChallenge(ctx, host, challenge); err != nil {
+	challenge, checked, err := d.checkChallenge(ctx, host, challenge)
+	if err != nil {
 		return err
 	}
 	if host == hostOf(dashboardHost) {
@@ -338,8 +339,10 @@ func (d *Domains) Add(ctx context.Context, host, app, port, challenge string, ca
 		if len(st.Domains) >= maxDomains {
 			return ErrTooManyDomains
 		}
-		if challenge == ChallengeDNS && !d.hasToken() { // the token was removed while the zone was looked up
-			return ErrNoDNSToken
+		if challenge == ChallengeDNS {
+			if err := d.sameToken(checked); err != nil {
+				return err
+			}
 		}
 		if len(st.Domains) == 0 {
 			st.DashboardPublic = !callerLocal
@@ -371,9 +374,9 @@ func (d *Domains) Edit(ctx context.Context, host, app, port string, challenge *s
 	}
 
 	host = hostOf(host)
-	var method string
+	var method, checked string
 	if challenge != nil {
-		if method, err = d.checkChallenge(ctx, host, *challenge); err != nil {
+		if method, checked, err = d.checkChallenge(ctx, host, *challenge); err != nil {
 			return err
 		}
 	}
@@ -385,8 +388,10 @@ func (d *Domains) Edit(ctx context.Context, host, app, port string, challenge *s
 		}
 		st.Domains[i].App, st.Domains[i].Port, st.Domains[i].Target = app, port, target
 		if challenge != nil {
-			if method == ChallengeDNS && !d.hasToken() {
-				return ErrNoDNSToken
+			if method == ChallengeDNS {
+				if err := d.sameToken(checked); err != nil {
+					return err
+				}
 			}
 			changed = st.Domains[i].Challenge != method
 			st.Domains[i].Challenge = method
@@ -405,24 +410,38 @@ func (d *Domains) Edit(ctx context.Context, host, app, port string, challenge *s
 	})
 }
 
-// checkChallenge is challenge as saved ("" for port 80), once Cloudflare said the token sees host's zone.
-func (d *Domains) checkChallenge(ctx context.Context, host, challenge string) (string, error) {
+// checkChallenge is challenge as saved ("" for port 80), once Cloudflare said the token sees host's zone; for
+// DNS, with the token that said so.
+func (d *Domains) checkChallenge(ctx context.Context, host, challenge string) (method, token string, err error) {
 	switch challenge {
 	case "", "http":
-		return "", nil
+		return "", "", nil
 	case ChallengeDNS:
 		cf := d.cloudflare()
 		if cf == nil {
-			return "", ErrNoDNSToken
+			return "", "", ErrNoDNSToken
 		}
 		cctx, cancel := context.WithTimeout(ctx, checkTimeout)
 		defer cancel()
 		if _, err := cf.zoneOf(cctx, host); err != nil {
-			return "", err
+			return "", "", err
 		}
-		return ChallengeDNS, nil
+		return ChallengeDNS, cf.Token, nil
 	}
-	return "", ErrBadChallenge
+	return "", "", ErrBadChallenge
+}
+
+// sameToken says, under opMu, that the token saved is still the one that saw the zone: it may have been removed
+// or replaced by one for other zones meanwhile.
+func (d *Domains) sameToken(checked string) error {
+	cf := d.cloudflare()
+	switch {
+	case cf == nil:
+		return ErrNoDNSToken
+	case cf.Token != checked:
+		return ErrCloudflare{Message: "the Cloudflare token changed while this domain was checked: try again"}
+	}
+	return nil
 }
 
 // Remove forgets host and its certificates.
@@ -589,8 +608,6 @@ func (d *Domains) cloudflare() *Cloudflare {
 	return nil
 }
 
-func (d *Domains) hasToken() bool { return d.readDNS().Cloudflare != nil }
-
 // tokenPattern is printable ASCII without spaces: it goes in a header.
 var tokenPattern = regexp.MustCompile(`^[!-~]{1,512}$`)
 
@@ -620,6 +637,15 @@ func (d *Domains) SetCloudflareToken(ctx context.Context, token string) error {
 	}
 	d.opMu.Lock() // beside a domain being added to Cloudflare, or the token being removed
 	defer d.opMu.Unlock()
+	domains, err := d.read()
+	if err != nil {
+		return err
+	}
+	for _, e := range domains.Domains {
+		if e.Challenge == ChallengeDNS && !slices.ContainsFunc(zones, func(z string) bool { return e.Host == z || strings.HasSuffix(e.Host, "."+z) }) {
+			return ErrCloudflare{Message: "this token does not see the zone of " + e.Host + ", which is checked through Cloudflare: give it that zone too, or change the check of that domain first"}
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(d.dnsPath()), 0o700); err != nil {
 		return err
 	}
@@ -919,10 +945,14 @@ func (d *Domains) renew(ctx context.Context, host string) {
 		err = a.ObtainName(actx, host)
 	}
 	cancel()
+	after, _ := d.wantsLetsEncrypt(host)
 	d.setWork(host, func(w *domainWork) {
 		switch {
 		case err == nil:
 			w.next, w.delay = time.Time{}, retryMin
+		case ctx.Err() == nil && after.Challenge != e.Challenge:
+			// the check was changed during this attempt: the new one is tried as the edit asked, not after this backoff
+			w.next = w.last.Add(retryFloor)
 		case ctx.Err() == nil:
 			w.next, w.delay = d.now().Add(w.delay), min(w.delay*2, retryMax)
 		}
