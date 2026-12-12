@@ -114,3 +114,80 @@ func TestDomainRoutesMapRefusals(t *testing.T) {
 		t.Fatalf("remove: %d %v", code, data)
 	}
 }
+
+// fakeCloudflareZones answers the zones a token sees, as Cloudflare's API does
+// (developers.cloudflare.com/api/resources/zones/methods/list/): example.com for token, and refuses any other.
+func fakeCloudflareZones(t *testing.T, token string) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":6003,"message":"Invalid request headers"}],"messages":[],"result":null}`))
+			return
+		}
+		zones := `[{"id":"z1","name":"example.com","name_servers":["ada.ns.cloudflare.com"],"status":"active"}]`
+		if name := r.URL.Query().Get("name"); name != "" && name != "example.com" {
+			zones = `[]`
+		}
+		_, _ = w.Write([]byte(`{"success":true,"errors":[],"messages":[],"result":` + zones + `}`))
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("CASAOS_CLOUDFLARE_API", server.URL)
+}
+
+// callRaw is callDomains with the whole body, as sent.
+func callRaw(t *testing.T, handler echo.HandlerFunc, method, body string) (int, string) {
+	t.Helper()
+	req := httptest.NewRequest(method, "/v1/domains/dns/cloudflare", strings.NewReader(body))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	rec := httptest.NewRecorder()
+	if err := handler(echo.New().NewContext(req, rec)); err != nil {
+		t.Fatal(err)
+	}
+	return rec.Code, rec.Body.String()
+}
+
+func TestTheCloudflareTokenIsSavedAndNeverAnswered(t *testing.T) {
+	useDomains(t)
+	const token = "tok-Sentinel-0123456789abcdefghijklmnop"
+	fakeCloudflareZones(t, token)
+
+	code, body := callRaw(t, PutDomainsCloudflare, http.MethodPut, `{"token":"`+token+`"}`)
+	if code != http.StatusOK || !strings.Contains(body, `"cloudflare":{"set":true,"zones":["example.com"]}`) {
+		t.Fatalf("save: %d %s", code, body)
+	}
+	for _, c := range []struct {
+		name    string
+		handler echo.HandlerFunc
+		method  string
+		body    string
+		want    int
+	}{
+		{"read", GetDomainsCloudflare, http.MethodGet, "", http.StatusOK},
+		{"a body that does not read", PutDomainsCloudflare, http.MethodPut, `{"token":"` + token, http.StatusBadRequest},
+		{"a token Cloudflare refuses", PutDomainsCloudflare, http.MethodPut, `{"token":"x` + token + `"}`, http.StatusBadRequest},
+		{"the whole list", GetDomains, http.MethodGet, "", http.StatusOK},
+	} {
+		code, body := callRaw(t, c.handler, c.method, c.body)
+		if code != c.want || strings.Contains(body, "Sentinel") {
+			t.Errorf("%s: %d %s", c.name, code, body)
+		}
+	}
+
+	code, data := callDomains(t, PostDomain, http.MethodPost, "/v1/domains", `{"host":"app.example.com","app":"jellyfin","challenge":"dns"}`, true, "")
+	if code != http.StatusOK || data["domains"].([]any)[0].(map[string]any)["challenge"] != "dns" {
+		t.Fatalf("add by DNS: %d %v", code, data)
+	}
+	if code, _ := callDomains(t, PostDomain, http.MethodPost, "/v1/domains", `{"host":"app.example.net","app":"jellyfin","challenge":"dns"}`, true, ""); code != http.StatusBadRequest {
+		t.Fatalf("a zone the token does not see: %d", code)
+	}
+	if code, _ := callRaw(t, DeleteDomainsCloudflare, http.MethodDelete, ""); code != http.StatusConflict {
+		t.Fatalf("remove while used: %d", code)
+	}
+	if code, _ := callDomains(t, DeleteDomain, http.MethodDelete, "/v1/domains/app.example.com", "", true, "app.example.com"); code != http.StatusOK {
+		t.Fatalf("remove the domain: %d", code)
+	}
+	if code, body := callRaw(t, DeleteDomainsCloudflare, http.MethodDelete, ""); code != http.StatusOK || !strings.Contains(body, `"cloudflare":{"set":false,"zones":[]}`) {
+		t.Fatalf("remove: %d %s", code, body)
+	}
+}

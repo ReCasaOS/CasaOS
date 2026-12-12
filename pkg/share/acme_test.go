@@ -47,6 +47,9 @@ type fakeACME struct {
 	// AuthzValid makes DNS01 answer as for an authorization that is already valid: no challenge.
 	AuthzValid bool
 
+	// OnStep runs at each step, before its answer: a change made while an attempt is under way
+	OnStep func(name string)
+
 	mu   sync.Mutex
 	fail map[string]error
 	cert *x509.Certificate
@@ -84,6 +87,9 @@ func (f *fakeACME) newClient(key crypto.Signer) acmeAPI {
 
 func (f *fakeACME) step(name, detail string) error {
 	f.log.add(name + detail)
+	if f.OnStep != nil {
+		f.OnStep(name)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.fail[name]

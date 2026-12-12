@@ -61,7 +61,7 @@ type acmeAPI interface {
 }
 
 // ACME gets and renews a certificate from Let's Encrypt: the wildcard of this box by DNS-01 (TXT), or one name
-// of the owner's by HTTP-01 (HTTP).
+// of the owner's by HTTP-01 (HTTP) or by DNS-01 through a TXT bound to that name. The caller says which.
 type ACME struct {
 	Directory         string // "" → CASAOS_SHARE_ACME_DIRECTORY or DefaultACMEDirectory
 	CAFile            string // "" → CASAOS_SHARE_ACME_CA; a PEM root replacing the system pool (tests, Pebble)
@@ -182,20 +182,29 @@ func (a *ACME) Loop(ctx context.Context, wildcard func() string, tick time.Durat
 	}
 }
 
-// Obtain gets *.<host> by DNS-01: it writes KeyFile, then CertFile, only once the CA has issued.
-func (a *ACME) Obtain(ctx context.Context, host string) error { return a.obtain(ctx, "*."+host) }
+// Obtain gets *.<host> by DNS-01 through TXT: it writes KeyFile, then CertFile, only once the CA has issued.
+func (a *ACME) Obtain(ctx context.Context, host string) error {
+	return a.obtain(ctx, "*."+host, nil, func(ctx context.Context, cl acmeAPI, u string) error { return solveDNS(ctx, cl, u, a.TXT) })
+}
 
-// ObtainName gets name alone by HTTP-01, as Obtain does.
-func (a *ACME) ObtainName(ctx context.Context, name string) error { return a.obtain(ctx, name) }
+// ObtainName gets name alone by HTTP-01 through HTTP, as Obtain does.
+func (a *ACME) ObtainName(ctx context.Context, name string) error {
+	return a.obtain(ctx, name, httpProblems, func(ctx context.Context, cl acmeAPI, u string) error { return a.solveHTTP(ctx, cl, u, name) })
+}
 
-func (a *ACME) obtain(ctx context.Context, domain string) (err error) {
-	http01 := !strings.HasPrefix(domain, "*.")
+// ObtainNameDNS gets name alone by DNS-01 through txt, a record bound to that name, as Obtain does.
+func (a *ACME) ObtainNameDNS(ctx context.Context, name string, txt TXT) error {
+	return a.obtain(ctx, name, dnsProblems, func(ctx context.Context, cl acmeAPI, u string) error { return solveDNS(ctx, cl, u, txt) })
+}
+
+// obtain orders domain and has solve meet each authorization; words are the CA's problems in the owner's words.
+func (a *ACME) obtain(ctx context.Context, domain string, words map[string]string, solve func(ctx context.Context, cl acmeAPI, authzURL string) error) (err error) {
 	a.mu.Lock()
 	a.pending = true
 	a.mu.Unlock()
 	defer func() {
 		if err != nil {
-			err = acmeError(err, http01)
+			err = acmeError(err, words)
 		}
 		a.mu.Lock()
 		a.pending = false
@@ -224,10 +233,6 @@ func (a *ACME) obtain(ctx context.Context, domain string) (err error) {
 		return err
 	}
 	for _, u := range authzURLs {
-		solve := a.solve
-		if http01 {
-			solve = func(ctx context.Context, cl acmeAPI, u string) error { return a.solveHTTP(ctx, cl, u, domain) }
-		}
 		if err := solve(ctx, cl, u); err != nil {
 			return err
 		}
@@ -268,9 +273,10 @@ func (a *ACME) obtain(ctx context.Context, domain string) (err error) {
 	return file.WriteFileAtomic(a.CertFile, crt)
 }
 
-// solve publishes the TXT of one authorization, waits for the CA to validate it and clears it, whatever happens.
-// An authorization that is already valid has no challenge. Clearing is best effort: it never fails an issuance.
-func (a *ACME) solve(ctx context.Context, cl acmeAPI, authzURL string) error {
+// solveDNS publishes the TXT of one authorization, waits for the CA to validate it and clears it, whatever
+// happens. An authorization that is already valid has no challenge. Clearing is best effort: it never fails an
+// issuance.
+func solveDNS(ctx context.Context, cl acmeAPI, authzURL string, txt TXT) error {
 	chal, value, err := cl.DNS01(ctx, authzURL)
 	if err != nil || chal == "" {
 		return err
@@ -278,16 +284,16 @@ func (a *ACME) solve(ctx context.Context, cl acmeAPI, authzURL string) error {
 	defer func() {
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		_ = a.TXT.ClearTXT(cctx)
+		_ = txt.ClearTXT(cctx)
 	}()
-	if err := a.TXT.SetTXT(ctx, value); err != nil {
+	if err := txt.SetTXT(ctx, value); err != nil {
 		return err
 	}
 	return cl.Accept(ctx, chal, authzURL)
 }
 
 // solveHTTP serves the key authorization of one authorization at http://<host>/.well-known/acme-challenge/,
-// waits for the CA to validate it and takes it down, whatever happens, as solve does.
+// waits for the CA to validate it and takes it down, whatever happens, as solveDNS does.
 func (a *ACME) solveHTTP(ctx context.Context, cl acmeAPI, authzURL, host string) error {
 	chal, token, keyAuth, err := cl.HTTP01(ctx, authzURL)
 	if err != nil || chal == "" {
@@ -337,15 +343,18 @@ func (a *ACME) accountKey() (*ecdsa.PrivateKey, error) {
 }
 
 // acmeError words an error for the status; it never carries the TXT value, a key or a CSR (none is put in one).
-// A CA's problem keeps its type and status only: its free-text detail may quote the TXT value. Over HTTP-01 the
-// problems the owner can fix are said in plain words.
-func acmeError(err error, http01 bool) error {
+// A CA's problem keeps its type and status only: its free-text detail may quote the TXT value. The problems the
+// owner can fix are said in words when there are some (an owner's domain); Cloudflare's own are already.
+func acmeError(err error, words map[string]string) error {
 	var ne net.Error
 	var ue *url.Error
 	var pe *acme.Error
 	var ae *acme.AuthorizationError
 	var oe *acme.OrderError
+	var cf ErrCloudflare
 	switch {
+	case errors.As(err, &cf):
+		return cf
 	case strings.Contains(err.Error(), "rateLimited"):
 		return errors.New("Let's Encrypt refused: its limit of new certificates is reached, try again in a few days")
 	case errors.As(err, &ne) || errors.As(err, &ue):
@@ -353,17 +362,17 @@ func acmeError(err error, http01 bool) error {
 	case errors.As(err, &ae):
 		for _, e := range ae.Errors {
 			if errors.As(e, &pe) {
-				return acmeProblem(pe, http01)
+				return acmeProblem(pe, words)
 			}
 		}
 		return errors.New("ACME: the authorization failed")
 	case errors.As(err, &oe):
 		if oe.Problem != nil {
-			return acmeProblem(oe.Problem, http01)
+			return acmeProblem(oe.Problem, words)
 		}
 		return fmt.Errorf("ACME: the order is %s", oe.Status)
 	case errors.As(err, &pe):
-		return acmeProblem(pe, http01)
+		return acmeProblem(pe, words)
 	}
 	return fmt.Errorf("ACME: %w", err)
 }
@@ -379,9 +388,18 @@ var httpProblems = map[string]string{
 	"tls":                "Let's Encrypt was sent to HTTPS and could not complete the connection: let port 80 answer by itself",
 }
 
-func acmeProblem(e *acme.Error, http01 bool) error {
-	if words, ok := httpProblems[strings.TrimPrefix(e.ProblemType, "urn:ietf:params:acme:error:")]; ok && http01 {
-		return errors.New(words)
+// dnsProblems are the problems of a DNS-01 validation through Cloudflare, in the owner's words.
+var dnsProblems = map[string]string{
+	"dns":                "Let's Encrypt could not read the TXT record of the domain: check that Cloudflare serves the domain's DNS",
+	"unauthorized":       "Let's Encrypt did not find the TXT record the box made at Cloudflare: try again in a few minutes",
+	"incorrectResponse":  "Let's Encrypt did not find the TXT record the box made at Cloudflare: try again in a few minutes",
+	"caa":                "a CAA record of the domain does not allow Let's Encrypt to issue for it",
+	"rejectedIdentifier": "Let's Encrypt does not issue certificates for this name",
+}
+
+func acmeProblem(e *acme.Error, words map[string]string) error {
+	if w, ok := words[strings.TrimPrefix(e.ProblemType, "urn:ietf:params:acme:error:")]; ok {
+		return errors.New(w)
 	}
 	return fmt.Errorf("ACME: %s (status %d)", e.ProblemType, e.StatusCode)
 }

@@ -357,6 +357,10 @@ func InitV1Router() http.Handler {
 			v1DomainsGroup.GET("", v1.GetDomains)
 			v1DomainsGroup.POST("", v1.PostDomain, headerTokenOnly)
 			v1DomainsGroup.PUT("/access", v1.PutDomainsAccess, headerTokenOnly)
+			// the Cloudflare token: saved and removed, never read back
+			v1DomainsGroup.GET("/dns/cloudflare", v1.GetDomainsCloudflare)
+			v1DomainsGroup.PUT("/dns/cloudflare", v1.PutDomainsCloudflare, headerTokenOnly, echo_middleware.BodyLimit("8K"))
+			v1DomainsGroup.DELETE("/dns/cloudflare", v1.DeleteDomainsCloudflare, headerTokenOnly)
 			v1DomainsGroup.PUT("/:host", v1.PutDomain, headerTokenOnly)
 			v1DomainsGroup.DELETE("/:host", v1.DeleteDomain, headerTokenOnly)
 			v1DomainsGroup.PUT("/:host/certificate", v1.PutDomainCertificate, headerTokenOnly, echo_middleware.BodyLimit("160K"))
