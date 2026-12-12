@@ -34,6 +34,9 @@ import (
 const (
 	CertLetsEncrypt = "letsencrypt"
 	CertImported    = "imported"
+	// CertWildcard is what the Gateway is told for a domain served by the certificate of *.<its parent>: a domain
+	// on Let's Encrypt with a Wildcard. Not a value of domains.json.
+	CertWildcard = "wildcard"
 
 	// ChallengeDNS has Let's Encrypt check a domain by a TXT record in its Cloudflare zone (DNS-01): the name may
 	// point to a local address, and ports 80 and 443 stay closed. "" is HTTP-01, on port 80.
@@ -65,6 +68,11 @@ var (
 	ErrBadChallenge     = errors.New("the check is http or dns")
 	ErrNoDNSToken       = errors.New("no Cloudflare token is saved on this box: save one in Domains first")
 	ErrDNSInUse         = errors.New("a domain is checked through Cloudflare: change its check to port 80, or remove it, first")
+
+	ErrBadWildcard       = errors.New("one certificate for every name under it needs a parent name of your own, like home.example.com in app.home.example.com")
+	ErrNoWildcard        = errors.New("no such wildcard certificate")
+	ErrWildcardInUse     = errors.New("a domain is served by this wildcard certificate: remove that domain first")
+	ErrGatewayNoWildcard = errors.New("the gateway on this box does not serve wildcard certificates yet: update ReCasaOS")
 )
 
 // ErrGatewaySaid is a refusal of the Gateway, in its own words: a certificate that does not check, a plain port
@@ -77,6 +85,9 @@ func (e ErrGatewaySaid) Error() string { return e.Message }
 type DomainsState struct {
 	DashboardPublic bool          `json:"dashboard_public"` // the owner keeps the dashboard open to the internet
 	Domains         []DomainEntry `json:"domains"`
+	// Wildcards are the parents whose certificate *.<parent> Let's Encrypt issues by DNS-01, once for every domain
+	// one label under it; one stays when its last domain goes, until the owner removes it.
+	Wildcards []string `json:"wildcards,omitempty"`
 }
 
 type DomainEntry struct {
@@ -86,6 +97,7 @@ type DomainEntry struct {
 	Cert      string `json:"cert"`                // CertLetsEncrypt or CertImported
 	Target    string `json:"target"`              // where the app was last found; "" when it is gone
 	Challenge string `json:"challenge,omitempty"` // "" HTTP-01, or ChallengeDNS; the Gateway is not told
+	Wildcard  string `json:"wildcard,omitempty"`  // a parent in Wildcards: on Let's Encrypt, served by *.<Wildcard>
 }
 
 // DomainsView is what the API answers.
@@ -96,6 +108,7 @@ type DomainsView struct {
 	TOSURL          string       `json:"tos_url"`
 	Domains         []DomainView `json:"domains"`
 	DNS             DNSView      `json:"dns"`
+	Wildcards       []DomainView `json:"wildcards"` // host *.<parent>; no app
 }
 
 // DNSView is what the box holds to make TXT records: never the token itself.
@@ -119,6 +132,7 @@ type DomainView struct {
 	Issuer    string     `json:"issuer"`
 	Error     string     `json:"error"`
 	NextTry   *time.Time `json:"next_try"` // no request to Let's Encrypt before
+	Wildcard  string     `json:"wildcard"` // the parent whose certificate *.<parent> serves it; "" its own
 }
 
 // Domains is the owner's domains; DefaultDomains is the box's.
@@ -191,8 +205,14 @@ func (d *Domains) certPath(host string, imported bool) string {
 	if imported {
 		ext = ".imported.pem"
 	}
+	if parent, ok := strings.CutPrefix(host, "*."); ok {
+		host = wildcardPrefix + parent // common.WildcardCertPath: "_" is in no domain name
+	}
 	return filepath.Join(d.Root, "var/lib/casaos/tls/domains", filepath.Base(host)+ext) // a checked name: Base changes nothing
 }
+
+// wildcardPrefix starts the file name of the certificate of *.<parent>.
+const wildcardPrefix = "_wildcard."
 
 // read is domains.json; none is no domain. A file that does not read is an error, and changes nothing anywhere.
 func (d *Domains) read() (DomainsState, error) {
@@ -279,7 +299,11 @@ func (d *Domains) push(ctx context.Context) error {
 func gatewayDomains(st DomainsState) GatewayDomains {
 	c := GatewayDomains{DashboardPublic: st.DashboardPublic, Domains: make([]GatewayDomain, 0, len(st.Domains))}
 	for _, e := range st.Domains {
-		c.Domains = append(c.Domains, GatewayDomain{Host: e.Host, Target: e.Target, Cert: e.Cert})
+		g := GatewayDomain{Host: e.Host, Target: e.Target, Cert: e.Cert}
+		if e.Cert == CertLetsEncrypt && e.Wildcard != "" {
+			g.Cert, g.Wildcard = CertWildcard, e.Wildcard
+		}
+		c.Domains = append(c.Domains, g)
 	}
 	return c
 }
@@ -308,17 +332,25 @@ func hostOf(h string) string {
 	return strings.TrimSuffix(strings.ToLower(h), ".")
 }
 
-// Add points host at app: its web port when port is "", else one it publishes; checked by challenge ("" or
+// add points host at app: its web port when port is "", else one it publishes; checked by challenge ("" or
 // "http": port 80, "dns": Cloudflare, whose token must see the name's zone). dashboardHost is the name the
 // owner is using for the dashboard. The first domain closes the dashboard to the internet (Option A) only when
 // the owner adds it from a local address: from outside, they would be cut off (a server rented in a data
 // centre, reached by its public address alone), so it stays open, and the page says how to close it.
-func (d *Domains) Add(ctx context.Context, host, app, port, challenge string, callerLocal bool, dashboardHost string) error {
+func (d *Domains) add(ctx context.Context, host, app, port, challenge string, wildcard, callerLocal bool, dashboardHost string) error {
 	host, err := domainName(host)
 	if err != nil {
 		return err
 	}
-	challenge, checked, err := d.checkChallenge(ctx, host, challenge)
+	check, parent := host, ""
+	if wildcard {
+		// *.parent covers one label: the parent is host minus its first, never what a caller says it is
+		if _, parent, _ = strings.Cut(host, "."); !domainPattern.MatchString(parent) {
+			return ErrBadWildcard
+		}
+		check, challenge = parent, ChallengeDNS // Let's Encrypt checks a wildcard by DNS only
+	}
+	challenge, checked, err := d.checkChallenge(ctx, check, challenge)
 	if err != nil {
 		return err
 	}
@@ -345,12 +377,55 @@ func (d *Domains) Add(ctx context.Context, host, app, port, challenge string, ca
 				return err
 			}
 		}
+		if parent != "" && !slices.Contains(st.Wildcards, parent) {
+			if len(st.Wildcards) >= maxDomains {
+				return ErrTooManyDomains
+			}
+			st.Wildcards = append(st.Wildcards, parent)
+		}
 		if len(st.Domains) == 0 {
 			st.DashboardPublic = !callerLocal
 		}
-		st.Domains = append(st.Domains, DomainEntry{Host: host, App: app, Port: port, Cert: CertLetsEncrypt, Target: target, Challenge: challenge})
+		st.Domains = append(st.Domains, DomainEntry{Host: host, App: app, Port: port, Cert: CertLetsEncrypt, Target: target, Challenge: challenge, Wildcard: parent})
 		return nil
 	})
+}
+
+// Add is add with its own certificate.
+func (d *Domains) Add(ctx context.Context, host, app, port, challenge string, callerLocal bool, dashboardHost string) error {
+	return d.add(ctx, host, app, port, challenge, false, callerLocal, dashboardHost)
+}
+
+// AddUnderWildcard is add through Cloudflare, with host served by one certificate for every name one label under
+// its parent, *.<parent>: Let's Encrypt issues it once for them all, and the names stay out of the public
+// certificate logs.
+func (d *Domains) AddUnderWildcard(ctx context.Context, host, app, port string, callerLocal bool, dashboardHost string) error {
+	return d.add(ctx, host, app, port, ChallengeDNS, true, callerLocal, dashboardHost)
+}
+
+// RemoveWildcard forgets the certificate of *.parent, unless a domain is served by it.
+func (d *Domains) RemoveWildcard(ctx context.Context, parent string) error {
+	parent = strings.TrimPrefix(hostOf(parent), "*.")
+	err := d.change(ctx, func(st *DomainsState) error {
+		i := slices.Index(st.Wildcards, parent)
+		if i < 0 {
+			return ErrNoWildcard
+		}
+		if slices.ContainsFunc(st.Domains, func(e DomainEntry) bool { return e.Wildcard == parent }) {
+			return ErrWildcardInUse
+		}
+		st.Wildcards = slices.Delete(st.Wildcards, i, i+1)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	d.mu.Lock()
+	delete(d.work, "*."+parent)
+	d.mu.Unlock()
+	d.sweep()
+	return nil
 }
 
 // shared reports a name under the domain of public sharing: the relay's, not the owner's.
@@ -514,8 +589,13 @@ func (d *Domains) Retry(host string) error {
 	if err != nil {
 		return err
 	}
-	if index(&st, host) < 0 {
+	i := index(&st, host)
+	switch parent, wildcard := strings.CutPrefix(host, "*."); {
+	case wildcard && slices.Contains(st.Wildcards, parent):
+	case i < 0:
 		return ErrNoDomain
+	case st.Domains[i].Cert == CertLetsEncrypt && st.Domains[i].Wildcard != "":
+		host = "*." + st.Domains[i].Wildcard // its certificate is the wildcard's
 	}
 	d.setWork(host, func(w *domainWork) {
 		if floor := w.last.Add(retryFloor); w.next.After(floor) {
@@ -648,6 +728,11 @@ func (d *Domains) SetCloudflareToken(ctx context.Context, token string) error {
 			return ErrCloudflare{Message: "this token does not see the zone of " + e.Host + ", which is checked through Cloudflare: give it that zone too, or change the check of that domain first"}
 		}
 	}
+	for _, p := range domains.Wildcards {
+		if !slices.ContainsFunc(zones, func(z string) bool { return p == z || strings.HasSuffix(p, "."+z) }) {
+			return ErrCloudflare{Message: "this token does not see the zone of *." + p + ", a wildcard certificate renewed through Cloudflare: give it that zone too, or remove that certificate first"}
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(d.dnsPath()), 0o700); err != nil {
 		return err
 	}
@@ -666,7 +751,7 @@ func (d *Domains) RemoveCloudflareToken() error {
 	if err != nil {
 		return err
 	}
-	if slices.ContainsFunc(st.Domains, func(e DomainEntry) bool { return e.Challenge == ChallengeDNS }) {
+	if slices.ContainsFunc(st.Domains, func(e DomainEntry) bool { return e.Challenge == ChallengeDNS }) || len(st.Wildcards) > 0 {
 		return ErrDNSInUse
 	}
 	if err := os.Remove(d.dnsPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -700,17 +785,26 @@ func (d *Domains) View(callerLocal bool) (DomainsView, error) {
 	}
 	v := DomainsView{DashboardPublic: st.DashboardPublic, Locked: len(st.Domains) > 0 && !st.DashboardPublic,
 		CallerLocal: callerLocal, TOSURL: TOSURL, Domains: make([]DomainView, 0, len(st.Domains)),
-		DNS: DNSView{Cloudflare: d.CloudflareView()}}
+		DNS: DNSView{Cloudflare: d.CloudflareView()}, Wildcards: make([]DomainView, 0, len(st.Wildcards))}
 	now := d.now()
-	for _, e := range st.Domains {
+	// each wildcard is seen as a domain of its own, *.<parent>, on Let's Encrypt by DNS
+	entries := slices.Clone(st.Domains)
+	for _, p := range st.Wildcards {
+		entries = append(entries, DomainEntry{Host: "*." + p, Cert: CertLetsEncrypt, Challenge: ChallengeDNS})
+	}
+	for _, e := range entries {
 		dv := DomainView{Host: e.Host, App: e.App, Port: e.Port, Cert: e.Cert, Challenge: "http", State: "none"}
 		if e.Challenge == ChallengeDNS {
 			dv.Challenge = ChallengeDNS
 		}
+		key := e.Host // whose certificate serves it
+		if e.Cert == CertLetsEncrypt && e.Wildcard != "" {
+			key, dv.Wildcard = "*."+e.Wildcard, e.Wildcard
+		}
 		var w domainWork
 		var acmeErr string
 		d.mu.Lock()
-		if p := d.work[e.Host]; p != nil {
+		if p := d.work[key]; p != nil {
 			w = *p
 		}
 		d.mu.Unlock()
@@ -720,7 +814,7 @@ func (d *Domains) View(callerLocal bool) (DomainsView, error) {
 			acmeErr = st.Error
 		}
 
-		if leaf := readLeaf(d.certPath(e.Host, e.Cert == CertImported)); leaf != nil {
+		if leaf := readLeaf(d.certPath(key, e.Cert == CertImported)); leaf != nil {
 			dv.NotAfter, dv.Issuer, dv.State = &leaf.NotAfter, leaf.Issuer.CommonName, "valid"
 			if now.After(leaf.NotAfter) {
 				dv.State = "expired"
@@ -739,6 +833,10 @@ func (d *Domains) View(callerLocal bool) (DomainsView, error) {
 				dv.Error = msg
 				break
 			}
+		}
+		if strings.HasPrefix(e.Host, "*.") {
+			v.Wildcards = append(v.Wildcards, dv)
+			continue
 		}
 		v.Domains = append(v.Domains, dv)
 	}
@@ -778,6 +876,10 @@ func (d *Domains) pass(ctx context.Context) error {
 		return err
 	}
 	d.sweep() // also once the last domain is gone: a request under way as it went may have left its files
+	// each wildcard, one kept with no domain under it too: the owner keeps it
+	for _, p := range st.Wildcards {
+		d.renew(ctx, "*."+p)
+	}
 	if len(st.Domains) == 0 {
 		return nil
 	}
@@ -876,6 +978,9 @@ func (d *Domains) sweep() {
 		keep := true
 		if host, ok := strings.CutSuffix(f.Name(), ".acme.pem"); ok {
 			keep = index(&st, host) >= 0
+			if parent, wildcard := strings.CutPrefix(host, wildcardPrefix); wildcard {
+				keep = slices.Contains(st.Wildcards, parent)
+			}
 		} else if host, ok := strings.CutSuffix(f.Name(), ".imported.pem"); ok {
 			i := index(&st, host)
 			keep = i >= 0 && st.Domains[i].Cert == CertImported
@@ -964,8 +1069,11 @@ func (d *Domains) renew(ctx context.Context, host string) {
 // wantsLetsEncrypt is host's entry, when it is set with a certificate from Let's Encrypt.
 func (d *Domains) wantsLetsEncrypt(host string) (DomainEntry, bool) {
 	st, err := d.read()
+	if parent, ok := strings.CutPrefix(host, "*."); ok { // a wildcard, by DNS
+		return DomainEntry{Host: host, Cert: CertLetsEncrypt, Challenge: ChallengeDNS}, err == nil && slices.Contains(st.Wildcards, parent)
+	}
 	i := index(&st, host)
-	if err != nil || i < 0 || st.Domains[i].Cert != CertLetsEncrypt {
+	if err != nil || i < 0 || st.Domains[i].Cert != CertLetsEncrypt || st.Domains[i].Wildcard != "" { // a wildcard serves it
 		return DomainEntry{}, false
 	}
 	return st.Domains[i], true
@@ -980,6 +1088,7 @@ func (d *Domains) precheckDNS(ctx context.Context, host string) (TXT, error) {
 	}
 	cctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
+	host = strings.TrimPrefix(host, "*.") // *.parent is checked at _acme-challenge.<parent> (RFC 8555 8.4)
 	zone, err := cf.zoneOf(cctx, host)
 	if err != nil {
 		return nil, err
