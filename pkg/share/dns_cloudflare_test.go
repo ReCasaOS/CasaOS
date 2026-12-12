@@ -30,6 +30,7 @@ type fakeCloudflare struct {
 	made      int
 	log       *callLog
 	denyEdit  bool     // making a record answers 403, code 10000
+	denyDrop  bool     // deleting a record answers 403, code 10000
 	echo      bool     // a refused token is quoted back in the error, as a careless API might
 	asked     []string // the names asked of /zones?name=
 	lastToken string   // the token of the last call
@@ -39,7 +40,7 @@ type fakeCloudflare struct {
 func newFakeCloudflare(t *testing.T, log *callLog, token string, zones ...string) *fakeCloudflare {
 	c := &fakeCloudflare{token: token, records: map[string]cfRecord{}, log: log}
 	for i, z := range zones {
-		c.zones = append(c.zones, cfZone{ID: fmt.Sprintf("zone-%d", i+1), Name: z, NameServers: []string{"ada.ns.cloudflare.com", "bob.ns.cloudflare.com"}})
+		c.zones = append(c.zones, cfZone{ID: fmt.Sprintf("zone-%d", i+1), Name: z, NameServers: []string{"ada.ns.cloudflare.com", "bob.ns.cloudflare.com"}, Status: "active"})
 	}
 	server := httptest.NewServer(c)
 	t.Cleanup(server.Close)
@@ -119,6 +120,10 @@ func (c *fakeCloudflare) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		answer(http.StatusOK, found, 0, "")
 	case strings.Contains(path, "/dns_records/") && r.Method == http.MethodDelete:
+		if c.denyDrop {
+			answer(http.StatusForbidden, nil, 10000, "Authentication error")
+			return
+		}
 		id := path[strings.LastIndex(path, "/")+1:]
 		rec, ok := c.records[id]
 		if !ok {
@@ -579,5 +584,91 @@ func TestACheckChangedDuringAnAttemptIsNotKeptWaiting(t *testing.T) {
 	}
 	if dv := f.view(t, "app.example.com"); dv.Challenge != "dns" || dv.NextTry == nil || !dv.NextTry.Equal(f.clock().Add(retryFloor)) {
 		t.Fatalf("after a port-80 attempt refused while the check became DNS: %+v", dv)
+	}
+}
+
+func TestAZoneNotActiveAtCloudflareIsRefused(t *testing.T) {
+	f := newDomainsFixture(t)
+	cf := withCloudflare(t, f)
+	cf.mu.Lock()
+	cf.zones[0].Status = "pending"
+	cf.mu.Unlock()
+	err := f.d.Add(context.Background(), "app.example.com", "jellyfin", "", ChallengeDNS, true, "")
+	if err == nil || !strings.Contains(err.Error(), "the zone example.com is not active at Cloudflare yet (pending)") {
+		t.Fatalf("a pending zone: %v", err)
+	}
+}
+
+// Before an attempt, the TXT records an earlier one left are deleted: the box's own, marked by their comment, and
+// never one of the owner's. A delete that fails is logged, without the token, and the next attempt deletes it.
+func TestTXTRecordsLeftAreDeletedAndAFailedDeleteIsLogged(t *testing.T) {
+	ctx := context.Background()
+	f := newDomainsFixture(t)
+	cf := withCloudflare(t, f)
+	var logged []string
+	f.d.Log = func(msg string, err error) { logged = append(logged, fmt.Sprint(msg, ": ", err)) }
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", ChallengeDNS, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	cf.mu.Lock()
+	cf.records["left"] = cfRecord{ID: "left", Type: "TXT", Name: "_acme-challenge.app.example.com", Content: `"old"`, Comment: cfMark}
+	cf.records["owner"] = cfRecord{ID: "owner", Type: "TXT", Name: "_acme-challenge.app.example.com", Content: `"theirs"`}
+	cf.denyDrop = true // the left one cannot go yet, nor the record this attempt makes
+	cf.mu.Unlock()
+	f.ca.SetFail("Accept", errors.New("acme: urn:ietf:params:acme:error:connection: Timeout"))
+	if err := f.d.pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(logged, "\n")
+	if !strings.Contains(all, "left at Cloudflare by an earlier attempt could not be deleted") || !strings.Contains(all, "_acme-challenge.app.example.com could not be deleted at Cloudflare") {
+		t.Fatalf("logged: %s", all)
+	}
+	if strings.Contains(all, testToken) {
+		t.Fatal("the token was logged")
+	}
+
+	cf.mu.Lock()
+	cf.denyDrop = false
+	cf.mu.Unlock()
+	f.ca.SetFail("Accept", nil)
+	if err := f.d.Retry("app.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	f.advance(retryFloor)
+	if err := f.d.pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cf.mu.Lock()
+	defer cf.mu.Unlock()
+	if _, ok := cf.records["owner"]; !ok || len(cf.records) != 1 {
+		t.Fatalf("records after the next attempt: %+v", cf.records)
+	}
+}
+
+// A token saved again, with the rights it lacked, is tried at once, not after the backoff of the refusals before.
+func TestASavedTokenEndsTheBackoffOfTheDomainsCheckedByDNS(t *testing.T) {
+	ctx := context.Background()
+	f := newDomainsFixture(t)
+	cf := withCloudflare(t, f)
+	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", ChallengeDNS, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	cf.mu.Lock()
+	cf.denyEdit = true
+	cf.mu.Unlock()
+	if err := f.d.pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if dv := f.view(t, "app.example.com"); dv.NextTry == nil || !dv.NextTry.Equal(f.clock().Add(time.Hour)) {
+		t.Fatalf("after a token without DNS Edit: %+v", dv)
+	}
+	cf.mu.Lock()
+	cf.denyEdit = false
+	cf.mu.Unlock()
+	if err := f.d.SetCloudflareToken(ctx, testToken); err != nil {
+		t.Fatal(err)
+	}
+	if dv := f.view(t, "app.example.com"); dv.NextTry == nil || !dv.NextTry.Equal(f.clock().Add(retryFloor)) {
+		t.Fatalf("after the token was saved again: %+v", dv)
 	}
 }

@@ -131,7 +131,7 @@ func fakeCloudflareZones(t *testing.T, token string) {
 			_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":6003,"message":"Invalid request headers"}],"messages":[],"result":null}`))
 			return
 		}
-		zones := `[{"id":"z1","name":"example.com","name_servers":["ada.ns.cloudflare.com"]}]`
+		zones := `[{"id":"z1","name":"example.com","name_servers":["ada.ns.cloudflare.com"],"status":"active"}]`
 		if name := r.URL.Query().Get("name"); name != "" && name != "example.com" {
 			zones = `[]`
 		}

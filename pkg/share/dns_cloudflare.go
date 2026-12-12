@@ -46,6 +46,7 @@ type cfZone struct {
 	ID          string   `json:"id"`
 	Name        string   `json:"name"`
 	NameServers []string `json:"name_servers"`
+	Status      string   `json:"status"` // "active" once Cloudflare answers for it
 }
 
 // cfFailure is an answer that is not a success: its status and Cloudflare's own codes and words.
@@ -171,6 +172,9 @@ func (c *Cloudflare) zoneOf(ctx context.Context, host string) (cfZone, error) {
 			return cfZone{}, wordCloudflare(err)
 		}
 		if len(zones) > 0 {
+			if z := zones[0]; z.Status != "active" { // Cloudflare does not answer for it yet: Let's Encrypt would not see the TXT
+				return cfZone{}, ErrCloudflare{Message: "the zone " + z.Name + " is not active at Cloudflare yet (" + z.Status + "): finish its setup at Cloudflare, then try again"}
+			}
 			return zones[0], nil
 		}
 	}
@@ -191,14 +195,18 @@ type cfRecord struct {
 	Name    string `json:"name"`
 	Content string `json:"content"`
 	TTL     int    `json:"ttl,omitempty"`
+	Comment string `json:"comment,omitempty"`
 }
+
+// cfMark is the comment of the records the box makes: only those are deleted when an attempt finds them left.
+const cfMark = "ReCasaOS: Let's Encrypt DNS-01, deleted after use"
 
 // addTXT makes the TXT record name = value in zone and answers its id. A record left by an attempt that did not
 // get to delete it, with the same value, is taken as this one: the CA reuses a pending authorization, and its value.
 func (c *Cloudflare) addTXT(ctx context.Context, zone cfZone, name, value string) (string, error) {
 	var made cfRecord
 	err := c.call(ctx, http.MethodPost, "/zones/"+url.PathEscape(zone.ID)+"/dns_records",
-		cfRecord{Type: "TXT", Name: name, Content: `"` + value + `"`, TTL: cloudflareTTL}, &made)
+		cfRecord{Type: "TXT", Name: name, Content: `"` + value + `"`, TTL: cloudflareTTL, Comment: cfMark}, &made)
 	if err == nil {
 		return made.ID, nil
 	}
@@ -223,6 +231,22 @@ func (c *Cloudflare) deleteRecord(ctx context.Context, zone cfZone, id string) e
 	return c.call(ctx, http.MethodDelete, "/zones/"+url.PathEscape(zone.ID)+"/dns_records/"+url.PathEscape(id), nil, nil)
 }
 
+// clearLeft deletes the TXT records of name that the box made and an earlier attempt could not delete: those
+// with its comment, never a record of the owner's own.
+func (c *Cloudflare) clearLeft(ctx context.Context, zone cfZone, name string) error {
+	var found []cfRecord
+	if err := c.call(ctx, http.MethodGet, "/zones/"+url.PathEscape(zone.ID)+"/dns_records?type=TXT&name="+url.QueryEscape(name), nil, &found); err != nil {
+		return wordCloudflare(err)
+	}
+	var errs []error
+	for _, r := range found {
+		if r.Comment == cfMark {
+			errs = append(errs, c.deleteRecord(ctx, zone, r.ID))
+		}
+	}
+	return wordCloudflare(errors.Join(errs...))
+}
+
 // lookupTXTAt asks server (host:port) for the TXT records of name.
 func lookupTXTAt(ctx context.Context, server, name string) ([]string, error) {
 	r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -240,10 +264,12 @@ type cloudflareTXT struct {
 	name   string                                                           // _acme-challenge.<host>
 	lookup func(ctx context.Context, server, name string) ([]string, error) // nil: lookupTXTAt
 	ids    []string
+	log    func(msg string, err error) // nil: not logged
 }
 
-// SetTXT makes the record, then waits until the zone's servers answer it: the CA asks them, never this box's
-// resolver, which an AdGuard or a Pi-hole may answer for.
+// SetTXT makes the record, then waits until the zone's servers answer it, as the CA asks them. Their names are
+// looked up through the box's resolver; the TXT itself is asked of them, never of that resolver, which an AdGuard
+// or a Pi-hole may answer for.
 func (t *cloudflareTXT) SetTXT(ctx context.Context, value string) error {
 	id, err := t.cf.addTXT(ctx, t.zone, t.name, value)
 	if err != nil {
@@ -257,14 +283,18 @@ func (t *cloudflareTXT) SetTXT(ctx context.Context, value string) error {
 	return waitTXT(ctx, authoritative(t.zone), t.name+".", value, lookup, txtPoll, txtWithin, txtBlind)
 }
 
-// ClearTXT deletes the records SetTXT made.
+// ClearTXT deletes the records SetTXT made, and logs one it could not: the next attempt deletes it.
 func (t *cloudflareTXT) ClearTXT(ctx context.Context) error {
 	var errs []error
 	for _, id := range t.ids {
 		errs = append(errs, t.cf.deleteRecord(ctx, t.zone, id))
 	}
 	t.ids = nil
-	return errors.Join(errs...)
+	err := wordCloudflare(errors.Join(errs...))
+	if err != nil && t.log != nil {
+		t.log("domains: the TXT record "+t.name+" could not be deleted at Cloudflare; the next attempt deletes it", err)
+	}
+	return err
 }
 
 // authoritative are the servers that answer for zone, host:port: CASAOS_DNS_AUTHORITATIVE (tests, the end to

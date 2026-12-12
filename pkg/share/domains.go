@@ -50,6 +50,7 @@ const (
 	appsGoneAfter = 5 * time.Minute
 	retryFloor    = 15 * time.Minute // Let's Encrypt takes 5 failed validations of a name an hour: never sooner than this
 	checkTimeout  = 10 * time.Second
+	zonesTimeout  = 30 * time.Second // every page of a token's zones; under the UI's 60 s
 )
 
 var (
@@ -753,7 +754,7 @@ func (d *Domains) SetCloudflareToken(ctx context.Context, token string) error {
 	if !tokenPattern.MatchString(token) {
 		return ErrCloudflare{Message: "this is not a Cloudflare API token: paste the token Cloudflare showed when you made it"}
 	}
-	cctx, cancel := context.WithTimeout(ctx, checkTimeout)
+	cctx, cancel := context.WithTimeout(ctx, zonesTimeout)
 	defer cancel()
 	zones, err := (&Cloudflare{Token: token}).Zones(cctx)
 	if err != nil {
@@ -787,6 +788,18 @@ func (d *Domains) SetCloudflareToken(ctx context.Context, token string) error {
 	}
 	if err := file.WriteFileAtomic(d.dnsPath(), data); err != nil { // 0600, as its temporary file is made
 		return err
+	}
+	// a domain that failed for the token before is tried again as an edit asks, not after its backoff
+	for _, e := range domains.Domains {
+		if e.Challenge == ChallengeDNS {
+			d.setWork(e.Host, func(w *domainWork) {
+				w.edits++
+				w.checkErr = ""
+				if floor := w.last.Add(retryFloor); w.next.After(floor) {
+					w.next = floor
+				}
+			})
+		}
 	}
 	d.Wake()
 	return nil
@@ -1124,7 +1137,11 @@ func (d *Domains) precheckDNS(ctx context.Context, host string) (TXT, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &cloudflareTXT{cf: cf, zone: zone, name: "_acme-challenge." + host, lookup: d.lookupTXT}, nil
+	name := "_acme-challenge." + host
+	if err := cf.clearLeft(cctx, zone, name); err != nil { // the attempt says what is wrong, if anything
+		d.log("domains: the TXT records left at Cloudflare by an earlier attempt could not be deleted", err)
+	}
+	return &cloudflareTXT{cf: cf, zone: zone, name: name, lookup: d.lookupTXT, log: d.log}, nil
 }
 
 // precheck says why Let's Encrypt cannot validate host now, without asking it: no attempt is spent on a domain
