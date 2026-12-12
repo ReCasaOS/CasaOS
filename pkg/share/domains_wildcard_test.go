@@ -460,3 +460,21 @@ func TestAWildcardClearsTheBoxsLeftRecordsAtItsParent(t *testing.T) {
 		t.Fatalf("records after the wildcard's attempt: %+v", cf.records)
 	}
 }
+
+func TestAnEditSendingDNSChecksTheWildcardsParent(t *testing.T) {
+	ctx := context.Background()
+	f, cf := wildcardFixture(t)
+	cf.mu.Lock() // a zone of the domain's own name, not active: the parent's zone is the one Let's Encrypt checks
+	cf.zones = append(cf.zones, cfZone{ID: "zone-own", Name: "app.home.example.com", NameServers: []string{"ada.ns.cloudflare.com"}, Status: "pending"})
+	cf.mu.Unlock()
+	if err := f.d.AddUnderWildcard(ctx, "app.home.example.com", "jellyfin", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	dns := ChallengeDNS
+	if err := f.d.Edit(ctx, "app.home.example.com", "nextcloud", "", &dns); err != nil {
+		t.Fatalf("an edit sending DNS: %v", err)
+	}
+	if e := f.saved(t).Domains[0]; e.App != "nextcloud" || e.Wildcard != "home.example.com" {
+		t.Fatalf("saved: %+v", e)
+	}
+}

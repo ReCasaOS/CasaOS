@@ -469,7 +469,13 @@ func (d *Domains) Edit(ctx context.Context, host, app, port string, challenge *s
 	host = hostOf(host)
 	var method, checked string
 	if challenge != nil {
-		if method, checked, err = d.checkChallenge(ctx, host, *challenge); err != nil {
+		check := host // a domain under a wildcard is checked as its wildcard is: at its parent
+		if st, rerr := d.read(); rerr == nil {
+			if i := index(&st, host); i >= 0 && st.Domains[i].Wildcard != "" {
+				check = st.Domains[i].Wildcard
+			}
+		}
+		if method, checked, err = d.checkChallenge(ctx, check, *challenge); err != nil {
 			return err
 		}
 	}
