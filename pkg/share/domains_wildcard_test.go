@@ -110,6 +110,11 @@ func TestAWildcardNeedsAParentOfItsOwn(t *testing.T) {
 	if err := f.d.AddUnderWildcard(ctx, "example.com", "jellyfin", "", true, ""); !errors.Is(err, ErrBadWildcard) {
 		t.Fatalf("*.com: %v", err)
 	}
+	l := strings.Repeat("a", 63)
+	long := l + "." + l + "." + l + "." + strings.Repeat("b", 45) // _wildcard.<it>.acme.pem would be 256 bytes
+	if err := f.d.AddUnderWildcard(ctx, "x."+long, "jellyfin", "", true, ""); !errors.Is(err, ErrBadWildcard) {
+		t.Fatalf("a parent of %d characters: %v", len(long), err)
+	}
 	if err := f.d.AddUnderWildcard(ctx, "app.example.net", "jellyfin", "", true, ""); err == nil || !strings.Contains(err.Error(), "sees no zone") {
 		t.Fatalf("a zone the token does not see: %v", err)
 	}

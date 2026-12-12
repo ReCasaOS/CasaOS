@@ -215,6 +215,9 @@ func (d *Domains) certPath(host string, imported bool) string {
 // wildcardPrefix starts the file name of the certificate of *.<parent>.
 const wildcardPrefix = "_wildcard."
 
+// maxWildcardParent is the longest parent whose certificate's file name fits in 255 bytes, most filesystems' limit.
+const maxWildcardParent = 255 - len(wildcardPrefix) - len(".acme.pem")
+
 // read is domains.json; none is no domain. A file that does not read is an error, and changes nothing anywhere.
 func (d *Domains) read() (DomainsState, error) {
 	var st DomainsState
@@ -346,7 +349,7 @@ func (d *Domains) add(ctx context.Context, host, app, port, challenge string, wi
 	check, parent := host, ""
 	if wildcard {
 		// *.parent covers one label: the parent is host minus its first, never what a caller says it is
-		if _, parent, _ = strings.Cut(host, "."); !domainPattern.MatchString(parent) {
+		if _, parent, _ = strings.Cut(host, "."); !domainPattern.MatchString(parent) || len(parent) > maxWildcardParent {
 			return ErrBadWildcard
 		}
 		check, challenge = parent, ChallengeDNS // Let's Encrypt checks a wildcard by DNS only
