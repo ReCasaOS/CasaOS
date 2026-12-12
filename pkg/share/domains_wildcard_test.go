@@ -211,8 +211,8 @@ func TestADomainUnderAWildcardKeepsItThroughAnImportAndAnEdit(t *testing.T) {
 	if g := f.gw.last(t).Domains[0]; g.Cert != CertImported || g.Wildcard != "" {
 		t.Fatalf("an import is the domain's own: %+v", g)
 	}
-	if dv := f.view(t, "app.home.example.com"); dv.Wildcard != "" {
-		t.Fatalf("imported: %+v", dv)
+	if dv := f.view(t, "app.home.example.com"); dv.Wildcard != "home.example.com" || dv.Cert != CertImported {
+		t.Fatalf("an import keeps its wildcard, which Back to Let's Encrypt returns it to: %+v", dv)
 	}
 	if err := f.d.UseLetsEncrypt(ctx, "app.home.example.com"); err != nil {
 		t.Fatal(err)
@@ -346,6 +346,9 @@ func TestRemovingAWildcardLetsAnImportedDomainGo(t *testing.T) {
 	}
 	if st := f.saved(t); len(st.Wildcards) != 0 || st.Domains[0].Wildcard != "" || st.Domains[0].Cert != CertImported || st.Domains[0].Challenge != ChallengeDNS {
 		t.Fatalf("saved: %+v", st)
+	}
+	if dv := f.view(t, "app.home.example.com"); dv.Wildcard != "" {
+		t.Fatalf("the view still says a wildcard takes it back: %+v", dv)
 	}
 	if err := f.d.UseLetsEncrypt(ctx, "app.home.example.com"); err != nil {
 		t.Fatal(err)

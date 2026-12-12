@@ -133,7 +133,7 @@ type DomainView struct {
 	Issuer    string     `json:"issuer"`
 	Error     string     `json:"error"`
 	NextTry   *time.Time `json:"next_try"` // no request to Let's Encrypt before
-	Wildcard  string     `json:"wildcard"` // the parent whose certificate *.<parent> serves it; "" its own
+	Wildcard  string     `json:"wildcard"` // the parent of its wildcard: *.<parent> serves it, or will back from an import; "" none
 }
 
 // Domains is the owner's domains; DefaultDomains is the box's.
@@ -813,8 +813,9 @@ func (d *Domains) View(callerLocal bool) (DomainsView, error) {
 		}
 		key := e.Host // whose certificate serves it
 		if e.Cert == CertLetsEncrypt && e.Wildcard != "" {
-			key, dv.Wildcard = "*."+e.Wildcard, e.Wildcard
+			key = "*." + e.Wildcard
 		}
+		dv.Wildcard = e.Wildcard // an import's too: the owner sees where Back to Let's Encrypt takes it
 		var w domainWork
 		var acmeErr string
 		d.mu.Lock()
