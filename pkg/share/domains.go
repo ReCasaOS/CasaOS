@@ -157,6 +157,7 @@ type domainWork struct {
 	next     time.Time // no attempt before
 	last     time.Time // the last attempt
 	delay    time.Duration
+	edits    int // checks changed by Edit: one changed during an attempt is not kept waiting by its backoff
 }
 
 var DefaultDomains = NewDomains("/", Default)
@@ -401,6 +402,7 @@ func (d *Domains) Edit(ctx context.Context, host, app, port string, challenge *s
 		d.setWork(host, func(w *domainWork) {
 			w.appErr = ""
 			if changed {
+				w.edits++
 				w.checkErr = ""
 				if floor := w.last.Add(retryFloor); w.next.After(floor) {
 					w.next = floor
@@ -908,7 +910,8 @@ func (d *Domains) renew(ctx context.Context, host string) {
 
 	var a *ACME
 	var next time.Time
-	d.setWork(host, func(w *domainWork) { a, next = w.acme, w.next })
+	var edits int // a check changed before this is seen below, when the entry is read again
+	d.setWork(host, func(w *domainWork) { a, next, edits = w.acme, w.next, w.edits })
 	now := d.now()
 	if !a.Needs(host, now) {
 		d.setWork(host, func(w *domainWork) { w.checkErr = "" })
@@ -945,12 +948,11 @@ func (d *Domains) renew(ctx context.Context, host string) {
 		err = a.ObtainName(actx, host)
 	}
 	cancel()
-	after, _ := d.wantsLetsEncrypt(host)
 	d.setWork(host, func(w *domainWork) {
 		switch {
 		case err == nil:
 			w.next, w.delay = time.Time{}, retryMin
-		case ctx.Err() == nil && after.Challenge != e.Challenge:
+		case ctx.Err() == nil && w.edits != edits:
 			// the check was changed during this attempt: the new one is tried as the edit asked, not after this backoff
 			w.next = w.last.Add(retryFloor)
 		case ctx.Err() == nil:

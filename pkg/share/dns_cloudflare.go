@@ -135,12 +135,11 @@ func (c *Cloudflare) scrub(s string) string {
 	return s
 }
 
-// Zones are the names of the zones the token sees, page after page.
-// shortcut: 20 pages of 50, 1000 zones at most; a zone past them is found by name (zoneOf) but not listed, and a new token is refused for a domain in it
+// Zones are the names of the zones the token sees, every page of them: ctx bounds how long that takes.
 func (c *Cloudflare) Zones(ctx context.Context) ([]string, error) {
 	const perPage = 50
 	var names []string
-	for page := 1; page <= 20; page++ {
+	for page := 1; ; page++ {
 		var zones []cfZone
 		err := c.call(ctx, http.MethodGet, fmt.Sprintf("/zones?per_page=%d&page=%d", perPage, page), nil, &zones)
 		if denied(err) {

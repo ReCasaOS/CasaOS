@@ -502,14 +502,14 @@ func TestWaitTXTAsksTheZoneServers(t *testing.T) {
 func TestEveryPageOfZonesIsListed(t *testing.T) {
 	f := newDomainsFixture(t)
 	var zones []string
-	for i := range 60 {
-		zones = append(zones, fmt.Sprintf("zone%02d.example", i))
+	for i := range 1001 {
+		zones = append(zones, fmt.Sprintf("zone%04d.example", i))
 	}
 	newFakeCloudflare(t, f.log, testToken, zones...)
 	if err := f.d.SetCloudflareToken(context.Background(), testToken); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.d.CloudflareView().Zones; len(got) != 60 || got[59] != "zone59.example" {
+	if got := f.d.CloudflareView().Zones; len(got) != 1001 || got[1000] != "zone1000.example" {
 		t.Fatalf("zones listed: %d %v", len(got), got)
 	}
 }
