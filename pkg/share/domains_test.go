@@ -192,7 +192,7 @@ func TestTheFirstDomainClosesTheDashboardOnlyFromALocalAddress(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := f.gw.last(t)
-		if got.DashboardPublic || len(got.Domains) != 1 || got.Domains[0] != (GatewayDomain{"app.example.com", "http://127.0.0.1:8096", CertLetsEncrypt}) {
+		if got.DashboardPublic || len(got.Domains) != 1 || got.Domains[0] != (GatewayDomain{Host: "app.example.com", Target: "http://127.0.0.1:8096", Cert: CertLetsEncrypt}) {
 			t.Fatalf("the Gateway took %+v", got)
 		}
 		if v, _ := f.d.View(true); !v.Locked {
