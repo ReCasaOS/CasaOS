@@ -41,8 +41,9 @@ func domainsAnswer(ctx echo.Context, err error) error {
 	return GetDomains(ctx)
 }
 
-// PostDomain points a domain at an installed app: {host, app, port, challenge}; port "" is the app's web port,
-// challenge "" or "http" is port 80, "dns" a TXT record through the saved Cloudflare token.
+// PostDomain points a domain at an installed app: {host, app, port, challenge, local_only, dashboard}; port "" is
+// the app's web port, challenge "" or "http" is port 80, "dns" a TXT record through the saved Cloudflare token.
+// local_only left out is on for "dns", off for port 80; dashboard true makes it the dashboard's own name, no app.
 //
 // @Summary domains: add a domain
 // @Accept application/json
@@ -57,16 +58,42 @@ func PostDomain(ctx echo.Context) error {
 		App       string `json:"app"`
 		Port      string `json:"port"`
 		Challenge string `json:"challenge"`
+		LocalOnly *bool  `json:"local_only"`
+		Dashboard bool   `json:"dashboard"`
 	}
 	if err := ctx.Bind(&body); err != nil {
 		return bad(ctx, err)
 	}
 	c, cancel := detached(ctx)
 	defer cancel()
-	return domainsAnswer(ctx, Domains.Add(c, body.Host, body.App, body.Port, body.Challenge, callerLocal(ctx), ctx.Request().Host))
+	return domainsAnswer(ctx, Domains.Add(c, body.Host, body.App, body.Port, body.Challenge, callerLocal(ctx), ctx.Request().Host,
+		share.DomainSwitches{LocalOnly: body.LocalOnly, Dashboard: body.Dashboard}))
 }
 
-// PutDomain points a domain at another app or port: {app, port, challenge}; no challenge keeps the one it has.
+// PutDomainAccess has a domain answer local and VPN callers only, or everyone: {local_only}. Making the dashboard's
+// own name local-only is refused to a caller who is not local.
+//
+// @Summary domains: a domain on the local network and VPN only
+// @Accept application/json
+// @Produce application/json
+// @Tags domains
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Router /domains/{host}/access [put]
+func PutDomainAccess(ctx echo.Context) error {
+	var body struct {
+		LocalOnly *bool `json:"local_only"`
+	}
+	if err := ctx.Bind(&body); err != nil || body.LocalOnly == nil {
+		return domainFail(ctx, share.ErrGatewaySaid{Message: "local_only is required, true or false"})
+	}
+	c, cancel := detached(ctx)
+	defer cancel()
+	return domainsAnswer(ctx, Domains.SetLocalOnly(c, ctx.Param("host"), *body.LocalOnly, callerLocal(ctx)))
+}
+
+// PutDomain points a domain at another app or port: {app, port, challenge}; no challenge keeps the one it has. The
+// dashboard's own name is sent no app nor port.
 //
 // @Summary domains: change a domain's app
 // @Accept application/json
@@ -226,14 +253,15 @@ func domainFail(ctx echo.Context, err error) error {
 	switch {
 	case errors.Is(err, share.ErrBadDomain), errors.Is(err, share.ErrPortNotPublished), errors.Is(err, share.ErrNoPort),
 		errors.Is(err, share.ErrTooManyDomains), errors.As(err, &said), errors.Is(err, share.ErrBadChallenge),
-		errors.Is(err, share.ErrNoDNSToken), errors.As(err, &cf):
+		errors.Is(err, share.ErrNoDNSToken), errors.As(err, &cf), errors.Is(err, share.ErrDashboardNoApp):
 		status = http.StatusBadRequest
 	case errors.Is(err, share.ErrNoDomain), errors.Is(err, share.ErrUnknownApp):
 		status = http.StatusNotFound
 	case errors.Is(err, share.ErrDomainExists), errors.Is(err, share.ErrDomainShared), errors.Is(err, share.ErrDomainDashboard),
-		errors.Is(err, share.ErrNotLocal), errors.Is(err, share.ErrDNSInUse):
+		errors.Is(err, share.ErrNameWasDashboard), errors.Is(err, share.ErrNameWasApp),
+		errors.Is(err, share.ErrNotLocal), errors.Is(err, share.ErrDNSInUse), errors.Is(err, share.ErrDashboardHasName):
 		status = http.StatusConflict
-	case errors.Is(err, share.ErrGatewayNoDomains):
+	case errors.Is(err, share.ErrGatewayNoDomains), errors.Is(err, share.ErrGatewayNoSwitches):
 		status = http.StatusServiceUnavailable
 	}
 	return fail(ctx, status, err)

@@ -66,6 +66,12 @@ var (
 	ErrBadChallenge     = errors.New("the check is http or dns")
 	ErrNoDNSToken       = errors.New("no Cloudflare token is saved on this box: save one in Domains first")
 	ErrDNSInUse         = errors.New("a domain is checked through Cloudflare: change its check to port 80, or remove it, first")
+
+	ErrDashboardNoApp    = errors.New("the dashboard's own name points to the dashboard, not to an app")
+	ErrDashboardHasName  = errors.New("the dashboard already has a name: remove it first")
+	ErrNameWasDashboard  = errors.New("this name has served the dashboard: an app takes a name the dashboard never had")
+	ErrNameWasApp        = errors.New("this name has served an app: the dashboard takes a name no app has had")
+	ErrGatewayNoSwitches = errors.New("the gateway on this box does not support local-only domains or the dashboard's own name yet: update ReCasaOS")
 )
 
 // ErrGatewaySaid is a refusal of the Gateway, in its own words: a certificate that does not check, a plain port
@@ -78,6 +84,18 @@ func (e ErrGatewaySaid) Error() string { return e.Message }
 type DomainsState struct {
 	DashboardPublic bool          `json:"dashboard_public"` // the owner keeps the dashboard open to the internet
 	Domains         []DomainEntry `json:"domains"`
+
+	// a name never moves between the dashboard and an app: the names that have served the dashboard (its own
+	// name, or the name the owner opened it by to add a domain), and those that have served an app
+	DashboardNames []string `json:"dashboard_names,omitempty"`
+	AppNames       []string `json:"app_names,omitempty"`
+}
+
+// remember adds name to names once.
+func remember(names *[]string, name string) {
+	if !slices.Contains(*names, name) {
+		*names = append(*names, name)
+	}
 }
 
 type DomainEntry struct {
@@ -87,6 +105,17 @@ type DomainEntry struct {
 	Cert      string `json:"cert"`                // CertLetsEncrypt or CertImported
 	Target    string `json:"target"`              // where the app was last found; "" when it is gone
 	Challenge string `json:"challenge,omitempty"` // "" HTTP-01, or ChallengeDNS; the Gateway is not told
+
+	LocalOnly bool `json:"local_only,omitempty"` // the Gateway answers local and VPN callers only
+	Dashboard bool `json:"dashboard,omitempty"`  // the dashboard's own name: no app, under the dashboard's lock
+}
+
+// DomainSwitches are what Add takes beyond an app. A nil LocalOnly is the default: on for a domain checked by DNS,
+// whose name may point to a local address, off for one checked on port 80, and off for the dashboard's own name
+// added from outside.
+type DomainSwitches struct {
+	LocalOnly *bool
+	Dashboard bool // the dashboard's own name: no app and no port; one at most
 }
 
 // DomainsView is what the API answers.
@@ -97,6 +126,7 @@ type DomainsView struct {
 	TOSURL          string       `json:"tos_url"`
 	Domains         []DomainView `json:"domains"`
 	DNS             DNSView      `json:"dns"`
+	DashboardHost   string       `json:"dashboard_host"` // the dashboard's own name, "" when it has none
 }
 
 // DNSView is what the box holds to make TXT records: never the token itself.
@@ -120,6 +150,8 @@ type DomainView struct {
 	Issuer    string     `json:"issuer"`
 	Error     string     `json:"error"`
 	NextTry   *time.Time `json:"next_try"` // no request to Let's Encrypt before
+	LocalOnly bool       `json:"local_only"`
+	Dashboard bool       `json:"dashboard"`
 }
 
 // Domains is the owner's domains; DefaultDomains is the box's.
@@ -231,7 +263,20 @@ func (d *Domains) commit(ctx context.Context, f func(*DomainsState) error, done 
 		return err
 	}
 	if err := d.Gateway.SetDomains(ctx, gatewayDomains(st)); err != nil {
-		return err
+		if !errors.Is(err, ErrGatewayNoSwitches) {
+			return err
+		}
+		// a Gateway that cannot keep the switches took the list, with no app behind a switched name. A change that
+		// sets a switch anew is refused, and the Gateway gets the saved list back; any other goes on, the switches
+		// already saved waiting for the Gateway's update
+		if switchedAnew(was, st) {
+			bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if berr := d.Gateway.SetDomains(bctx, gatewayDomains(was)); berr != nil && !errors.Is(berr, ErrGatewayNoSwitches) {
+				d.log("domains: the Gateway keeps a list that is not saved until the next pass", berr)
+			}
+			return err
+		}
 	}
 	if err := d.save(st); err != nil {
 		// the Gateway gets the saved list back. Nothing wakes the loop, which would try the same change again at
@@ -274,13 +319,37 @@ func (d *Domains) push(ctx context.Context) error {
 	if errors.Is(err, ErrGatewayNoDomains) && len(st.Domains) == 0 {
 		err = nil // an older Gateway, and nothing to serve
 	}
+	if errors.Is(err, ErrGatewayNoSwitches) {
+		// it took them, serving no app by a switched name: the other domains still follow their apps and renew
+		d.log("domains: switched domains wait for the Gateway's update", err)
+		err = nil
+	}
 	return err
+}
+
+// switchedAnew is whether st turns on a switch was had off: a domain local-only, or the dashboard's own name, anew.
+// Turning one off is not.
+func switchedAnew(was, st DomainsState) bool {
+	for _, e := range st.Domains {
+		var before DomainEntry
+		if i := slices.IndexFunc(was.Domains, func(w DomainEntry) bool { return w.Host == e.Host }); i >= 0 {
+			before = was.Domains[i]
+		}
+		if (e.LocalOnly && !before.LocalOnly) || (e.Dashboard && !before.Dashboard) {
+			return true
+		}
+	}
+	return false
 }
 
 func gatewayDomains(st DomainsState) GatewayDomains {
 	c := GatewayDomains{DashboardPublic: st.DashboardPublic, Domains: make([]GatewayDomain, 0, len(st.Domains))}
 	for _, e := range st.Domains {
-		c.Domains = append(c.Domains, GatewayDomain{Host: e.Host, Target: e.Target, Cert: e.Cert})
+		g := GatewayDomain{Host: e.Host, Target: e.Target, Cert: e.Cert, LocalOnly: e.LocalOnly, Dashboard: e.Dashboard}
+		if e.LocalOnly {
+			g.Target, g.LocalTarget = "", e.Target
+		}
+		c.Domains = append(c.Domains, g)
 	}
 	return c
 }
@@ -314,24 +383,43 @@ func hostOf(h string) string {
 // owner is using for the dashboard. The first domain closes the dashboard to the internet (Option A) only when
 // the owner adds it from a local address: from outside, they would be cut off (a server rented in a data
 // centre, reached by its public address alone), so it stays open, and the page says how to close it.
-func (d *Domains) Add(ctx context.Context, host, app, port, challenge string, callerLocal bool, dashboardHost string) error {
+// switches, when given, make it local-only or not, or the dashboard's own name.
+func (d *Domains) Add(ctx context.Context, host, app, port, challenge string, callerLocal bool, dashboardHost string, switches ...DomainSwitches) error {
+	var sw DomainSwitches
+	if len(switches) > 0 {
+		sw = switches[0]
+	}
 	host, err := domainName(host)
 	if err != nil {
 		return err
+	}
+	if sw.Dashboard && (app != "" || port != "") {
+		return ErrDashboardNoApp
 	}
 	challenge, checked, err := d.checkChallenge(ctx, host, challenge)
 	if err != nil {
 		return err
 	}
-	if host == hostOf(dashboardHost) {
+	if host == hostOf(dashboardHost) && !sw.Dashboard { // the dashboard's own name takes nothing over
 		return ErrDomainDashboard
 	}
 	if d.shared(host) {
 		return ErrDomainShared
 	}
-	target, err := d.target(ctx, app, port)
-	if err != nil {
-		return err
+	target := ""
+	if !sw.Dashboard {
+		if target, err = d.target(ctx, app, port); err != nil {
+			return err
+		}
+	}
+	// the dashboard's own name, local-only, would cut off an owner who adds it from outside: not by default, and
+	// refused when asked, as SetLocalOnly does
+	localOnly := challenge == ChallengeDNS && (callerLocal || !sw.Dashboard)
+	if sw.LocalOnly != nil {
+		localOnly = *sw.LocalOnly
+	}
+	if localOnly && sw.Dashboard && !callerLocal {
+		return ErrNotLocal
 	}
 
 	return d.change(ctx, func(st *DomainsState) error {
@@ -341,6 +429,18 @@ func (d *Domains) Add(ctx context.Context, host, app, port, challenge string, ca
 		if len(st.Domains) >= maxDomains {
 			return ErrTooManyDomains
 		}
+		if sw.Dashboard && slices.ContainsFunc(st.Domains, func(e DomainEntry) bool { return e.Dashboard }) {
+			return ErrDashboardHasName
+		}
+		switch {
+		case !sw.Dashboard && slices.Contains(st.DashboardNames, host):
+			return ErrNameWasDashboard
+		case sw.Dashboard && slices.Contains(st.AppNames, host):
+			return ErrNameWasApp
+		}
+		if name, err := domainName(hostOf(dashboardHost)); err == nil {
+			remember(&st.DashboardNames, name)
+		}
 		if challenge == ChallengeDNS {
 			if err := d.sameToken(checked); err != nil {
 				return err
@@ -349,7 +449,8 @@ func (d *Domains) Add(ctx context.Context, host, app, port, challenge string, ca
 		if len(st.Domains) == 0 {
 			st.DashboardPublic = !callerLocal
 		}
-		st.Domains = append(st.Domains, DomainEntry{Host: host, App: app, Port: port, Cert: CertLetsEncrypt, Target: target, Challenge: challenge})
+		st.Domains = append(st.Domains, DomainEntry{Host: host, App: app, Port: port, Cert: CertLetsEncrypt, Target: target, Challenge: challenge,
+			LocalOnly: localOnly, Dashboard: sw.Dashboard})
 		return nil
 	})
 }
@@ -368,11 +469,15 @@ func (d *Domains) shared(host string) bool {
 	return false
 }
 
-// Edit points host at another app or port, and changes how Let's Encrypt checks it unless challenge is nil.
+// Edit points host at another app or port, and changes how Let's Encrypt checks it unless challenge is nil. The
+// dashboard's own name has no app: its edit gives none, and changes its check only.
 func (d *Domains) Edit(ctx context.Context, host, app, port string, challenge *string) error {
-	target, err := d.target(ctx, app, port)
-	if err != nil {
-		return err
+	var target string
+	var err error
+	if app != "" || port != "" {
+		if target, err = d.target(ctx, app, port); err != nil {
+			return err
+		}
 	}
 
 	host = hostOf(host)
@@ -385,10 +490,16 @@ func (d *Domains) Edit(ctx context.Context, host, app, port string, challenge *s
 	changed := false
 	return d.commit(ctx, func(st *DomainsState) error {
 		i := index(st, host)
-		if i < 0 {
+		switch {
+		case i < 0:
 			return ErrNoDomain
+		case st.Domains[i].Dashboard && target != "":
+			return ErrDashboardNoApp
+		case !st.Domains[i].Dashboard && target == "":
+			return ErrUnknownApp
+		case !st.Domains[i].Dashboard:
+			st.Domains[i].App, st.Domains[i].Port, st.Domains[i].Target = app, port, target
 		}
-		st.Domains[i].App, st.Domains[i].Port, st.Domains[i].Target = app, port, target
 		if challenge != nil {
 			if method == ChallengeDNS {
 				if err := d.sameToken(checked); err != nil {
@@ -454,6 +565,11 @@ func (d *Domains) Remove(ctx context.Context, host string) error {
 		i := index(st, host)
 		if i < 0 {
 			return ErrNoDomain
+		}
+		if st.Domains[i].Dashboard {
+			remember(&st.DashboardNames, host)
+		} else {
+			remember(&st.AppNames, host)
 		}
 		st.Domains = slices.Delete(st.Domains, i, i+1)
 		return nil
@@ -535,6 +651,24 @@ func (d *Domains) SetDashboardPublic(ctx context.Context, public, callerLocal bo
 	}
 	return d.change(ctx, func(st *DomainsState) error {
 		st.DashboardPublic = public
+		return nil
+	})
+}
+
+// SetLocalOnly has the Gateway answer host to local and VPN callers only, or to everyone (the dashboard's own name
+// then follows the dashboard's lock). Making the dashboard's own name local-only is refused to a caller who is not
+// local, who may be using it.
+func (d *Domains) SetLocalOnly(ctx context.Context, host string, on, callerLocal bool) error {
+	host = hostOf(host)
+	return d.change(ctx, func(st *DomainsState) error {
+		i := index(st, host)
+		switch {
+		case i < 0:
+			return ErrNoDomain
+		case on && st.Domains[i].Dashboard && !callerLocal:
+			return ErrNotLocal
+		}
+		st.Domains[i].LocalOnly = on
 		return nil
 	})
 }
@@ -716,7 +850,7 @@ func (d *Domains) View(callerLocal bool) (DomainsView, error) {
 		DNS: DNSView{Cloudflare: d.CloudflareView()}}
 	now := d.now()
 	for _, e := range st.Domains {
-		dv := DomainView{Host: e.Host, App: e.App, Port: e.Port, Cert: e.Cert, Challenge: "http", State: "none"}
+		dv := DomainView{Host: e.Host, App: e.App, Port: e.Port, Cert: e.Cert, Challenge: "http", State: "none", LocalOnly: e.LocalOnly, Dashboard: e.Dashboard}
 		if e.Challenge == ChallengeDNS {
 			dv.Challenge = ChallengeDNS
 		}
@@ -754,6 +888,9 @@ func (d *Domains) View(callerLocal bool) (DomainsView, error) {
 			}
 		}
 		v.Domains = append(v.Domains, dv)
+		if e.Dashboard {
+			v.DashboardHost = e.Host
+		}
 	}
 	return v, nil
 }
@@ -830,6 +967,9 @@ func (d *Domains) followApps(ctx context.Context, st DomainsState) {
 	seen := map[string]found{}
 	moved := false
 	for _, e := range st.Domains {
+		if e.Dashboard {
+			continue // no app to follow
+		}
 		reason, to := "", ""
 		if i := slices.IndexFunc(apps, func(a Installed) bool { return a.Name == e.App }); i < 0 {
 			reason = "the app " + e.App + " is not installed"
