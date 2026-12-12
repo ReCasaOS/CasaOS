@@ -73,6 +73,7 @@ var (
 	ErrNoWildcard        = errors.New("no such wildcard certificate")
 	ErrWildcardInUse     = errors.New("a domain is served by this wildcard certificate: remove that domain first")
 	ErrGatewayNoWildcard = errors.New("the gateway on this box does not serve wildcard certificates yet: update ReCasaOS")
+	ErrWildcardByDNS     = errors.New("a domain under a wildcard certificate is checked as that certificate, by DNS: remove the domain and add it again to check it by port 80")
 )
 
 // ErrGatewaySaid is a refusal of the Gateway, in its own words: a certificate that does not check, a plain port
@@ -464,6 +465,9 @@ func (d *Domains) Edit(ctx context.Context, host, app, port string, challenge *s
 		}
 		st.Domains[i].App, st.Domains[i].Port, st.Domains[i].Target = app, port, target
 		if challenge != nil {
+			if st.Domains[i].Wildcard != "" && method != ChallengeDNS {
+				return ErrWildcardByDNS
+			}
 			if method == ChallengeDNS {
 				if err := d.sameToken(checked); err != nil {
 					return err
@@ -807,6 +811,10 @@ func (d *Domains) View(callerLocal bool) (DomainsView, error) {
 		if p := d.work[key]; p != nil {
 			w = *p
 		}
+		w.appErr = "" // the app's error stays the domain's own, whichever certificate serves it
+		if p := d.work[e.Host]; p != nil {
+			w.appErr = p.appErr
+		}
 		d.mu.Unlock()
 		if w.acme != nil {
 			st := w.acme.Status()
@@ -876,16 +884,13 @@ func (d *Domains) pass(ctx context.Context) error {
 		return err
 	}
 	d.sweep() // also once the last domain is gone: a request under way as it went may have left its files
+	if len(st.Domains) > 0 {
+		d.followApps(ctx, st) // before any certificate work, which can wait minutes on DNS
+	}
 	// each wildcard, one kept with no domain under it too: the owner keeps it
 	for _, p := range st.Wildcards {
 		d.renew(ctx, "*."+p)
 	}
-	if len(st.Domains) == 0 {
-		return nil
-	}
-
-	d.followApps(ctx, st)
-
 	for _, e := range st.Domains {
 		if e.Cert == CertLetsEncrypt {
 			d.renew(ctx, e.Host)

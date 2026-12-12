@@ -274,3 +274,52 @@ func TestAnOlderGatewayRefusingAWildcardSaysUpdate(t *testing.T) {
 		t.Fatalf("saved on an older Gateway: %+v", st)
 	}
 }
+
+func TestADomainUnderAWildcardSaysItsOwnAppIsGone(t *testing.T) {
+	ctx := context.Background()
+	f, _ := wildcardFixture(t)
+	for _, d := range [][2]string{{"jellyfin.home.example.com", "jellyfin"}, {"nextcloud.home.example.com", "nextcloud"}} {
+		if err := f.d.AddUnderWildcard(ctx, d[0], d[1], "", true, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.d.pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.compose.remove("jellyfin") // nextcloud is still listed
+	if err := f.d.pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if dv := f.view(t, "jellyfin.home.example.com"); dv.Error != "the app jellyfin is not installed" || dv.State != "valid" {
+		t.Fatalf("the domain whose app is gone: %+v", dv)
+	}
+	if dv := f.view(t, "nextcloud.home.example.com"); dv.Error != "" || dv.State != "valid" {
+		t.Fatalf("its sibling: %+v", dv)
+	}
+	if w := f.wildcardView(t, "home.example.com"); w.Error != "" {
+		t.Fatalf("the wildcard took the app's error: %+v", w)
+	}
+}
+
+func TestADomainUnderAWildcardStaysCheckedByDNS(t *testing.T) {
+	ctx := context.Background()
+	f, _ := wildcardFixture(t)
+	if err := f.d.AddUnderWildcard(ctx, "jellyfin.home.example.com", "jellyfin", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []string{"", "http"} {
+		if err := f.d.Edit(ctx, "jellyfin.home.example.com", "nextcloud", "", &c); !errors.Is(err, ErrWildcardByDNS) {
+			t.Fatalf("challenge %q: %v", c, err)
+		}
+	}
+	if e := f.saved(t).Domains[0]; e.App != "jellyfin" || e.Challenge != ChallengeDNS || e.Wildcard != "home.example.com" {
+		t.Fatalf("saved after the refusals: %+v", e)
+	}
+	dns := ChallengeDNS
+	if err := f.d.Edit(ctx, "jellyfin.home.example.com", "nextcloud", "", &dns); err != nil {
+		t.Fatal(err)
+	}
+	if e := f.saved(t).Domains[0]; e.App != "nextcloud" || e.Wildcard != "home.example.com" {
+		t.Fatalf("saved after the edit: %+v", e)
+	}
+}
