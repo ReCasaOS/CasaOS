@@ -366,6 +366,7 @@ func InitV1Router() http.Handler {
 			v1DomainsGroup.PUT("/:host/certificate", v1.PutDomainCertificate, headerTokenOnly, echo_middleware.BodyLimit("160K"))
 			v1DomainsGroup.DELETE("/:host/certificate", v1.DeleteDomainCertificate, headerTokenOnly)
 			v1DomainsGroup.POST("/:host/retry", v1.PostDomainRetry, headerTokenOnly)
+			v1DomainsGroup.PUT("/:host/access", v1.PutDomainAccess, headerTokenOnly)
 		}
 	}
 

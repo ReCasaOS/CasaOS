@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -255,18 +256,49 @@ type GatewayDomains struct {
 }
 
 type GatewayDomain struct {
-	Host   string `json:"host"`
-	Target string `json:"target"`
-	Cert   string `json:"cert"`
+	Host      string `json:"host"`
+	Target    string `json:"target"`
+	Cert      string `json:"cert"`
+	LocalOnly bool   `json:"local_only,omitempty"`
+	Dashboard bool   `json:"dashboard,omitempty"`
 }
 
-// SetDomains replaces the Gateway's domains.
+// SetDomains replaces the Gateway's domains. A Gateway that keeps the local-only switch and the dashboard's own
+// name says so when a list uses them; an older one takes the list without a word and would serve such a domain to
+// everyone: it is given the list without them at once, and ErrGatewayNoSwitches is returned.
 func (g Gateway) SetDomains(ctx context.Context, c GatewayDomains) error {
 	body, err := json.Marshal(c)
 	if err != nil {
 		return err
 	}
-	return g.domainCall(ctx, http.MethodPut, "/v1/gateway/domains", body, http.StatusNoContent)
+	switches := func(d GatewayDomain) bool { return d.LocalOnly || d.Dashboard }
+	if !slices.ContainsFunc(c.Domains, switches) {
+		return g.domainCall(ctx, http.MethodPut, "/v1/gateway/domains", body, http.StatusNoContent)
+	}
+
+	status, message, err := internalCall(ctx, g.RuntimePath(), external.ManagementURLFilename, http.MethodPut, "/v1/gateway/domains", body, callTimeout)
+	if err == nil && status == http.StatusOK {
+		var kept struct {
+			Data struct {
+				LocalOnly bool `json:"local_only"`
+				Dashboard bool `json:"dashboard"`
+			} `json:"data"`
+		}
+		if json.Unmarshal([]byte(message), &kept) == nil && kept.Data.LocalOnly && kept.Data.Dashboard {
+			return nil
+		}
+	} else if err != nil || status != http.StatusNoContent {
+		return domainAnswer(status, message, err, http.StatusOK) // a refusal, in its words: nothing was taken
+	}
+
+	c.Domains = slices.DeleteFunc(slices.Clone(c.Domains), switches)
+	if body, err = json.Marshal(c); err == nil {
+		err = g.domainCall(ctx, http.MethodPut, "/v1/gateway/domains", body, http.StatusNoContent)
+	}
+	if err != nil {
+		return fmt.Errorf("%w (and it kept them: %w)", ErrGatewayNoSwitches, err)
+	}
+	return ErrGatewayNoSwitches
 }
 
 // SetChallenge serves keyAuth at http://<host>/.well-known/acme-challenge/<token> (ACME's HTTPChallenges).
@@ -290,6 +322,10 @@ func (g Gateway) ImportDomainCert(ctx context.Context, host, certPEM, keyPEM str
 // "no such domain"), and its refusals come back in its words.
 func (g Gateway) domainCall(ctx context.Context, method, path string, body []byte, ok int) error {
 	status, message, err := internalCall(ctx, g.RuntimePath(), external.ManagementURLFilename, method, path, body, callTimeout)
+	return domainAnswer(status, message, err, ok)
+}
+
+func domainAnswer(status int, message string, err error, ok int) error {
 	switch {
 	case err != nil:
 		return fmt.Errorf("gateway: %w", err)
