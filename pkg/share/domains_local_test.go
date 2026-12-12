@@ -279,7 +279,21 @@ func TestAnOlderGatewayNeverServesALocalOnlyDomainToEveryone(t *testing.T) {
 		t.Fatalf("saved: %+v", st)
 	}
 
-	// what takes a switch off, or a switched domain away, goes through
+	// what takes a switch off, or a switched domain away, goes through: the dashboard's own name too, which keeps
+	// its other switch
+	if err := f.d.save(DomainsState{Domains: append(f.saved(t).Domains,
+		DomainEntry{Host: "box.example.com", Cert: CertLetsEncrypt, Dashboard: true, LocalOnly: true})}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.SetLocalOnly(ctx, "box.example.com", false, true); err != nil {
+		t.Fatalf("the dashboard's name made open on an older Gateway: %v", err)
+	}
+	if st := f.saved(t); !st.Domains[2].Dashboard || st.Domains[2].LocalOnly {
+		t.Fatalf("saved: %+v", st.Domains[2])
+	}
+	if err := f.d.Remove(ctx, "box.example.com"); err != nil {
+		t.Fatal(err)
+	}
 	if err := f.d.Remove(ctx, "tv.example.com"); err != nil {
 		t.Fatal(err)
 	}

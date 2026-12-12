@@ -312,14 +312,15 @@ func (d *Domains) push(ctx context.Context) error {
 	return err
 }
 
-// switchedAnew is whether st sets a switch was had not: a domain local-only, or the dashboard's own name, anew.
+// switchedAnew is whether st turns on a switch was had off: a domain local-only, or the dashboard's own name, anew.
+// Turning one off is not.
 func switchedAnew(was, st DomainsState) bool {
 	for _, e := range st.Domains {
-		if !e.LocalOnly && !e.Dashboard {
-			continue
+		var before DomainEntry
+		if i := slices.IndexFunc(was.Domains, func(w DomainEntry) bool { return w.Host == e.Host }); i >= 0 {
+			before = was.Domains[i]
 		}
-		i := slices.IndexFunc(was.Domains, func(w DomainEntry) bool { return w.Host == e.Host })
-		if i < 0 || was.Domains[i].LocalOnly != e.LocalOnly || was.Domains[i].Dashboard != e.Dashboard {
+		if (e.LocalOnly && !before.LocalOnly) || (e.Dashboard && !before.Dashboard) {
 			return true
 		}
 	}
