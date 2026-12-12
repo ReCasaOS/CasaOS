@@ -468,11 +468,11 @@ func (d *Domains) Edit(ctx context.Context, host, app, port string, challenge *s
 
 	host = hostOf(host)
 	var method, checked string
+	check := host // a domain under a wildcard is checked as its wildcard is: at its parent
 	if challenge != nil {
-		check := host // a domain under a wildcard is checked as its wildcard is: at its parent
 		if st, rerr := d.read(); rerr == nil {
-			if i := index(&st, host); i >= 0 && st.Domains[i].Wildcard != "" {
-				check = st.Domains[i].Wildcard
+			if i := index(&st, host); i >= 0 {
+				check = dnsSubject(st.Domains[i])
 			}
 		}
 		if method, checked, err = d.checkChallenge(ctx, check, *challenge); err != nil {
@@ -491,6 +491,9 @@ func (d *Domains) Edit(ctx context.Context, host, app, port string, challenge *s
 				return ErrWildcardByDNS
 			}
 			if method == ChallengeDNS {
+				if dnsSubject(st.Domains[i]) != check { // its wildcard was removed, or given, meanwhile
+					return ErrCloudflare{Message: "the certificate of this domain changed while it was checked: try again"}
+				}
 				if err := d.sameToken(checked); err != nil {
 					return err
 				}
@@ -532,6 +535,14 @@ func (d *Domains) checkChallenge(ctx context.Context, host, challenge string) (m
 		return ChallengeDNS, cf.Token, nil
 	}
 	return "", "", ErrBadChallenge
+}
+
+// dnsSubject is the name whose zone Cloudflare must see for e: its wildcard's parent, else its own host.
+func dnsSubject(e DomainEntry) string {
+	if e.Wildcard != "" {
+		return e.Wildcard
+	}
+	return e.Host
 }
 
 // sameToken says, under opMu, that the token saved is still the one that saw the zone: it may have been removed

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -476,5 +477,40 @@ func TestAnEditSendingDNSChecksTheWildcardsParent(t *testing.T) {
 	}
 	if e := f.saved(t).Domains[0]; e.App != "nextcloud" || e.Wildcard != "home.example.com" {
 		t.Fatalf("saved: %+v", e)
+	}
+}
+
+func TestAnEditCheckedAtAParentRemovedMeanwhileSaysTryAgain(t *testing.T) {
+	ctx := context.Background()
+	f, cf := wildcardFixture(t)
+	if err := f.d.AddUnderWildcard(ctx, "app.home.example.com", "jellyfin", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.Import(ctx, "app.home.example.com", "CERT", "KEY"); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	cf.mu.Lock() // another window removes the unused wildcard while the edit is checked at its parent
+	cf.onName = func() {
+		once.Do(func() {
+			if err := f.d.RemoveWildcard(ctx, "home.example.com"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	cf.mu.Unlock()
+	dns := ChallengeDNS
+	err := f.d.Edit(ctx, "app.home.example.com", "nextcloud", "", &dns)
+	if err == nil || !strings.Contains(err.Error(), "changed while it was checked: try again") {
+		t.Fatalf("an edit checked at a parent removed meanwhile: %v", err)
+	}
+	if e := f.saved(t).Domains[0]; e.App != "jellyfin" || e.Wildcard != "" {
+		t.Fatalf("saved: %+v", e)
+	}
+	cf.mu.Lock()
+	cf.onName = nil
+	cf.mu.Unlock()
+	if err := f.d.Edit(ctx, "app.home.example.com", "nextcloud", "", &dns); err != nil {
+		t.Fatalf("tried again, at its own name: %v", err)
 	}
 }
