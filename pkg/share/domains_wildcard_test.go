@@ -328,3 +328,35 @@ func TestADomainUnderAWildcardStaysCheckedByDNS(t *testing.T) {
 		t.Fatalf("saved after the edit: %+v", e)
 	}
 }
+
+func TestRemovingAWildcardLetsAnImportedDomainGo(t *testing.T) {
+	ctx := context.Background()
+	f, _ := wildcardFixture(t)
+	if err := f.d.AddUnderWildcard(ctx, "app.home.example.com", "jellyfin", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.RemoveWildcard(ctx, "home.example.com"); !errors.Is(err, ErrWildcardInUse) {
+		t.Fatalf("a wildcard that serves a domain: %v", err)
+	}
+	if err := f.d.Import(ctx, "app.home.example.com", "CERT", "KEY"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.RemoveWildcard(ctx, "home.example.com"); err != nil {
+		t.Fatalf("a wildcard that serves no domain: %v", err)
+	}
+	if st := f.saved(t); len(st.Wildcards) != 0 || st.Domains[0].Wildcard != "" || st.Domains[0].Cert != CertImported || st.Domains[0].Challenge != ChallengeDNS {
+		t.Fatalf("saved: %+v", st)
+	}
+	if err := f.d.UseLetsEncrypt(ctx, "app.home.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if g := f.gw.last(t).Domains[0]; g.Cert != CertLetsEncrypt || g.Wildcard != "" {
+		t.Fatalf("back from the import: %+v", g)
+	}
+	if err := f.d.pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.log.joined(); !strings.Contains(got, "Order:app.home.example.com") || strings.Contains(got, "Order:*.") {
+		t.Fatalf("calls: %s", got)
+	}
+}

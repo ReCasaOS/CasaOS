@@ -407,7 +407,8 @@ func (d *Domains) AddUnderWildcard(ctx context.Context, host, app, port string, 
 	return d.add(ctx, host, app, port, ChallengeDNS, true, callerLocal, dashboardHost)
 }
 
-// RemoveWildcard forgets the certificate of *.parent, unless a domain is served by it.
+// RemoveWildcard forgets the certificate of *.parent, unless a domain is served by it. A domain on a certificate of
+// its own import lets go of it.
 func (d *Domains) RemoveWildcard(ctx context.Context, parent string) error {
 	parent = strings.TrimPrefix(hostOf(parent), "*.")
 	err := d.change(ctx, func(st *DomainsState) error {
@@ -415,8 +416,14 @@ func (d *Domains) RemoveWildcard(ctx context.Context, parent string) error {
 		if i < 0 {
 			return ErrNoWildcard
 		}
-		if slices.ContainsFunc(st.Domains, func(e DomainEntry) bool { return e.Wildcard == parent }) {
-			return ErrWildcardInUse
+		for j, e := range st.Domains {
+			if e.Wildcard != parent {
+				continue
+			}
+			if e.Cert != CertImported {
+				return ErrWildcardInUse
+			}
+			st.Domains[j].Wildcard = "" // served by its own import: back on Let's Encrypt, it gets a certificate of its own
 		}
 		st.Wildcards = slices.Delete(st.Wildcards, i, i+1)
 		return nil
