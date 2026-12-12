@@ -258,6 +258,7 @@ func domainFail(ctx echo.Context, err error) error {
 	case errors.Is(err, share.ErrNoDomain), errors.Is(err, share.ErrUnknownApp):
 		status = http.StatusNotFound
 	case errors.Is(err, share.ErrDomainExists), errors.Is(err, share.ErrDomainShared), errors.Is(err, share.ErrDomainDashboard),
+		errors.Is(err, share.ErrNameWasDashboard), errors.Is(err, share.ErrNameWasApp),
 		errors.Is(err, share.ErrNotLocal), errors.Is(err, share.ErrDNSInUse), errors.Is(err, share.ErrDashboardHasName):
 		status = http.StatusConflict
 	case errors.Is(err, share.ErrGatewayNoDomains), errors.Is(err, share.ErrGatewayNoSwitches):

@@ -184,6 +184,55 @@ func TestTheDashboardsOwnName(t *testing.T) {
 	}
 }
 
+func TestANameNeverMovesBetweenTheDashboardAndAnApp(t *testing.T) {
+	ctx := context.Background()
+	f := newDomainsFixture(t)
+	f.dns["nas.example.com"] = f.dns["app.example.com"]
+	f.dns["box.example.com"] = f.dns["app.example.com"]
+	dash := DomainSwitches{Dashboard: true}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// the dashboard's own name, once removed, never goes to an app; it may be the dashboard's again
+	must(f.d.Add(ctx, "nas.example.com", "", "", "", true, "", dash))
+	must(f.d.Remove(ctx, "nas.example.com"))
+	if err := f.d.Add(ctx, "nas.example.com", "jellyfin", "", "", true, ""); !errors.Is(err, ErrNameWasDashboard) {
+		t.Fatalf("an app on a former dashboard name: %v", err)
+	}
+	must(f.d.Add(ctx, "nas.example.com", "", "", "", true, "", dash))
+	must(f.d.Remove(ctx, "nas.example.com"))
+
+	// an app's domain, once removed, never becomes the dashboard's name; it may serve an app again
+	must(f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, "box.example.com:443"))
+	must(f.d.Remove(ctx, "app.example.com"))
+	if err := f.d.Add(ctx, "app.example.com", "", "", "", true, "", dash); !errors.Is(err, ErrNameWasApp) {
+		t.Fatalf("the dashboard on a former app name: %v", err)
+	}
+	must(f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""))
+
+	// the name the owner opened the dashboard by to add a domain never goes to an app either; an address is no name
+	if err := f.d.Add(ctx, "box.example.com", "jellyfin", "", "", true, "192.168.1.5"); !errors.Is(err, ErrNameWasDashboard) {
+		t.Fatalf("an app on the name the dashboard was opened by: %v", err)
+	}
+	st := f.saved(t)
+	if !reflect.DeepEqual(st.DashboardNames, []string{"nas.example.com", "box.example.com"}) || !reflect.DeepEqual(st.AppNames, []string{"app.example.com"}) {
+		t.Fatalf("saved names: dashboard %v, apps %v", st.DashboardNames, st.AppNames)
+	}
+	f.gw.mu.Lock()
+	defer f.gw.mu.Unlock()
+	for _, g := range f.gw.pushes {
+		for _, d := range g.Domains {
+			if d.Host == "box.example.com" || d.Host == "nas.example.com" && !d.Dashboard || d.Host == "app.example.com" && d.Dashboard {
+				t.Fatalf("a name moved between the dashboard and an app: %+v", d)
+			}
+		}
+	}
+}
+
 func TestTheDashboardsOwnNameAddedFromOutsideIsNotLocalOnly(t *testing.T) {
 	ctx := context.Background()
 	f := newDomainsFixture(t)

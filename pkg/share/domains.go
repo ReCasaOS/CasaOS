@@ -68,6 +68,8 @@ var (
 
 	ErrDashboardNoApp    = errors.New("the dashboard's own name points to the dashboard, not to an app")
 	ErrDashboardHasName  = errors.New("the dashboard already has a name: remove it first")
+	ErrNameWasDashboard  = errors.New("this name has served the dashboard: an app takes a name the dashboard never had")
+	ErrNameWasApp        = errors.New("this name has served an app: the dashboard takes a name no app has had")
 	ErrGatewayNoSwitches = errors.New("the gateway on this box does not support local-only domains or the dashboard's own name yet: update ReCasaOS")
 )
 
@@ -81,6 +83,18 @@ func (e ErrGatewaySaid) Error() string { return e.Message }
 type DomainsState struct {
 	DashboardPublic bool          `json:"dashboard_public"` // the owner keeps the dashboard open to the internet
 	Domains         []DomainEntry `json:"domains"`
+
+	// a name never moves between the dashboard and an app: the names that have served the dashboard (its own
+	// name, or the name the owner opened it by to add a domain), and those that have served an app
+	DashboardNames []string `json:"dashboard_names,omitempty"`
+	AppNames       []string `json:"app_names,omitempty"`
+}
+
+// remember adds name to names once.
+func remember(names *[]string, name string) {
+	if !slices.Contains(*names, name) {
+		*names = append(*names, name)
+	}
 }
 
 type DomainEntry struct {
@@ -417,6 +431,15 @@ func (d *Domains) Add(ctx context.Context, host, app, port, challenge string, ca
 		if sw.Dashboard && slices.ContainsFunc(st.Domains, func(e DomainEntry) bool { return e.Dashboard }) {
 			return ErrDashboardHasName
 		}
+		switch {
+		case !sw.Dashboard && slices.Contains(st.DashboardNames, host):
+			return ErrNameWasDashboard
+		case sw.Dashboard && slices.Contains(st.AppNames, host):
+			return ErrNameWasApp
+		}
+		if name, err := domainName(hostOf(dashboardHost)); err == nil {
+			remember(&st.DashboardNames, name)
+		}
 		if challenge == ChallengeDNS {
 			if err := d.sameToken(checked); err != nil {
 				return err
@@ -541,6 +564,11 @@ func (d *Domains) Remove(ctx context.Context, host string) error {
 		i := index(st, host)
 		if i < 0 {
 			return ErrNoDomain
+		}
+		if st.Domains[i].Dashboard {
+			remember(&st.DashboardNames, host)
+		} else {
+			remember(&st.AppNames, host)
 		}
 		st.Domains = slices.Delete(st.Domains, i, i+1)
 		return nil
