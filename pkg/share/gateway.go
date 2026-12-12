@@ -261,11 +261,15 @@ type GatewayDomain struct {
 	Cert      string `json:"cert"`
 	LocalOnly bool   `json:"local_only,omitempty"`
 	Dashboard bool   `json:"dashboard,omitempty"`
+
+	// LocalTarget is a local-only domain's app, never sent in Target: a Gateway older than the switch reads neither
+	// field, and serves no app by that name.
+	LocalTarget string `json:"local_target,omitempty"`
 }
 
 // SetDomains replaces the Gateway's domains. A Gateway that keeps the local-only switch and the dashboard's own
-// name says so when a list uses them; an older one takes the list without a word and would serve such a domain to
-// everyone: it is given the list without them at once, and ErrGatewayNoSwitches is returned.
+// name says so when a list uses them. An older one takes the list without a word, serving no app by a switched
+// name and no dashboard by its own name: ErrGatewayNoSwitches says it did.
 func (g Gateway) SetDomains(ctx context.Context, c GatewayDomains) error {
 	body, err := json.Marshal(c)
 	if err != nil {
@@ -289,14 +293,6 @@ func (g Gateway) SetDomains(ctx context.Context, c GatewayDomains) error {
 		}
 	} else if err != nil || status != http.StatusNoContent {
 		return domainAnswer(status, message, err, http.StatusOK) // a refusal, in its words: nothing was taken
-	}
-
-	c.Domains = slices.DeleteFunc(slices.Clone(c.Domains), switches)
-	if body, err = json.Marshal(c); err == nil {
-		err = g.domainCall(ctx, http.MethodPut, "/v1/gateway/domains", body, http.StatusNoContent)
-	}
-	if err != nil {
-		return fmt.Errorf("%w (and it kept them: %w)", ErrGatewayNoSwitches, err)
 	}
 	return ErrGatewayNoSwitches
 }

@@ -248,7 +248,20 @@ func (d *Domains) commit(ctx context.Context, f func(*DomainsState) error, done 
 		return err
 	}
 	if err := d.Gateway.SetDomains(ctx, gatewayDomains(st)); err != nil {
-		return err
+		if !errors.Is(err, ErrGatewayNoSwitches) {
+			return err
+		}
+		// a Gateway that cannot keep the switches took the list, with no app behind a switched name. A change that
+		// sets a switch anew is refused, and the Gateway gets the saved list back; any other goes on, the switches
+		// already saved waiting for the Gateway's update
+		if switchedAnew(was, st) {
+			bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if berr := d.Gateway.SetDomains(bctx, gatewayDomains(was)); berr != nil && !errors.Is(berr, ErrGatewayNoSwitches) {
+				d.log("domains: the Gateway keeps a list that is not saved until the next pass", berr)
+			}
+			return err
+		}
 	}
 	if err := d.save(st); err != nil {
 		// the Gateway gets the saved list back. Nothing wakes the loop, which would try the same change again at
@@ -291,13 +304,36 @@ func (d *Domains) push(ctx context.Context) error {
 	if errors.Is(err, ErrGatewayNoDomains) && len(st.Domains) == 0 {
 		err = nil // an older Gateway, and nothing to serve
 	}
+	if errors.Is(err, ErrGatewayNoSwitches) {
+		// it took them, serving no app by a switched name: the other domains still follow their apps and renew
+		d.log("domains: switched domains wait for the Gateway's update", err)
+		err = nil
+	}
 	return err
+}
+
+// switchedAnew is whether st sets a switch was had not: a domain local-only, or the dashboard's own name, anew.
+func switchedAnew(was, st DomainsState) bool {
+	for _, e := range st.Domains {
+		if !e.LocalOnly && !e.Dashboard {
+			continue
+		}
+		i := slices.IndexFunc(was.Domains, func(w DomainEntry) bool { return w.Host == e.Host })
+		if i < 0 || was.Domains[i].LocalOnly != e.LocalOnly || was.Domains[i].Dashboard != e.Dashboard {
+			return true
+		}
+	}
+	return false
 }
 
 func gatewayDomains(st DomainsState) GatewayDomains {
 	c := GatewayDomains{DashboardPublic: st.DashboardPublic, Domains: make([]GatewayDomain, 0, len(st.Domains))}
 	for _, e := range st.Domains {
-		c.Domains = append(c.Domains, GatewayDomain{Host: e.Host, Target: e.Target, Cert: e.Cert, LocalOnly: e.LocalOnly, Dashboard: e.Dashboard})
+		g := GatewayDomain{Host: e.Host, Target: e.Target, Cert: e.Cert, LocalOnly: e.LocalOnly, Dashboard: e.Dashboard}
+		if e.LocalOnly {
+			g.Target, g.LocalTarget = "", e.Target
+		}
+		c.Domains = append(c.Domains, g)
 	}
 	return c
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"reflect"
 	"slices"
 	"testing"
 )
@@ -54,7 +55,12 @@ func TestTheLocalOnlySwitchIsTheDomainsOwn(t *testing.T) {
 		if err := f.d.SetLocalOnly(ctx, "App.Example.com.", on, false); err != nil {
 			t.Fatal(err)
 		}
-		if got := f.gw.last(t).Domains[0]; got.LocalOnly != on || got.Target != "http://127.0.0.1:8096" {
+		// a local-only domain's app goes where only a Gateway that keeps the switch looks
+		app := GatewayDomain{Host: "app.example.com", Target: "http://127.0.0.1:8096", Cert: CertLetsEncrypt}
+		if on {
+			app.Target, app.LocalOnly, app.LocalTarget = "", true, "http://127.0.0.1:8096"
+		}
+		if got := f.gw.last(t).Domains[0]; got != app {
 			t.Fatalf("pushed %+v, want local_only %v", got, on)
 		}
 		if st := f.saved(t); st.Domains[0].LocalOnly != on {
@@ -69,7 +75,7 @@ func TestTheLocalOnlySwitchIsTheDomainsOwn(t *testing.T) {
 	if err := f.d.Edit(ctx, "app.example.com", "jellyfin", "8920", nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.gw.last(t).Domains[0]; !got.LocalOnly || got.Target != "http://127.0.0.1:8920" {
+	if got := f.gw.last(t).Domains[0]; !got.LocalOnly || got.Target != "" || got.LocalTarget != "http://127.0.0.1:8920" {
 		t.Fatalf("after an edit: %+v", got)
 	}
 }
@@ -206,6 +212,7 @@ func TestTheDashboardsOwnNameAddedFromOutsideIsNotLocalOnly(t *testing.T) {
 func TestAnOlderGatewayNeverServesALocalOnlyDomainToEveryone(t *testing.T) {
 	ctx := context.Background()
 	f := newDomainsFixture(t)
+	f.ca.SetFail("Order", errors.New("not now")) // this test is about the lists
 	f.dns["tv.example.com"] = f.dns["app.example.com"]
 	if err := f.d.Add(ctx, "app.example.com", "jellyfin", "", "", true, ""); err != nil {
 		t.Fatal(err)
@@ -214,6 +221,22 @@ func TestAnOlderGatewayNeverServesALocalOnlyDomainToEveryone(t *testing.T) {
 	f.gw.old = true
 	f.gw.mu.Unlock()
 
+	// every list is sent so that a Gateway reading neither switch serves no app by a switched name
+	noAppBehindASwitch := func() {
+		t.Helper()
+		f.gw.mu.Lock()
+		defer f.gw.mu.Unlock()
+		for _, c := range f.gw.pushes {
+			for _, d := range c.Domains {
+				if (d.LocalOnly || d.Dashboard) && d.Target != "" {
+					t.Fatalf("an older Gateway would serve %+v", d)
+				}
+			}
+		}
+	}
+	plain := GatewayDomains{Domains: []GatewayDomain{{Host: "app.example.com", Target: "http://127.0.0.1:8096", Cert: CertLetsEncrypt}}}
+
+	// a change that sets a switch anew is refused, and the Gateway gets the saved list back
 	for _, sw := range []DomainSwitches{{LocalOnly: yes()}, {Dashboard: true}} {
 		app := "jellyfin"
 		if sw.Dashboard {
@@ -222,7 +245,7 @@ func TestAnOlderGatewayNeverServesALocalOnlyDomainToEveryone(t *testing.T) {
 		if err := f.d.Add(ctx, "tv.example.com", app, "", "", true, "", sw); !errors.Is(err, ErrGatewayNoSwitches) {
 			t.Fatalf("%+v: %v", sw, err)
 		}
-		if got := f.gw.last(t); len(got.Domains) != 1 || got.Domains[0].Host != "app.example.com" {
+		if got := f.gw.last(t); !reflect.DeepEqual(got, plain) {
 			t.Fatalf("%+v: the older Gateway kept %+v", sw, got)
 		}
 		if st := f.saved(t); len(st.Domains) != 1 {
@@ -232,21 +255,39 @@ func TestAnOlderGatewayNeverServesALocalOnlyDomainToEveryone(t *testing.T) {
 	if err := f.d.SetLocalOnly(ctx, "app.example.com", true, true); !errors.Is(err, ErrGatewayNoSwitches) {
 		t.Fatalf("the switch on an older Gateway: %v", err)
 	}
-	if got := f.gw.last(t); len(got.Domains) != 0 {
+	if got := f.gw.last(t); !reflect.DeepEqual(got, plain) {
 		t.Fatalf("the older Gateway kept %+v", got)
 	}
 
-	// a list saved under a newer Gateway, which was then replaced by an older one: the pass serves the rest only
+	// a list saved under a newer Gateway, which was then replaced by an older one: the pass goes on, the switched
+	// domain without its app, the others following their apps
 	if err := f.d.save(DomainsState{Domains: []DomainEntry{
 		{Host: "app.example.com", App: "jellyfin", Cert: CertLetsEncrypt, Target: "http://127.0.0.1:8096", LocalOnly: true},
 		{Host: "tv.example.com", App: "jellyfin", Cert: CertLetsEncrypt, Target: "http://127.0.0.1:8096"},
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.d.pass(ctx); !errors.Is(err, ErrGatewayNoSwitches) {
+	f.compose.set("jellyfin", "8097", "http")
+	if err := f.d.pass(ctx); err != nil {
 		t.Fatalf("the pass: %v", err)
 	}
-	if got := f.gw.last(t); len(got.Domains) != 1 || got.Domains[0].Host != "tv.example.com" {
-		t.Fatalf("the older Gateway kept %+v", got)
+	got := f.gw.last(t).Domains
+	if got[0].Target != "" || got[0].LocalTarget != "http://127.0.0.1:8097" || got[1].Target != "http://127.0.0.1:8097" {
+		t.Fatalf("the older Gateway got %+v", got)
 	}
+	if st := f.saved(t); st.Domains[1].Target != "http://127.0.0.1:8097" || !st.Domains[0].LocalOnly {
+		t.Fatalf("saved: %+v", st)
+	}
+
+	// what takes a switch off, or a switched domain away, goes through
+	if err := f.d.Remove(ctx, "tv.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.SetLocalOnly(ctx, "app.example.com", false, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.gw.last(t); !reflect.DeepEqual(got, GatewayDomains{Domains: []GatewayDomain{{Host: "app.example.com", Target: "http://127.0.0.1:8097", Cert: CertLetsEncrypt}}}) {
+		t.Fatalf("switched off: %+v", got)
+	}
+	noAppBehindASwitch()
 }
