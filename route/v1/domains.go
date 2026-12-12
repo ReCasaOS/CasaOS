@@ -41,9 +41,10 @@ func domainsAnswer(ctx echo.Context, err error) error {
 	return GetDomains(ctx)
 }
 
-// PostDomain points a domain at an installed app: {host, app, port, challenge, wildcard}; port "" is the app's
-// web port, challenge "" or "http" is port 80, "dns" a TXT record through the saved Cloudflare token. wildcard
-// true serves it by one certificate for every name under its parent, checked through Cloudflare.
+// PostDomain points a domain at an installed app: {host, app, port, challenge, wildcard, local_only, dashboard}; port
+// "" is the app's web port, challenge "" or "http" is port 80, "dns" a TXT record through the saved Cloudflare token.
+// wildcard true serves it by one certificate for every name under its parent, checked through Cloudflare.
+// local_only left out is on for "dns", off for port 80; dashboard true makes it the dashboard's own name, no app.
 //
 // @Summary domains: add a domain
 // @Accept application/json
@@ -59,16 +60,19 @@ func PostDomain(ctx echo.Context) error {
 		Port      string `json:"port"`
 		Challenge string `json:"challenge"`
 		Wildcard  bool   `json:"wildcard"`
+		LocalOnly *bool  `json:"local_only"`
+		Dashboard bool   `json:"dashboard"`
 	}
 	if err := ctx.Bind(&body); err != nil {
 		return bad(ctx, err)
 	}
 	c, cancel := detached(ctx)
 	defer cancel()
+	sw := share.DomainSwitches{LocalOnly: body.LocalOnly, Dashboard: body.Dashboard}
 	if body.Wildcard {
-		return domainsAnswer(ctx, Domains.AddUnderWildcard(c, body.Host, body.App, body.Port, callerLocal(ctx), ctx.Request().Host))
+		return domainsAnswer(ctx, Domains.AddUnderWildcard(c, body.Host, body.App, body.Port, callerLocal(ctx), ctx.Request().Host, sw))
 	}
-	return domainsAnswer(ctx, Domains.Add(c, body.Host, body.App, body.Port, body.Challenge, callerLocal(ctx), ctx.Request().Host))
+	return domainsAnswer(ctx, Domains.Add(c, body.Host, body.App, body.Port, body.Challenge, callerLocal(ctx), ctx.Request().Host, sw))
 }
 
 // DeleteDomainWildcard forgets the certificate of *.<parent>; refused while a domain is served by it.
@@ -85,7 +89,30 @@ func DeleteDomainWildcard(ctx echo.Context) error {
 	return domainsAnswer(ctx, Domains.RemoveWildcard(c, ctx.Param("parent")))
 }
 
-// PutDomain points a domain at another app or port: {app, port, challenge}; no challenge keeps the one it has.
+// PutDomainAccess has a domain answer local and VPN callers only, or everyone: {local_only}. Making the dashboard's
+// own name local-only is refused to a caller who is not local.
+//
+// @Summary domains: a domain on the local network and VPN only
+// @Accept application/json
+// @Produce application/json
+// @Tags domains
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Router /domains/{host}/access [put]
+func PutDomainAccess(ctx echo.Context) error {
+	var body struct {
+		LocalOnly *bool `json:"local_only"`
+	}
+	if err := ctx.Bind(&body); err != nil || body.LocalOnly == nil {
+		return domainFail(ctx, share.ErrGatewaySaid{Message: "local_only is required, true or false"})
+	}
+	c, cancel := detached(ctx)
+	defer cancel()
+	return domainsAnswer(ctx, Domains.SetLocalOnly(c, ctx.Param("host"), *body.LocalOnly, callerLocal(ctx)))
+}
+
+// PutDomain points a domain at another app or port: {app, port, challenge}; no challenge keeps the one it has. The
+// dashboard's own name is sent no app nor port.
 //
 // @Summary domains: change a domain's app
 // @Accept application/json
@@ -245,14 +272,16 @@ func domainFail(ctx echo.Context, err error) error {
 	switch {
 	case errors.Is(err, share.ErrBadDomain), errors.Is(err, share.ErrPortNotPublished), errors.Is(err, share.ErrNoPort),
 		errors.Is(err, share.ErrTooManyDomains), errors.As(err, &said), errors.Is(err, share.ErrBadChallenge),
-		errors.Is(err, share.ErrNoDNSToken), errors.As(err, &cf), errors.Is(err, share.ErrBadWildcard):
+		errors.Is(err, share.ErrNoDNSToken), errors.As(err, &cf), errors.Is(err, share.ErrBadWildcard), errors.Is(err, share.ErrDashboardNoApp),
+		errors.Is(err, share.ErrDashboardWildcard):
 		status = http.StatusBadRequest
 	case errors.Is(err, share.ErrNoDomain), errors.Is(err, share.ErrUnknownApp), errors.Is(err, share.ErrNoWildcard):
 		status = http.StatusNotFound
 	case errors.Is(err, share.ErrDomainExists), errors.Is(err, share.ErrDomainShared), errors.Is(err, share.ErrDomainDashboard),
+		errors.Is(err, share.ErrNameWasDashboard), errors.Is(err, share.ErrNameWasApp), errors.Is(err, share.ErrDashboardHasName),
 		errors.Is(err, share.ErrNotLocal), errors.Is(err, share.ErrDNSInUse), errors.Is(err, share.ErrWildcardInUse), errors.Is(err, share.ErrWildcardByDNS):
 		status = http.StatusConflict
-	case errors.Is(err, share.ErrGatewayNoDomains), errors.Is(err, share.ErrGatewayNoWildcard):
+	case errors.Is(err, share.ErrGatewayNoDomains), errors.Is(err, share.ErrGatewayNoWildcard), errors.Is(err, share.ErrGatewayNoSwitches):
 		status = http.StatusServiceUnavailable
 	}
 	return fail(ctx, status, err)

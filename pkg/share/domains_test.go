@@ -30,6 +30,7 @@ type fakeDomainGateway struct {
 	status     int
 	message    string
 	onPush     func() // run as a list is pushed, before it is taken; nil: nothing
+	old        bool   // a Gateway before lot 3 of CasaOS#294: it takes local_only and dashboard without a word, and drops them
 }
 
 func (g *fakeDomainGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -54,6 +55,10 @@ func (g *fakeDomainGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var c GatewayDomains
 		json.Unmarshal(body, &c)
 		g.pushes = append(g.pushes, c)
+		if !g.old && slices.ContainsFunc(c.Domains, func(d GatewayDomain) bool { return d.LocalOnly || d.Dashboard }) {
+			io.WriteString(w, `{"success":200,"message":"ok","data":{"local_only":true,"dashboard":true}}`)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	case strings.Contains(rest, "/challenges/"):
 		key := strings.Replace(strings.TrimPrefix(rest, "/"), "/challenges/", "/", 1)

@@ -225,7 +225,8 @@ func TestADomainUnderAWildcardKeepsItThroughAnImportAndAnEdit(t *testing.T) {
 	if err := f.d.Edit(ctx, "app.home.example.com", "nextcloud", "", nil); err != nil {
 		t.Fatal(err)
 	}
-	if g := f.gw.last(t).Domains[0]; g.Cert != CertWildcard || g.Target != "http://127.0.0.1:8080" {
+	// checked by DNS, a name under a wildcard is local-only by default: its app travels in local_target
+	if g := f.gw.last(t).Domains[0]; g.Cert != CertWildcard || !g.LocalOnly || g.LocalTarget != "http://127.0.0.1:8080" {
 		t.Fatalf("after an edit: %+v", g)
 	}
 	if err := f.d.pass(ctx); err != nil {

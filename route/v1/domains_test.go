@@ -2,6 +2,7 @@ package v1
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,6 +26,11 @@ func useDomains(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/v2/app_management/compose":
 			_, _ = w.Write([]byte(`{"data":{"jellyfin":{"store_info":{"port_map":"8096"}}}}`))
 		case r.Method == http.MethodPut && r.URL.Path == "/v1/gateway/domains":
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), `"local_only":true`) || strings.Contains(string(body), `"dashboard":true`) {
+				_, _ = w.Write([]byte(`{"success":200,"data":{"local_only":true,"dashboard":true}}`)) // it keeps them
+				return
+			}
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -212,6 +218,13 @@ func TestADomainUnderAWildcardThroughTheRoutes(t *testing.T) {
 	if code, _ := callDomains(t, PostDomain, http.MethodPost, "/v1/domains", `{"host":"example.com","app":"jellyfin","wildcard":true}`, true, ""); code != http.StatusBadRequest {
 		t.Fatalf("*.com: %d", code)
 	}
+	// a name under a wildcard is checked by DNS: local-only by default; the dashboard's name takes its own certificate
+	if domain["local_only"] != true {
+		t.Fatalf("a name under a wildcard, local-only by default: %v", domain)
+	}
+	if code, _ := callDomains(t, PostDomain, http.MethodPost, "/v1/domains", `{"host":"box.home.example.com","dashboard":true,"wildcard":true}`, true, ""); code != http.StatusBadRequest {
+		t.Fatalf("the dashboard's name under a wildcard: %d", code)
+	}
 
 	removeWildcard := func(parent string) int {
 		req := httptest.NewRequest(http.MethodDelete, "/v1/domains/wildcards/"+parent, nil)
@@ -235,5 +248,48 @@ func TestADomainUnderAWildcardThroughTheRoutes(t *testing.T) {
 	}
 	if code := removeWildcard("home.example.com"); code != http.StatusNotFound {
 		t.Fatalf("remove it twice: %d", code)
+	}
+}
+
+func TestDomainRoutesTakeTheLocalOnlySwitchAndTheDashboardsName(t *testing.T) {
+	useDomains(t)
+
+	code, data := callDomains(t, PostDomain, http.MethodPost, "/v1/domains", `{"host":"app.example.com","app":"jellyfin","local_only":true}`, true, "")
+	domains, _ := data["domains"].([]any)
+	if code != http.StatusOK || len(domains) != 1 || domains[0].(map[string]any)["local_only"] != true || domains[0].(map[string]any)["dashboard"] != false {
+		t.Fatalf("add local-only: %d %v", code, data)
+	}
+	code, data = callDomains(t, PutDomainAccess, http.MethodPut, "/v1/domains/app.example.com/access", `{"local_only":false}`, false, "app.example.com")
+	if domains, _ = data["domains"].([]any); code != http.StatusOK || domains[0].(map[string]any)["local_only"] != false {
+		t.Fatalf("the switch off: %d %v", code, data)
+	}
+
+	code, data = callDomains(t, PostDomain, http.MethodPost, "/v1/domains", `{"host":"nas.example.com","dashboard":true}`, true, "")
+	if domains, _ = data["domains"].([]any); code != http.StatusOK || len(domains) != 2 || domains[1].(map[string]any)["dashboard"] != true || domains[1].(map[string]any)["app"] != "" || data["dashboard_host"] != "nas.example.com" {
+		t.Fatalf("add the dashboard's name: %d %v", code, data)
+	}
+
+	for _, c := range []struct {
+		name    string
+		handler echo.HandlerFunc
+		method  string
+		body    string
+		host    string
+		local   bool
+		want    int
+	}{
+		{"a second name for the dashboard", PostDomain, http.MethodPost, `{"host":"box.example.com","dashboard":true}`, "", true, http.StatusConflict},
+		{"the dashboard's name with an app", PostDomain, http.MethodPost, `{"host":"box.example.com","app":"jellyfin","dashboard":true}`, "", true, http.StatusBadRequest},
+		{"an app given to the dashboard's name", PutDomain, http.MethodPut, `{"app":"jellyfin"}`, "nas.example.com", true, http.StatusBadRequest},
+		{"the dashboard's name local-only from outside", PutDomainAccess, http.MethodPut, `{"local_only":true}`, "nas.example.com", false, http.StatusConflict},
+		{"no local_only", PutDomainAccess, http.MethodPut, `{}`, "app.example.com", true, http.StatusBadRequest},
+		{"an unknown domain", PutDomainAccess, http.MethodPut, `{"local_only":true}`, "tv.example.com", true, http.StatusNotFound},
+	} {
+		if code, _ := callDomains(t, c.handler, c.method, "/v1/domains", c.body, c.local, c.host); code != c.want {
+			t.Errorf("%s: %d, want %d", c.name, code, c.want)
+		}
+	}
+	if code, _ := callDomains(t, PutDomainAccess, http.MethodPut, "/v1/domains/nas.example.com/access", `{"local_only":true}`, true, "nas.example.com"); code != http.StatusOK {
+		t.Fatalf("the dashboard's name local-only from home: %d", code)
 	}
 }
