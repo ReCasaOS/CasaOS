@@ -256,11 +256,13 @@ type GatewayDomains struct {
 }
 
 type GatewayDomain struct {
-	Host      string `json:"host"`
-	Target    string `json:"target"`
-	Cert      string `json:"cert"`
-	LocalOnly bool   `json:"local_only,omitempty"`
-	Dashboard bool   `json:"dashboard,omitempty"`
+	Host     string `json:"host"`
+	Target   string `json:"target"`
+	Cert     string `json:"cert"`
+	Wildcard string `json:"wildcard,omitempty"` // with CertWildcard: the parent
+
+	LocalOnly bool `json:"local_only,omitempty"`
+	Dashboard bool `json:"dashboard,omitempty"`
 
 	// LocalTarget is a local-only domain's app, never sent in Target: a Gateway older than the switch reads neither
 	// field, and serves no app by that name.
@@ -275,6 +277,16 @@ func (g Gateway) SetDomains(ctx context.Context, c GatewayDomains) error {
 	if err != nil {
 		return err
 	}
+	err = g.putDomains(ctx, c, body)
+	// a Gateway older than wildcards says: invalid domains: <host>: cert is "wildcard", not letsencrypt or imported
+	if said := (ErrGatewaySaid{}); errors.As(err, &said) && strings.Contains(said.Message, `cert is "`+CertWildcard+`"`) {
+		return ErrGatewayNoWildcard
+	}
+	return err
+}
+
+// putDomains is SetDomains' call: a list with a switch wants the Gateway's word that it keeps them.
+func (g Gateway) putDomains(ctx context.Context, c GatewayDomains, body []byte) error {
 	switches := func(d GatewayDomain) bool { return d.LocalOnly || d.Dashboard }
 	if !slices.ContainsFunc(c.Domains, switches) {
 		return g.domainCall(ctx, http.MethodPut, "/v1/gateway/domains", body, http.StatusNoContent)

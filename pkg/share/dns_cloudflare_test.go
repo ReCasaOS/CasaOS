@@ -263,7 +263,7 @@ func TestARecordLeftByAnEarlierAttemptIsTakenAndDeleted(t *testing.T) {
 	ctx := context.Background()
 	log := newCallLog()
 	cf := newFakeCloudflare(t, log, testToken, "example.com")
-	cf.records["rec-old"] = cfRecord{ID: "rec-old", Type: "TXT", Name: "_acme-challenge.app.example.com", Content: `"v1"`}
+	cf.records["rec-old"] = cfRecord{ID: "rec-old", Type: "TXT", Name: "_acme-challenge.app.example.com", Content: `"v1"`, Comment: cfMark}
 	txt := &cloudflareTXT{cf: &Cloudflare{Token: testToken}, zone: cf.zones[0], name: "_acme-challenge.app.example.com", lookup: cf.txt}
 	if err := txt.SetTXT(ctx, "v1"); err != nil {
 		t.Fatal(err)
@@ -273,6 +273,23 @@ func TestARecordLeftByAnEarlierAttemptIsTakenAndDeleted(t *testing.T) {
 	}
 	if cf.left() != 0 {
 		t.Fatalf("left: %v", cf.records)
+	}
+}
+
+// An identical record of the owner's serves the challenge, but stays: only the box's own are deleted.
+func TestAnIdenticalRecordOfTheOwnersIsUsedButKept(t *testing.T) {
+	ctx := context.Background()
+	cf := newFakeCloudflare(t, newCallLog(), testToken, "example.com")
+	cf.records["owner"] = cfRecord{ID: "owner", Type: "TXT", Name: "_acme-challenge.app.example.com", Content: `"v1"`}
+	txt := &cloudflareTXT{cf: &Cloudflare{Token: testToken}, zone: cf.zones[0], name: "_acme-challenge.app.example.com", lookup: cf.txt}
+	if err := txt.SetTXT(ctx, "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := txt.ClearTXT(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cf.records["owner"]; !ok || cf.left() != 1 {
+		t.Fatalf("records: %v", cf.records)
 	}
 }
 

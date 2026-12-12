@@ -41,8 +41,9 @@ func domainsAnswer(ctx echo.Context, err error) error {
 	return GetDomains(ctx)
 }
 
-// PostDomain points a domain at an installed app: {host, app, port, challenge, local_only, dashboard}; port "" is
-// the app's web port, challenge "" or "http" is port 80, "dns" a TXT record through the saved Cloudflare token.
+// PostDomain points a domain at an installed app: {host, app, port, challenge, wildcard, local_only, dashboard}; port
+// "" is the app's web port, challenge "" or "http" is port 80, "dns" a TXT record through the saved Cloudflare token.
+// wildcard true serves it by one certificate for every name under its parent, checked through Cloudflare.
 // local_only left out is on for "dns", off for port 80; dashboard true makes it the dashboard's own name, no app.
 //
 // @Summary domains: add a domain
@@ -58,6 +59,7 @@ func PostDomain(ctx echo.Context) error {
 		App       string `json:"app"`
 		Port      string `json:"port"`
 		Challenge string `json:"challenge"`
+		Wildcard  bool   `json:"wildcard"`
 		LocalOnly *bool  `json:"local_only"`
 		Dashboard bool   `json:"dashboard"`
 	}
@@ -66,8 +68,25 @@ func PostDomain(ctx echo.Context) error {
 	}
 	c, cancel := detached(ctx)
 	defer cancel()
-	return domainsAnswer(ctx, Domains.Add(c, body.Host, body.App, body.Port, body.Challenge, callerLocal(ctx), ctx.Request().Host,
-		share.DomainSwitches{LocalOnly: body.LocalOnly, Dashboard: body.Dashboard}))
+	sw := share.DomainSwitches{LocalOnly: body.LocalOnly, Dashboard: body.Dashboard}
+	if body.Wildcard {
+		return domainsAnswer(ctx, Domains.AddUnderWildcard(c, body.Host, body.App, body.Port, callerLocal(ctx), ctx.Request().Host, sw))
+	}
+	return domainsAnswer(ctx, Domains.Add(c, body.Host, body.App, body.Port, body.Challenge, callerLocal(ctx), ctx.Request().Host, sw))
+}
+
+// DeleteDomainWildcard forgets the certificate of *.<parent>; refused while a domain is served by it.
+//
+// @Summary domains: remove a wildcard certificate
+// @Produce application/json
+// @Tags domains
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Router /domains/wildcards/{parent} [delete]
+func DeleteDomainWildcard(ctx echo.Context) error {
+	c, cancel := detached(ctx)
+	defer cancel()
+	return domainsAnswer(ctx, Domains.RemoveWildcard(c, ctx.Param("parent")))
 }
 
 // PutDomainAccess has a domain answer local and VPN callers only, or everyone: {local_only}. Making the dashboard's
@@ -253,15 +272,16 @@ func domainFail(ctx echo.Context, err error) error {
 	switch {
 	case errors.Is(err, share.ErrBadDomain), errors.Is(err, share.ErrPortNotPublished), errors.Is(err, share.ErrNoPort),
 		errors.Is(err, share.ErrTooManyDomains), errors.As(err, &said), errors.Is(err, share.ErrBadChallenge),
-		errors.Is(err, share.ErrNoDNSToken), errors.As(err, &cf), errors.Is(err, share.ErrDashboardNoApp):
+		errors.Is(err, share.ErrNoDNSToken), errors.As(err, &cf), errors.Is(err, share.ErrBadWildcard), errors.Is(err, share.ErrDashboardNoApp),
+		errors.Is(err, share.ErrDashboardWildcard):
 		status = http.StatusBadRequest
-	case errors.Is(err, share.ErrNoDomain), errors.Is(err, share.ErrUnknownApp):
+	case errors.Is(err, share.ErrNoDomain), errors.Is(err, share.ErrUnknownApp), errors.Is(err, share.ErrNoWildcard):
 		status = http.StatusNotFound
 	case errors.Is(err, share.ErrDomainExists), errors.Is(err, share.ErrDomainShared), errors.Is(err, share.ErrDomainDashboard),
-		errors.Is(err, share.ErrNameWasDashboard), errors.Is(err, share.ErrNameWasApp),
-		errors.Is(err, share.ErrNotLocal), errors.Is(err, share.ErrDNSInUse), errors.Is(err, share.ErrDashboardHasName):
+		errors.Is(err, share.ErrNameWasDashboard), errors.Is(err, share.ErrNameWasApp), errors.Is(err, share.ErrDashboardHasName),
+		errors.Is(err, share.ErrNotLocal), errors.Is(err, share.ErrDNSInUse), errors.Is(err, share.ErrWildcardInUse), errors.Is(err, share.ErrWildcardByDNS):
 		status = http.StatusConflict
-	case errors.Is(err, share.ErrGatewayNoDomains), errors.Is(err, share.ErrGatewayNoSwitches):
+	case errors.Is(err, share.ErrGatewayNoDomains), errors.Is(err, share.ErrGatewayNoWildcard), errors.Is(err, share.ErrGatewayNoSwitches):
 		status = http.StatusServiceUnavailable
 	}
 	return fail(ctx, status, err)

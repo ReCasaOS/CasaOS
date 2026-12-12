@@ -201,8 +201,10 @@ type cfRecord struct {
 // cfMark is the comment of the records the box makes: only those are deleted when an attempt finds them left.
 const cfMark = "ReCasaOS: Let's Encrypt DNS-01, deleted after use"
 
-// addTXT makes the TXT record name = value in zone and answers its id. A record left by an attempt that did not
-// get to delete it, with the same value, is taken as this one: the CA reuses a pending authorization, and its value.
+// addTXT makes the TXT record name = value in zone and answers its id, to delete after use. A record left by an
+// attempt that did not get to delete it, with the same value, is taken as this one: the CA reuses a pending
+// authorization, and its value. An identical record of the owner's (no mark) serves as well, but is not the box's
+// to delete: its id is "".
 func (c *Cloudflare) addTXT(ctx context.Context, zone cfZone, name, value string) (string, error) {
 	var made cfRecord
 	err := c.call(ctx, http.MethodPost, "/zones/"+url.PathEscape(zone.ID)+"/dns_records",
@@ -219,6 +221,9 @@ func (c *Cloudflare) addTXT(ctx context.Context, zone cfZone, name, value string
 		if c.call(ctx, http.MethodGet, "/zones/"+url.PathEscape(zone.ID)+"/dns_records?type=TXT&name="+url.QueryEscape(name), nil, &found) == nil {
 			for _, r := range found {
 				if strings.Trim(r.Content, `"`) == value {
+					if r.Comment != cfMark {
+						return "", nil
+					}
 					return r.ID, nil
 				}
 			}
@@ -275,7 +280,9 @@ func (t *cloudflareTXT) SetTXT(ctx context.Context, value string) error {
 	if err != nil {
 		return err
 	}
-	t.ids = append(t.ids, id)
+	if id != "" {
+		t.ids = append(t.ids, id)
+	}
 	lookup := t.lookup
 	if lookup == nil {
 		lookup = lookupTXTAt

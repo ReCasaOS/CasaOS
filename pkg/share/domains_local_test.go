@@ -354,3 +354,43 @@ func TestAnOlderGatewayNeverServesALocalOnlyDomainToEveryone(t *testing.T) {
 	}
 	noAppBehindASwitch()
 }
+
+func TestANameUnderAWildcardKeepsLot3sRules(t *testing.T) {
+	ctx := context.Background()
+	f, _ := wildcardFixture(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// checked by DNS, as its wildcard is: local-only by default, its app where an older Gateway does not look
+	must(f.d.AddUnderWildcard(ctx, "jellyfin.home.example.com", "jellyfin", "", true, ""))
+	got := f.gw.last(t).Domains[0]
+	if got != (GatewayDomain{Host: "jellyfin.home.example.com", Cert: CertWildcard, Wildcard: "home.example.com", LocalOnly: true, LocalTarget: "http://127.0.0.1:8096"}) {
+		t.Fatalf("pushed %+v", got)
+	}
+	no := false
+	must(f.d.AddUnderWildcard(ctx, "nextcloud.home.example.com", "nextcloud", "", true, "", DomainSwitches{LocalOnly: &no}))
+	if got := f.gw.last(t).Domains[1]; got.LocalOnly || got.Target == "" || got.Wildcard != "home.example.com" {
+		t.Fatalf("pushed %+v", got)
+	}
+
+	// the dashboard's own name takes a certificate of its own
+	if err := f.d.AddUnderWildcard(ctx, "box.home.example.com", "", "", true, "", DomainSwitches{Dashboard: true}); !errors.Is(err, ErrDashboardWildcard) {
+		t.Fatalf("the dashboard's name under a wildcard: %v", err)
+	}
+	must(f.d.Add(ctx, "box.home.example.com", "", "", ChallengeDNS, true, "", DomainSwitches{Dashboard: true}))
+
+	// a name never moves between the dashboard and an app, under a wildcard too
+	must(f.d.Remove(ctx, "box.home.example.com"))
+	if err := f.d.AddUnderWildcard(ctx, "box.home.example.com", "jellyfin", "", true, ""); !errors.Is(err, ErrNameWasDashboard) {
+		t.Fatalf("an app under a wildcard on a former dashboard name: %v", err)
+	}
+	must(f.d.Remove(ctx, "nextcloud.home.example.com"))
+	if err := f.d.Add(ctx, "nextcloud.home.example.com", "", "", ChallengeDNS, true, "", DomainSwitches{Dashboard: true}); !errors.Is(err, ErrNameWasApp) {
+		t.Fatalf("the dashboard on a former app name under a wildcard: %v", err)
+	}
+	must(f.d.AddUnderWildcard(ctx, "nextcloud.home.example.com", "nextcloud", "", true, ""))
+}
