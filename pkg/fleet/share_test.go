@@ -59,7 +59,7 @@ func TestHelloCarriesBoxKeyAndNodeID(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := helloOf(t, f, MemberState{Relay: testRelay})
-	if h.T != "hello" || h.BoxKey != b64(key.Public().(ed25519.PublicKey)) || h.NodeID != "17" {
+	if h.T != "hello" || h.BoxKey != b64(key.Public().(ed25519.PublicKey)) || h.NodeID != "17" || h.NodeAddr != n.after.Addr {
 		t.Fatalf("hello %+v", h)
 	}
 	if h := helloOf(t, f, MemberState{}); h.BoxKey != "" || h.NodeID != "" {
@@ -334,4 +334,56 @@ func TestJoinOverAMemberCallsTheLeavingHookFirst(t *testing.T) {
 	if p.count() != 2 || !slices.Contains(p.seen[1], "fleet f-bbb") || !slices.Contains(p.seen[1], "share "+testRelay) {
 		t.Fatalf("no relay: hook %d times, saw %v", p.count(), p.seen)
 	}
+}
+
+// A box that renamed its node (its own `tailscale up --hostname`) is removed at the relay by the
+// address its hello gave, which the relay lists it by; the name it joined with is still tried
+// (a box of an older core sends no address), and a node that is another box's is left alone.
+func TestRemoveBoxRemovesARenamedNodeByItsAddress(t *testing.T) {
+	f, srv, r, _ := relayMasterWithTunnel(t)
+	id := helloBox(t, f, srv, frame{NodeAddr: "100.64.0.9"})
+	waitFor(t, "the address kept", func() bool { return boxByID(t, f, id).NodeAddr == "100.64.0.9" })
+	other := helloBox(t, f, srv, frame{NodeAddr: "100.64.0.10"})
+	r.set(func(r *fakeRelay) {
+		r.nodes = []map[string]any{
+			{"hostname": "my-laptop", "ip": "100.64.0.9", "online": true},
+			{"hostname": "b-" + other, "ip": "100.64.0.10", "online": true},
+		}
+	})
+	if err := f.RemoveBox(id); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(r.removedNames(), ","), "b-"+id+",my-laptop"; got != want {
+		t.Fatalf("removed %q, want %q", got, want)
+	}
+	// the address now lists a node that is another box's: only the box's own name is removed
+	r.set(func(r *fakeRelay) {
+		r.removed = nil
+		r.nodes = []map[string]any{{"hostname": "b-" + other, "ip": "100.64.0.9", "online": true}}
+	})
+	third := helloBox(t, f, srv, frame{NodeAddr: "100.64.0.9"})
+	if err := f.RemoveBox(third); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(r.removedNames(), ","), "b-"+third; got != want {
+		t.Fatalf("removed %q, want %q", got, want)
+	}
+}
+
+func boxByID(t *testing.T, f *Fleet, id string) Box {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st, _ := f.master()
+	i := indexOf(st.Boxes, id)
+	if i < 0 {
+		t.Fatalf("no box %s", id)
+	}
+	return st.Boxes[i]
+}
+
+func (r *fakeRelay) removedNames() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.removed...)
 }

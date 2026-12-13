@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -183,11 +184,11 @@ func (f *Fleet) moveMaster(rs RelayState, addr, port string) error {
 // removeNode takes a removed box off the relay's private network, best-effort
 // and logged; st is master.json without the box. The box joined as nodeName
 // makes it, "b-<box id>"; this box's own name there (netHostname of its
-// hostname) is never removed for it. The caller holds relayMu, not mu.
-//
-// shortcut: by name only; a box that runs its own `tailscale up --hostname`
-// can rename itself out of reach and stays on the network until the fleet is
-// deleted. Removing by the node's address at the relay is future work.
+// hostname) is never removed for it. A box that renamed its node (its own
+// `tailscale up --hostname`) is found by the address its last hello gave, which
+// the relay lists nodes by, and removed under the name it has now, unless that
+// is another box's. A box that never said its address (an older core) is
+// removed by its joined name only. The caller holds relayMu, not mu.
 func (f *Fleet) removeNode(st MasterState, box Box) {
 	if st.Relay == "" || box.Self || !validBoxID(box.ID) {
 		return
@@ -200,9 +201,40 @@ func (f *Fleet) removeNode(st MasterState, box Box) {
 	if !ok {
 		return
 	}
-	if err := f.RelayAPI.RemoveNode(context.Background(), rs.Relay, rs.FleetID, rs.Secret, name); err != nil {
-		f.Log("fleet: cannot remove the box from the relay's private network; it stays there until the fleet is deleted", err)
+	names := []string{name}
+	if box.NodeAddr != "" {
+		if nodes, err := f.RelayAPI.FleetNodes(context.Background(), rs.Relay, rs.FleetID, rs.Secret); err == nil {
+			for _, n := range nodes {
+				if n.IP == box.NodeAddr && n.Hostname != name && !isBoxNode(st, n.Hostname) {
+					names = append(names, n.Hostname)
+				}
+			}
+		}
 	}
+	for _, n := range names {
+		if err := f.RelayAPI.RemoveNode(context.Background(), rs.Relay, rs.FleetID, rs.Secret, n); err != nil {
+			f.Log("fleet: cannot remove the box from the relay's private network; it stays there until the fleet is deleted", err)
+			return
+		}
+	}
+}
+
+// isBoxNode: hostname is the node name of a box that is still in st.
+func isBoxNode(st MasterState, hostname string) bool {
+	for _, b := range st.Boxes {
+		if !b.Self && hostname == nodeName(b.ID, "") {
+			return true
+		}
+	}
+	return false
+}
+
+// validNodeAddr keeps a hello's node address only when it is an IP address.
+func validNodeAddr(s string) string {
+	if a, err := netip.ParseAddr(s); err == nil {
+		return a.String()
+	}
+	return ""
 }
 
 // ChangeRelay moves a master running over a relay to relayURL (DefaultRelayURL
