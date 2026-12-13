@@ -180,6 +180,7 @@ func (f *Fleet) alertBackups(b *BoxBackups) {
 	f.backupMu.Unlock()
 	for _, c := range calls {
 		f.BackupProblem(c.key, c.sentence, c.problem)
+		f.noteBackup(c.key, c.sentence, c.problem)
 	}
 }
 
