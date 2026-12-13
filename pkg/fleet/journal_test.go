@@ -312,7 +312,7 @@ func TestJournalOfflineAndBack(t *testing.T) {
 	f.checkOffline()
 	at(50 * time.Minute)
 	fakeMember(t, srv, code, okJSON)
-	waitFor(t, "back", online(f, code.BoxID))
+	waitFor(t, "back in the journal", func() bool { got, _ := readJournal(t, f); return len(got) == 4 }) // noted after attach lets go of f.mu
 	got, _ := readJournal(t, f)
 	if kinds(got) != "master_on,box_added,box_offline,box_online" {
 		t.Fatalf("kinds = %s", kinds(got))
@@ -357,5 +357,67 @@ func TestJournalBackupTransitionsOnly(t *testing.T) {
 	}
 	if got[0].Box != ids[0] || got[0].Name != "Maison" || !strings.HasPrefix(got[0].Text, "Backup of jarvis on Maison") || got[0].Key == "" || strings.Contains(got[0].Text, "token") {
 		t.Fatalf("problem = %+v", got[0])
+	}
+}
+
+// A problem open when the master stopped, and over when it came back, must not hide the next one.
+func TestJournalBackupProblemAfterARestart(t *testing.T) {
+	f, ids, boxes, _ := backupMaster(t, "Maison")
+	boxes[ids[0]].set(oneCouple("token=abc", false, ""))
+	f.passBackups(context.Background())
+	f.jr, f.backupProblems = journal{}, nil // a restart
+	boxes[ids[0]].set(oneCouple("", false, ""))
+	f.passBackups(context.Background())
+	boxes[ids[0]].set(oneCouple("token=abc", false, ""))
+	f.passBackups(context.Background())
+	got, _ := readJournal(t, f)
+	if kinds(got[2:]) != "backup_problem,backup_problem" {
+		t.Fatalf("kinds = %s", kinds(got))
+	}
+}
+
+// A new code closes a live box's tunnel: its absence is counted from then, not from its last attach.
+func TestJournalRotatedLiveBoxIsAwayFromTheRotation(t *testing.T) {
+	f, srv := newMaster(t)
+	start := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+	now := start
+	var nowMu sync.Mutex
+	f.Now = func() time.Time { nowMu.Lock(); defer nowMu.Unlock(); return now }
+	at := func(d time.Duration) { nowMu.Lock(); now = start.Add(d); nowMu.Unlock() }
+	code := addBox(t, f, "Maison")
+	f.checkOffline()
+	fakeMember(t, srv, code, okJSON)
+	waitFor(t, "online", online(f, code.BoxID))
+	at(5 * 24 * time.Hour)
+	fresh, err := f.RotateCode(code.BoxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at(5*24*time.Hour + 11*time.Minute)
+	f.checkOffline()
+	at(5*24*time.Hour + 30*time.Minute)
+	fakeMember(t, srv, fresh, okJSON)
+	waitFor(t, "back in the journal", func() bool { got, _ := readJournal(t, f); return len(got) == 5 })
+	got, _ := readJournal(t, f)
+	if kinds(got) != "master_on,box_added,box_code,box_offline,box_online" || !got[4].Since.Equal(start.Add(5*24*time.Hour)) {
+		t.Fatalf("entries = %+v", got)
+	}
+}
+
+// The caller went away after the request reached the box: sent, its answer not seen.
+func TestJournalCancelledAction(t *testing.T) {
+	f, srv := newMaster(t)
+	code := addBox(t, f, "Maison")
+	got := make(chan struct{}, 1)
+	fakeMember(t, srv, code, func(frame) frame { got <- struct{}{}; select {} })
+	waitFor(t, "online", online(f, code.BoxID))
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { <-got; cancel() }()
+	if _, err := f.Relay(ctx, code.BoxID, "POST", "/v1/sys/update", "", "", nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("relay = %v", err)
+	}
+	lines, _ := readJournal(t, f)
+	if last := lines[len(lines)-1]; last.Kind != KindAction || last.Result != "cancelled" || last.Status != 0 {
+		t.Fatalf("last = %+v", last)
 	}
 }

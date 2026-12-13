@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -59,7 +60,7 @@ type JournalEntry struct {
 	Route  string `json:"route,omitempty"`
 	Target string `json:"target,omitempty"`
 	Status int    `json:"status,omitempty"` // what the box answered
-	Result string `json:"result,omitempty"` // or why it did not: offline, busy, timeout, failed
+	Result string `json:"result,omitempty"` // or why it did not: offline, busy, timeout, cancelled (sent, the caller left), failed
 	Key    string `json:"key,omitempty"`
 	Text   string `json:"text,omitempty"`
 }
@@ -97,7 +98,7 @@ func (f *Fleet) note(e JournalEntry) {
 		return
 	}
 	e.ID, e.At = j.lastID+1, now
-	e.Name, e.Old, e.Target, e.Text = cut(e.Name), cut(e.Old), cut(e.Target), cutText(e.Text)
+	e.Name, e.Old, e.Target, e.Key, e.Text = cut(e.Name), cut(e.Old), cut(e.Target), cutText(e.Key), cutText(e.Text)
 	line, err := json.Marshal(e)
 	if err == nil {
 		err = appendLine(path, append(line, '\n'))
@@ -149,7 +150,12 @@ func (j *journal) follow(e *JournalEntry) bool {
 func (f *Fleet) trimJournal(now time.Time, full bool) {
 	j := &f.jr
 	j.loaded, j.trimmed = true, now
-	j.away, j.problems = map[string]time.Time{}, map[string]bool{}
+	j.away = map[string]time.Time{}
+	if j.problems == nil {
+		// in memory only, like the poller's own: a problem still there after a restart is said once more,
+		// and one that ended meanwhile is never left open in the journal (nothing would resolve it)
+		j.problems = map[string]bool{}
+	}
 	entries, lines, dirty, err := readJournalFile(f.journalPath(), now)
 	if err != nil {
 		if !j.failing {
@@ -175,7 +181,9 @@ func (f *Fleet) trimJournal(now time.Time, full bool) {
 		}
 	}
 	for i := range entries {
-		j.follow(&entries[i])
+		if entries[i].Kind != KindBackupProblem && entries[i].Kind != KindBackupResolved {
+			j.follow(&entries[i])
+		}
 		j.lastID = max(j.lastID, entries[i].ID)
 	}
 }
@@ -284,6 +292,8 @@ func (f *Fleet) noteAction(boxID, method, path string, res Response, err error) 
 		e.Status, e.Result = 0, "busy"
 	case errors.Is(err, ErrTimeout):
 		e.Status, e.Result = 0, "timeout"
+	case errors.Is(err, context.Canceled):
+		e.Status, e.Result = 0, "cancelled"
 	default:
 		e.Status, e.Result = 0, "failed"
 	}

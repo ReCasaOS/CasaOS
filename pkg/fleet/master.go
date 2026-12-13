@@ -763,6 +763,9 @@ func (f *Fleet) RotateCode(id string) (Code, error) {
 		return Code{}, ErrNoBox
 	}
 	st.Boxes[i].KeyHash, st.Boxes[i].NeedsRecode = hash, false
+	if f.tunnels[id] != nil { // its tunnel is closed below, where detach no longer stamps it
+		st.Boxes[i].LastSeen = f.Now()
+	}
 	box := st.Boxes[i]
 	code, err := f.code(st, box, key, join)
 	if err == nil {
