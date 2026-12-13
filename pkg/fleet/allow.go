@@ -50,6 +50,9 @@ var allowed = []struct {
 	{"GET", "/v2/virt_management/vms", false},
 	{"POST", "/v1/sys/update", false},
 	{"POST", "/v1/sys/packages/update", false},
+	// the box's own power routes (what its dashboard calls): exactly these two states, no {id}
+	{"PUT", "/v1/sys/state/restart", false},
+	{"PUT", "/v1/sys/state/off", false},
 	{"PUT", "/v2/app_management/compose/{id}/status", false},
 	{"PATCH", "/v2/app_management/compose/{id}", false},
 	{"POST", "/v2/app_management/compose/updates", false},
