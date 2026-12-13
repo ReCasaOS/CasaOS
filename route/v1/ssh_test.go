@@ -231,9 +231,6 @@ func TestWsSshFirstMessageLogin(t *testing.T) {
 }
 
 func TestWsSshPingsAnIdleShell(t *testing.T) {
-	every := wsPingEvery
-	wsPingEvery = 20 * time.Millisecond
-	t.Cleanup(func() { wsPingEvery = every })
 	box := newTestBox(t)
 	c, _, err := websocket.DefaultDialer.Dial(wsServer(t)+"?username=pwuser&port="+box.port+"&password=pw", nil)
 	if err != nil {
