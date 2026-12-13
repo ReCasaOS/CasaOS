@@ -221,7 +221,9 @@ func (f *Fleet) attach(t *tunnel, hello frame) bool {
 	f.tunnels[t.boxID] = t
 	st.Boxes[i].LastSeen, st.Boxes[i].Hostname, st.Boxes[i].Version = f.Now(), cut(hello.Hostname), cut(hello.Version)
 	st.Boxes[i].WebScheme, st.Boxes[i].WebPort = validWeb(hello.WebScheme, hello.WebPort)
-	st.Boxes[i].NodeAddr = validNodeAddr(hello.NodeAddr)
+	if addr := validNodeAddr(hello.NodeAddr); addrFree(st, i, addr) {
+		st.Boxes[i].NodeAddr = addr
+	}
 	err := f.saveMaster(st)
 	f.mu.Unlock()
 	if err != nil {

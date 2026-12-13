@@ -33,6 +33,9 @@ type Box struct {
 	NeedsRecode bool `json:"needs_recode,omitempty"`
 	// NodeAddr: the box's address on the relay's private network, from its last hello. The relay
 	// lists nodes by name and address, and a box may have renamed its node: the address finds it.
+	// It is what the box says, not what the master saw: the tunnel reaches the core through the
+	// gateway, which passes no address the core can rely on, so removal checks it against the
+	// master's own node and the boxes' names (removeNode).
 	NodeAddr string `json:"node_addr,omitempty"`
 }
 
