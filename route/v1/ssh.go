@@ -230,9 +230,8 @@ func pingWs(wsConn *websocket.Conn, done <-chan struct{}) {
 		case <-done:
 			return
 		case <-tick.C:
-			if wsConn.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)) != nil {
-				return
-			}
+			// a timeout behind a long write of the shell is not fatal: keep pinging until done
+			_ = wsConn.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second))
 		}
 	}
 }
