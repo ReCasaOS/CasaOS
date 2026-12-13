@@ -294,12 +294,12 @@ func (f *Fleet) Relay(ctx context.Context, boxID, method, path, query, contentTy
 		}
 		return Response{Status: status, ContentType: res.Headers["Content-Type"], Body: res.Body}, nil
 	case <-t.done:
-		return Response{}, ErrOffline
+		return Response{}, afterSend{ErrOffline}
 	case <-ctx.Done():
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return Response{}, ErrTimeout
+			return Response{}, afterSend{ErrTimeout}
 		}
-		return Response{}, ctx.Err()
+		return Response{}, afterSend{ctx.Err()}
 	}
 }
 

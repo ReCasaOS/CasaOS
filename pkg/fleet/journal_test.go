@@ -355,7 +355,7 @@ func TestJournalBackupTransitionsOnly(t *testing.T) {
 	if kinds(got) != "backup_problem,backup_resolved" {
 		t.Fatalf("kinds = %s", kinds(got))
 	}
-	if got[0].Box != ids[0] || got[0].Name != "Maison" || !strings.HasPrefix(got[0].Text, "Backup of jarvis on Maison") || got[0].Key == "" || strings.Contains(got[0].Text, "token") {
+	if got[0].Box != ids[0] || got[0].Name != "Maison" || !strings.HasPrefix(got[0].Text, "Backup of jarvis on Maison") || strings.Contains(got[0].Text, "token") {
 		t.Fatalf("problem = %+v", got[0])
 	}
 }
@@ -419,5 +419,152 @@ func TestJournalCancelledAction(t *testing.T) {
 	lines, _ := readJournal(t, f)
 	if last := lines[len(lines)-1]; last.Kind != KindAction || last.Result != "cancelled" || last.Status != 0 {
 		t.Fatalf("last = %+v", last)
+	}
+}
+
+// manyFailed is a box with n scheduled couples to GDrive, every last run failed; app(i) names the i-th.
+func manyFailed(n int, app func(int) string) map[string]Response {
+	at := "2026-11-08T10:00:10Z"
+	var runs, schedules []string
+	for i := range n {
+		a, _ := json.Marshal(app(i))
+		runs = append(runs, fmt.Sprintf(`{"app":%s,"destination":"GDrive","stamp":"s","started_at":%q,"finished_at":%q,"scheduled":true,"error":"boom"}`, a, at, at))
+		schedules = append(schedules, fmt.Sprintf(`{"app":%s,"destination":"GDrive","every":"daily","at":"10:00","keep":7,"enabled":true,"last_run":%q,"last_slot":"2026-11-08T10:00:00Z","next_slot":"2026-11-09T10:00:00Z"}`, a, at))
+	}
+	routes := oneCouple("", false, "")
+	routes[am+"/backup/runs"] = ok(`{"data":[` + strings.Join(runs, ",") + `]}`)
+	routes[am+"/backup/schedules"] = ok(`{"data":[` + strings.Join(schedules, ",") + `]}`)
+	return routes
+}
+
+// A box that answers a flood of failed backups gets a few lines and one that counts the rest, once.
+func TestJournalBackupLinesAreCappedPerPass(t *testing.T) {
+	f, ids, boxes, _ := backupMaster(t, "Maison")
+	boxes[ids[0]].set(manyFailed(500, func(i int) string { return fmt.Sprintf("app%03d", i) }))
+	f.passBackups(context.Background())
+	f.passBackups(context.Background())
+	got, _ := readJournal(t, f)
+	got = got[2:]
+	if len(got) != journalBackupsPerPass+1 {
+		t.Fatalf("%d lines: %s", len(got), kinds(got))
+	}
+	last := got[len(got)-1]
+	if last.Kind != KindBackupMore || last.Count != journalProblemsPerBox-journalBackupsPerPass || last.Box != ids[0] || last.Name != "Maison" {
+		t.Fatalf("summary = %+v", last)
+	}
+}
+
+// The names a box sends are cut short and keep plain characters only, in the alert and the journal alike.
+func TestBackupSentenceNamesAreShortAndPlain(t *testing.T) {
+	f, ids, boxes, log := backupMaster(t, "Maison")
+	long := strings.Repeat("x", 300) + "<script>\x07"
+	boxes[ids[0]].set(manyFailed(1, func(int) string { return "<b>evil</b>" + long }))
+	f.passBackups(context.Background())
+	calls := log.take()
+	if len(calls) != 1 {
+		t.Fatalf("calls = %+v", calls)
+	}
+	got, _ := readJournal(t, f)
+	text := got[len(got)-1].Text
+	for _, s := range []string{calls[0].sentence, text} {
+		if strings.ContainsAny(s, "<>\x07") || len(s) > 200 || !strings.Contains(s, "bevilbxxx") {
+			t.Fatalf("sentence = %q", s)
+		}
+	}
+	raw, _ := os.ReadFile(f.journalPath())
+	if bytes.Contains(raw, []byte("evil</b>")) || bytes.Contains(raw, []byte(`"key"`)) {
+		t.Fatalf("a raw name reached the journal: %s", raw)
+	}
+}
+
+// A line that could not be written leaves the open sets as they were: the box's return is still said.
+func TestJournalFailedWriteKeepsTheOpenSets(t *testing.T) {
+	f, now := journalFleet(t)
+	f.note(JournalEntry{Kind: KindBoxAdded, Box: "b1", Name: "One"})
+	if err := os.Chmod(f.journalPath(), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if w, err := os.OpenFile(f.journalPath(), os.O_WRONLY|os.O_APPEND, 0); err == nil {
+		w.Close()
+		t.Skip("a read-only file stays writable here (root)")
+	}
+	f.note(JournalEntry{Kind: KindBoxOffline, Box: "b1", Name: "One"}) // refused: read-only
+	if err := os.Chmod(f.journalPath(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(2 * journalRetry)
+	f.note(JournalEntry{Kind: KindBoxOffline, Box: "b1", Name: "One"})
+	got, _ := readJournal(t, f)
+	if kinds(got) != "box_added,box_offline" {
+		t.Fatalf("kinds = %s", kinds(got))
+	}
+}
+
+// A journal that cannot be read is not appended to: ids never restart from 1 over the old lines.
+func TestJournalUnreadableFileGetsNoLine(t *testing.T) {
+	f, now := journalFleet(t)
+	f.note(JournalEntry{Kind: KindBoxAdded, Box: "b1"})
+	f.note(JournalEntry{Kind: KindBoxAdded, Box: "b2"})
+	broken := errors.New("unreadable")
+	readJournalHook = func() error { return broken }
+	t.Cleanup(func() { readJournalHook = nil })
+	f.jr = journal{} // a restart, with the file unreadable
+	var logged int
+	f.Log = func(string, error) { logged++ }
+	f.note(JournalEntry{Kind: KindBoxAdded, Box: "b3"})
+	f.note(JournalEntry{Kind: KindBoxAdded, Box: "b4"}) // within the back-off: not even tried
+	readJournalHook = nil
+	*now = now.Add(2 * journalRetry)
+	f.note(JournalEntry{Kind: KindBoxAdded, Box: "b5"})
+	got, _ := readJournal(t, f)
+	if len(got) != 3 || got[2].ID != 3 || got[2].Box != "b5" || logged != 1 {
+		t.Fatalf("lines = %+v, logged %d", got, logged)
+	}
+}
+
+// The first load after a start enforces the cap too.
+func TestJournalFirstLoadEnforcesTheCap(t *testing.T) {
+	f, _ := journalFleet(t)
+	for i := range 300 {
+		f.note(JournalEntry{Kind: KindBoxAdded, Box: "b", Name: fmt.Sprintf("box number %04d", i)})
+	}
+	defer func(c int64) { journalCap = c }(journalCap)
+	journalCap = 8 << 10
+	f.jr = journal{}
+	f.note(JournalEntry{Kind: KindBoxAdded, Box: "b", Name: "last"})
+	if info, _ := os.Stat(f.journalPath()); info.Size() > journalCap {
+		t.Fatalf("journal is %d bytes, cap %d", info.Size(), journalCap)
+	}
+}
+
+// A restart or a shutdown can take the box down before its answer: once sent, it is said sent.
+func TestJournalPowerActionLostAnswerIsSent(t *testing.T) {
+	f, _ := newMaster(t)
+	code := addBox(t, f, "Maison")
+	saved := allowed
+	t.Cleanup(func() { allowed = saved })
+	allowed = append(append(allowed[:0:0], saved...), struct {
+		method, pattern string
+		slow            bool
+	}{"PUT", "/v1/sys/state/restart", false})
+	for _, c := range []struct {
+		method, path string
+		err          error
+		want         string
+	}{
+		{"PUT", "/v1/sys/state/restart", afterSend{ErrOffline}, "sent"},
+		{"PUT", "/v1/sys/state/restart", afterSend{ErrTimeout}, "sent"},
+		{"PUT", "/v1/sys/state/restart", afterSend{context.Canceled}, "sent"},
+		{"PUT", "/v1/sys/state/restart", ErrOffline, "offline"}, // never sent: the box was gone already
+		{"POST", "/v1/sys/update", afterSend{ErrOffline}, "offline"},
+	} {
+		f.noteAction(code.BoxID, c.method, c.path, Response{}, c.err)
+		got, _ := readJournal(t, f)
+		if last := got[len(got)-1]; last.Result != c.want {
+			t.Errorf("%s %v = %+v, want %s", c.path, c.err, last, c.want)
+		}
+	}
+	if !errors.Is(afterSend{ErrOffline}, ErrOffline) || (afterSend{ErrOffline}).Error() != ErrOffline.Error() {
+		t.Fatal("afterSend changes what the caller sees")
 	}
 }
