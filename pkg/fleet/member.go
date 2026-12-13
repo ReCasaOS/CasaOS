@@ -41,6 +41,7 @@ type MemberStatus struct {
 	Relay        string `json:"relay,omitempty"`
 	NetConnected bool   `json:"net_connected,omitempty"`
 	NetError     string `json:"net_error,omitempty"`
+	NetState     string `json:"net_state,omitempty"` // NetNeedsLogin when the node key expired
 }
 
 // memberState is what the loop reports, under its own mutex, and what the
@@ -57,6 +58,7 @@ type memberState struct {
 	netRelay string
 	netOK    bool
 	netErr   string
+	netState string
 }
 
 func (m *memberState) trying(now time.Time) {
@@ -353,13 +355,13 @@ const leaveCost = "If this box has a public name, that gives it back, and nobody
 
 // netStatus is what MemberStatus or MasterStatus says of the private network of
 // a box over relay, asked at most every netEvery; off is what it says when the
-// box is not on it. The caller holds f.m.netMu.
-func (f *Fleet) netStatus(relay, off string) (bool, string) {
+// box is not on it, expired when its node key expired (and the state is then
+// NetNeedsLogin). The caller holds f.m.netMu.
+func (f *Fleet) netStatus(relay, off, expired string) (ok bool, msg, state string) {
 	now := f.Now()
 	if !f.m.netAt.IsZero() && now.Sub(f.m.netAt) < netEvery && f.m.netRelay == relay {
-		return f.m.netOK, f.m.netErr
+		return f.m.netOK, f.m.netErr, f.m.netState
 	}
-	ok, msg := false, ""
 	if n, err := f.PrivateNet(); err != nil {
 		msg = err.Error()
 	} else {
@@ -369,6 +371,8 @@ func (f *Fleet) netStatus(relay, off string) (bool, string) {
 		switch {
 		case err != nil:
 			msg = "the private network cannot be read: " + err.Error()
+		case ns.NeedsLogin && !ns.Connected && sameURL(ns.LoginServer, relay):
+			msg, state = expired, NetNeedsLogin
 		case !ns.Connected:
 			msg = off
 		case !sameURL(ns.LoginServer, relay):
@@ -379,8 +383,8 @@ func (f *Fleet) netStatus(relay, off string) (bool, string) {
 			ok = true
 		}
 	}
-	f.m.netAt, f.m.netRelay, f.m.netOK, f.m.netErr = now, relay, ok, msg
-	return ok, msg
+	f.m.netAt, f.m.netRelay, f.m.netOK, f.m.netErr, f.m.netState = now, relay, ok, msg, state
+	return ok, msg, state
 }
 
 // MemberLink is the master's address and this box's id there, for a link into the master. ok is false when
@@ -407,7 +411,8 @@ func (f *Fleet) MemberStatus() (MemberStatus, bool) {
 	out := MemberStatus{MasterURL: st.MasterURL, Relay: st.Relay}
 	if st.Relay != "" {
 		f.m.netMu.Lock() // not f.m.mu: the loop reports under it, and State may be slow
-		out.NetConnected, out.NetError = f.netStatus(st.Relay, "this box is off the relay's private network: join again with a new code from the master. "+leaveCost)
+		out.NetConnected, out.NetError, out.NetState = f.netStatus(st.Relay, "this box is off the relay's private network: join again with a new code from the master. "+leaveCost,
+			"this box's login to the relay's private network has expired: join again with a new code from the master")
 		f.m.netMu.Unlock()
 	}
 	f.m.mu.Lock()

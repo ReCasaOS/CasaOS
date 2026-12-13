@@ -640,3 +640,29 @@ func TestStatusSaysTheRelayDoesNotAnswer(t *testing.T) {
 		t.Fatalf("status after the relay is back %+v", ms)
 	}
 }
+
+// A box whose node key expired says so, with a state of its own and the gesture that repairs it,
+// whatever role it plays; an ordinary stopped network keeps its own message.
+func TestStatusSaysANodeKeyExpired(t *testing.T) {
+	f, n, _ := relayMember(t)
+	now := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
+	f.Now = func() time.Time { return now }
+	if err := f.Join(relayCode().String()); err != nil {
+		t.Fatal(err)
+	}
+	n.mu.Lock()
+	n.up, n.before = false, NetState{LoginServer: testRelay, NeedsLogin: true}
+	n.mu.Unlock()
+	now = now.Add(netEvery)
+	ms, _ := f.MemberStatus()
+	if ms.NetConnected || ms.NetState != NetNeedsLogin || !strings.Contains(ms.NetError, "expired") || !strings.Contains(ms.NetError, "join again with a new code from the master") {
+		t.Fatalf("member status %+v", ms)
+	}
+	n.mu.Lock()
+	n.before = NetState{} // stopped, not expired
+	n.mu.Unlock()
+	now = now.Add(netEvery)
+	if ms, _ := f.MemberStatus(); ms.NetState != "" || strings.Contains(ms.NetError, "expired") {
+		t.Fatalf("a stopped network read as expired: %+v", ms)
+	}
+}

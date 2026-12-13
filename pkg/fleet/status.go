@@ -15,6 +15,7 @@ type RemoteStatus struct {
 	Connected bool   `json:"connected"`
 	Error     string `json:"error,omitempty"`
 	Alone     bool   `json:"alone"`
+	State     string `json:"state,omitempty"` // NetNeedsLogin when the node key expired
 }
 
 // Status says which role this box plays and its state. The role is master when
@@ -25,7 +26,7 @@ func (f *Fleet) Status() Status {
 	if st, ok := f.MasterStatus(); ok {
 		s.Role, s.Master = "master", &st
 		if st.Relay != "" {
-			s.Remote = &RemoteStatus{Relay: st.Relay, Addr: st.NetAddr, Connected: st.NetConnected, Error: st.NetError}
+			s.Remote = &RemoteStatus{Relay: st.Relay, Addr: st.NetAddr, Connected: st.NetConnected, Error: st.NetError, State: st.NetState}
 		}
 	}
 	if st, ok := f.MemberStatus(); ok {
@@ -41,7 +42,8 @@ func (f *Fleet) Status() Status {
 		if ok && remoteAlone(rs, false) {
 			r := &RemoteStatus{Relay: rs.Relay, Addr: rs.NetAddr, Alone: true}
 			f.m.netMu.Lock()
-			r.Connected, r.Error = f.netStatus(rs.Relay, "this box is not on its remote access network right now; after a restart, wait a minute. If this lasts, turn remote access off and on again (your devices will have to be added again). "+leaveCost)
+			r.Connected, r.Error, r.State = f.netStatus(rs.Relay, "this box is not on its remote access network right now; after a restart, wait a minute. If this lasts, turn remote access off and on again (your devices will have to be added again). "+leaveCost,
+				"this box's login to its remote access network has expired: turn remote access off and on again (your devices will have to be added again). "+leaveCost)
 			f.m.netMu.Unlock()
 			s.Remote = r
 		}

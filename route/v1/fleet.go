@@ -43,6 +43,7 @@ type netView struct {
 	Connected bool   `json:"connected"`
 	Addr      string `json:"addr,omitempty"`
 	Error     string `json:"error,omitempty"`
+	State     string `json:"state,omitempty"` // "needs_login": the node key expired
 }
 
 // fleetStatus is the status the fleet routes answer; the network is the box's
@@ -51,9 +52,9 @@ func fleetStatus() statusView {
 	s := statusView{Status: fleet.Default.Status(), DefaultRelay: fleet.DefaultRelayURL}
 	switch {
 	case s.Master != nil && s.Master.Relay != "":
-		s.Relay, s.Net = s.Master.Relay, &netView{Connected: s.Master.NetConnected, Addr: s.Master.NetAddr, Error: s.Master.NetError}
+		s.Relay, s.Net = s.Master.Relay, &netView{Connected: s.Master.NetConnected, Addr: s.Master.NetAddr, Error: s.Master.NetError, State: s.Master.NetState}
 	case s.Member != nil && s.Member.Relay != "":
-		s.Relay, s.Net = s.Member.Relay, &netView{Connected: s.Member.NetConnected, Error: s.Member.NetError}
+		s.Relay, s.Net = s.Member.Relay, &netView{Connected: s.Member.NetConnected, Error: s.Member.NetError, State: s.Member.NetState}
 	}
 	return s
 }
