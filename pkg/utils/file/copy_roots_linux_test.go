@@ -83,8 +83,8 @@ func TestSpliceReadsNoLink(t *testing.T) {
 	if err := os.Symlink(secret, filepath.Join(dir, "2")); err != nil {
 		t.Fatal(err)
 	}
-	if err := SpliceFiles(dir, out, 2, 1); err == nil {
-		t.Error("SpliceFiles read through a link")
+	if err := splice(dir, out, 2); err == nil {
+		t.Error("the chunks were read through a link")
 	}
 	if b, _ := os.ReadFile(out); string(b) == "onesecret" {
 		t.Error("the secret is in the uploaded file")
@@ -92,7 +92,7 @@ func TestSpliceReadsNoLink(t *testing.T) {
 
 	_ = os.Remove(filepath.Join(dir, "2"))
 	writeTestFile(t, filepath.Join(dir, "2"), "two")
-	if err := SpliceFiles(dir, out, 2, 1); err != nil {
+	if err := splice(dir, out, 2); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(out); string(b) != "onetwo" {
@@ -153,4 +153,27 @@ func TestCopyInRootsNeverLeavesItsRoots(t *testing.T) {
 	if _, err := os.Lstat(outside + "/photos"); err == nil {
 		t.Error("the copy landed outside")
 	}
+}
+
+// an assembly that fails leaves the file already at the destination whole
+func TestASpliceThatFailsLeavesTheDestinationWhole(t *testing.T) {
+	dir, out := t.TempDir(), filepath.Join(t.TempDir(), "big.iso")
+	writeTestFile(t, out, "precious")
+	writeTestFile(t, filepath.Join(dir, "1"), "one")
+	if err := splice(dir, out, 2); err == nil {
+		t.Error("a missing chunk was assembled")
+	}
+	if b, err := os.ReadFile(out); err != nil || string(b) != "precious" {
+		t.Errorf("the destination holds %q (%v), want it untouched", b, err)
+	}
+}
+
+// splice assembles the chunks in dir as the upload route does.
+func splice(dir, out string, n int) error {
+	r := ChunksReader(dir, n)
+	defer r.Close()
+	if _, err := os.Stat(out); err == nil {
+		return ReplaceFileFrom(out, r)
+	}
+	return WriteFileAtomicFrom(out, r, 0o644)
 }

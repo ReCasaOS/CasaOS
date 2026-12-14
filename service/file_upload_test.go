@@ -3,10 +3,13 @@ package service
 import (
 	"bytes"
 	"errors"
+	"math/rand"
 	"mime/multipart"
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -63,7 +66,7 @@ func TestAnUploadClosesTheFileAfterEveryChunk(t *testing.T) {
 // The .tmp of an upload that did not end is still there when the same file is sent again, shorter.
 func TestAnUploadDoesNotKeepTheTailOfAnOlderTmp(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "a.txt.tmp"), []byte("an older and longer upload"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, UploadTempName("a-5", "a.txt")), []byte("an older and longer upload"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	uploads := NewFileUploadService()
@@ -199,5 +202,104 @@ func TestAChunkOutsideItsUploadIsRefused(t *testing.T) {
 	}
 	if got, err := os.ReadFile(filepath.Join(dir, "a.txt")); err != nil || string(got) != "abcdef" {
 		t.Errorf("a.txt holds %q (%v), want abcdef", got, err)
+	}
+}
+
+// Two uploads of different files with the same name and size into one folder (two tabs, or an
+// upload stopped and sent again by a dashboard that names each upload apart):
+// each must land whole, never one file's chunks over the other's.
+func TestTwoUploadsOfTheSameNameAndSizeDoNotMix(t *testing.T) {
+	dir := t.TempDir()
+	uploads := NewFileUploadService()
+	send := func(n int64, id, content string) {
+		t.Helper()
+		if err := uploads.UploadFile(nil, dir, n, 3, 3, 2, 6, id, "a.txt", "a.txt", uploadChunk(t, content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	send(1, "first", "AAA")
+	send(1, "second", "XXX")
+	send(2, "second", "YYY")
+	if got, err := os.ReadFile(filepath.Join(dir, "a.txt")); err != nil || string(got) != "XXXYYY" {
+		t.Errorf("after the second upload a.txt holds %q (%v), want XXXYYY", got, err)
+	}
+	send(2, "first", "BBB")
+	if got, err := os.ReadFile(filepath.Join(dir, "a.txt")); err != nil || string(got) != "AAABBB" {
+		t.Errorf("after the first upload a.txt holds %q (%v), want AAABBB", got, err)
+	}
+}
+
+// The file an upload is written to first is the upload's own: a file of the user's that
+// happens to bear the uploaded file's name plus .tmp is left alone.
+func TestAnUploadLeavesAFileNamedLikeItsTemporaryFileAlone(t *testing.T) {
+	dir := t.TempDir()
+	mine := filepath.Join(dir, "a.txt.tmp")
+	if err := os.WriteFile(mine, []byte("mine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	uploads := NewFileUploadService()
+
+	for n, content := range []string{"abc", "def"} {
+		if err := uploads.UploadFile(nil, dir, int64(n+1), 3, 3, 2, 6, "a-6", "a.txt", "a.txt", uploadChunk(t, content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if got, err := os.ReadFile(mine); err != nil || string(got) != "mine" {
+		t.Errorf("a.txt.tmp holds %q (%v), want it untouched", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "a.txt")); err != nil || string(got) != "abcdef" {
+		t.Errorf("a.txt holds %q (%v), want abcdef", got, err)
+	}
+}
+
+// Chunks sent out of order and at once, as the dashboard sends three at a time: the file takes
+// its name only once every chunk is written.
+func TestChunksSentOutOfOrderAndAtOnceMakeTheWholeFile(t *testing.T) {
+	const chunks, size = 8, 4096
+	want := make([]byte, chunks*size)
+	for i := range want {
+		want[i] = byte(i*7 + i/size) // each chunk its own bytes: one landing at another's place shows
+	}
+	for round := 0; round < 50; round++ {
+		dir := t.TempDir()
+		uploads := NewFileUploadService()
+		parts := make([]*multipart.FileHeader, chunks)
+		for n := range parts {
+			parts[n] = uploadChunk(t, string(want[n*size:(n+1)*size]))
+		}
+		var wg sync.WaitGroup
+		errs := make(chan error, chunks)
+		for _, n := range rand.Perm(chunks) {
+			wg.Add(1)
+			go func(n int) {
+				defer wg.Done()
+				errs <- uploads.UploadFile(nil, dir, int64(n+1), size, size, chunks, int64(len(want)), "big", "big.bin", "big.bin", parts[n])
+			}(n)
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got, err := os.ReadFile(filepath.Join(dir, "big.bin")); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("round %d: big.bin is %d bytes (%v), not the file sent", round, len(got), err)
+		}
+	}
+}
+
+// The temporary file's name fits in a name of 255 bytes, whatever the uploaded file's.
+func TestTheTemporaryNameOfALongFileNameFits(t *testing.T) {
+	long := strings.Repeat("a", 250)
+	for _, name := range []string{"a.txt", long} {
+		if got := UploadTempName("id", name); len(got) > 255 {
+			t.Errorf("%d bytes for a name of %d", len(got), len(name))
+		}
+	}
+	if UploadTempName("one", "a.txt") == UploadTempName("two", "a.txt") {
+		t.Error("two uploads of a.txt share their temporary file")
 	}
 }

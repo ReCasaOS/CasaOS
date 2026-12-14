@@ -1,6 +1,8 @@
 package service
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +32,25 @@ const maxChunks = 1 << 24
 // uploadKey names an upload in progress. The dashboard's identifier is the file's size and name,
 // so the same file sent to two folders carries it twice: the file it lands in tells them apart.
 type uploadKey struct{ identifier, target string }
+
+// UploadTempName is the name of the file an upload is written to, beside the file name it then
+// takes: one per upload (its identifier) and file, so two uploads of the same name never write
+// one file. It shows the file's name, so an upload that was left can be told and deleted,
+// unless that would pass the 255 bytes a name may have.
+func UploadTempName(identifier, name string) string {
+	sum := sha256.Sum256([]byte(identifier + "\x00" + name))
+	suffix := "." + hex.EncodeToString(sum[:12]) + ".tmp"
+	if len(name)+len(suffix) > 255 {
+		name = "upload"
+	}
+	return name + suffix
+}
+
+// uploadTemp is the path of the file the upload of relativePath below base is written to.
+func uploadTemp(base, relativePath, identifier string) string {
+	target := filepath.Join(base, relativePath)
+	return filepath.Join(filepath.Dir(target), UploadTempName(identifier, filepath.Base(target)))
+}
 
 type FileUploadService struct {
 	uploadStatus sync.Map
@@ -146,7 +167,8 @@ func (s *FileUploadService) upload(
 		}
 	}
 
-	file, err := fsys.OpenFile(filepath.Join(base, relativePath)+".tmp", os.O_WRONLY|os.O_CREATE, 0644)
+	temp := uploadTemp(base, relativePath, identifier)
+	file, err := fsys.OpenFile(temp, os.O_WRONLY|os.O_CREATE, 0644)
 	if err != nil {
 		s.lock.Unlock()
 		return err
@@ -170,7 +192,6 @@ func (s *FileUploadService) upload(
 	} else {
 		fileInfo = fileInfoTemp.(*FileInfo)
 	}
-
 	s.lock.Unlock()
 
 	_, err = file.Seek((chunkNumber-1)*chunkSize, io.SeekStart)
@@ -207,11 +228,15 @@ func (s *FileUploadService) upload(
 		s.uploadStatus.Delete(key)
 
 		// the answer to the last chunk is the answer to the upload: it says when the file is not there
+		if err := file.Sync(); err != nil { // on disk before it takes the name: a power cut leaves no empty file there
+			logger.Error("sync file error: ", zap.Error(err))
+			return err
+		}
 		if err := file.Close(); err != nil {
 			logger.Error("close file error: ", zap.Error(err))
 			return err
 		}
-		if err := fsys.Rename(filepath.Join(base, relativePath)+".tmp", filepath.Join(base, relativePath)); err != nil {
+		if err := fsys.Rename(temp, filepath.Join(base, relativePath)); err != nil {
 			logger.Error("rename file error: ", zap.Error(err))
 			return err
 		}

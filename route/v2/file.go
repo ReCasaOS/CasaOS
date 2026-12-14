@@ -3,6 +3,7 @@ package v2
 import (
 	"errors"
 	"net/http"
+	"path/filepath"
 	"strconv"
 
 	"github.com/ReCasaOS/CasaOS-Common/external"
@@ -54,7 +55,8 @@ func (c *CasaOS) PostUploadFile(ctx echo.Context) error {
 	relativePath := ctx.FormValue("relativePath")
 	// [file] ManagementRoots: the folder, the file it lands in and the `.tmp`
 	// it is written to first (pkg/fileroots)
-	target, temp := path+"/"+relativePath, path+"/"+relativePath+".tmp"
+	target := path + "/" + relativePath
+	temp := filepath.Join(filepath.Dir(target), service.UploadTempName(ctx.FormValue("identifier"), filepath.Base(target)))
 	access, err := uploadScope(ctx)
 	if err == nil {
 		err = access.Check(fileaccess.Write, &path, &target, &temp)

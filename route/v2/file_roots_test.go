@@ -16,6 +16,7 @@ import (
 	"github.com/ReCasaOS/CasaOS-Common/external"
 	"github.com/ReCasaOS/CasaOS/pkg/fileaccess"
 	"github.com/ReCasaOS/CasaOS/pkg/fileroots"
+	"github.com/ReCasaOS/CasaOS/service"
 	"github.com/labstack/echo/v4"
 )
 
@@ -32,9 +33,10 @@ func TestAV2UploadCannotLeaveItsRoot(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	tmp := service.UploadTempName(data+"/Backups"+"b.txt", "b.txt") // its identifier is path + relativePath (upload below)
 	for link, target := range map[string]string{
-		data + "/escape":            "../secret",
-		data + "/Backups/b.txt.tmp": "../../secret/b.txt", // the `.tmp` the upload writes first
+		data + "/escape":         "../secret",
+		data + "/Backups/" + tmp: "../../secret/b.txt", // the `.tmp` the upload writes first
 	} {
 		if err := os.Symlink(target, link); err != nil {
 			t.Fatal(err)
