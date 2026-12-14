@@ -202,13 +202,10 @@ func (f *Fleet) removeNode(st MasterState, box Box) {
 		return
 	}
 	names := []string{name}
-	// A declared address is a hint, not proof: it never takes this box's own node, or one named
-	// like a box of the fleet, and with this box's own address unknown nothing goes by address.
-	if own := f.ownNodeAddr(); box.NodeAddr != "" && own != "" && box.NodeAddr != own {
+	if box.NodeAddr != "" {
 		if nodes, err := f.RelayAPI.FleetNodes(context.Background(), rs.Relay, rs.FleetID, rs.Secret); err == nil {
-			me, _ := f.Hostname()
 			for _, n := range nodes {
-				if n.IP == box.NodeAddr && n.IP != own && n.Hostname != name && n.Hostname != netHostname(me) && !isBoxNode(st, n.Hostname) {
+				if n.IP == box.NodeAddr && n.Hostname != name && !isBoxNode(st, n.Hostname) {
 					names = append(names, n.Hostname)
 				}
 			}
@@ -222,46 +219,14 @@ func (f *Fleet) removeNode(st MasterState, box Box) {
 	}
 }
 
-// isBoxNode: hostname is the node name of a box that is still in st, this one included.
+// isBoxNode: hostname is the node name of a box that is still in st.
 func isBoxNode(st MasterState, hostname string) bool {
 	for _, b := range st.Boxes {
-		if hostname == nodeName(b.ID, "") {
+		if !b.Self && hostname == nodeName(b.ID, "") {
 			return true
 		}
 	}
 	return false
-}
-
-// ownNodeAddr is this box's address on its private network now; "" when it cannot be read.
-func (f *Fleet) ownNodeAddr() string {
-	n, err := f.PrivateNet()
-	if err != nil {
-		return ""
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
-	defer cancel()
-	ns, err := n.State(ctx)
-	if err != nil {
-		return ""
-	}
-	return ns.Addr
-}
-
-// addrFree: addr, from the hello of box i, is neither this master's own address nor the one
-// another box of st gave. An empty address is free (the box says nothing).
-func addrFree(st MasterState, i int, addr string) bool {
-	if addr == "" {
-		return true
-	}
-	if addr == st.NetAddr {
-		return false
-	}
-	for j, b := range st.Boxes {
-		if j != i && b.NodeAddr == addr {
-			return false
-		}
-	}
-	return true
 }
 
 // validNodeAddr keeps a hello's node address only when it is an IP address.
