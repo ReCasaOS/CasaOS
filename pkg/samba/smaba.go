@@ -23,6 +23,8 @@ import (
 )
 
 func ConnectSambaService(host, port, username, password, directory string) error {
+	// a host typed with its brackets ("[fd00::5]") worked before JoinHostPort: keep one pair
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), timeout)
 	if err != nil {
 		return err
