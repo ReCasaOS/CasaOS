@@ -23,11 +23,16 @@ import (
 )
 
 func ConnectSambaService(host, port, username, password, directory string) error {
-	conn, err := net.Dial("tcp", host+":"+port)
+	// a host typed with its brackets ("[fd00::5]") worked before JoinHostPort: keep one pair
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), timeout)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return err
+	}
 	d := &smb2.Dialer{
 		Initiator: &smb2.NTLMInitiator{
 			User:     username,
