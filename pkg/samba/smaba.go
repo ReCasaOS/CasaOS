@@ -23,11 +23,14 @@ import (
 )
 
 func ConnectSambaService(host, port, username, password, directory string) error {
-	conn, err := net.Dial("tcp", net.JoinHostPort(host, port))
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), timeout)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return err
+	}
 	d := &smb2.Dialer{
 		Initiator: &smb2.NTLMInitiator{
 			User:     username,
