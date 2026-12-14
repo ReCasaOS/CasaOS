@@ -44,7 +44,14 @@ type NetState struct {
 	// NodeID is this node's id at the coordination server (Headscale's numeric id, as a
 	// decimal string); empty when not running.
 	NodeID string
+	// NeedsLogin: tailscale asks to log in again while the box is still in its network, which is
+	// what an expired node key looks like (a login never finished does too). Not Connected.
+	NeedsLogin bool
 }
+
+// NetNeedsLogin is the net_state of a box that must log in again to its network: its node key
+// expired.
+const NetNeedsLogin = "needs_login"
 
 // Net drives the box's private network.
 type Net interface {
@@ -159,7 +166,7 @@ func (t *tailscale) State(ctx context.Context) (NetState, error) {
 	if prefs.ControlURL == "" {
 		prefs.ControlURL = defaultControlURL
 	}
-	ns := NetState{LoginServer: trimURL(prefs.ControlURL)}
+	ns := NetState{LoginServer: trimURL(prefs.ControlURL), NeedsLogin: st.BackendState == "NeedsLogin"}
 	if st.BackendState == "Running" {
 		ns.Connected, ns.Addr = true, pickAddr(append(st.Self.TailscaleIPs, st.TailscaleIPs...))
 		ns.RelayUnreachable = st.Self.Online != nil && !*st.Self.Online

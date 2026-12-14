@@ -572,3 +572,23 @@ func TestEnableMasterRelayRefusesALoopbackOnlyGateway(t *testing.T) {
 		t.Fatalf("something was done: creates %d, calls %q", r.creates, n.calls)
 	}
 }
+
+// A master whose own node key expired says so: what repairs it is changing the relay, which
+// leaves the boxes needing new codes.
+func TestMasterStatusSaysItsNodeKeyExpired(t *testing.T) {
+	f, n, r, _ := relayMaster(t)
+	now := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
+	f.Now = func() time.Time { return now }
+	n.after.LoginServer = r.URL
+	if err := f.EnableMasterRelay(context.Background(), r.URL); err != nil {
+		t.Fatal(err)
+	}
+	n.mu.Lock()
+	n.up, n.before = false, NetState{LoginServer: r.URL, NeedsLogin: true}
+	n.mu.Unlock()
+	now = now.Add(netEvery)
+	st, _ := f.MasterStatus()
+	if st.NetConnected || st.NetState != NetNeedsLogin || !strings.Contains(st.NetError, "expired") || !strings.Contains(st.NetError, "change the relay (the same one will do)") || !strings.Contains(st.NetError, "new code") {
+		t.Fatalf("%+v", st)
+	}
+}

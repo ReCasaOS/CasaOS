@@ -48,6 +48,7 @@ type MasterStatus struct {
 	// netEvery), NetError saying why not.
 	NetConnected bool   `json:"net_connected,omitempty"`
 	NetError     string `json:"net_error,omitempty"`
+	NetState     string `json:"net_state,omitempty"` // NetNeedsLogin when the node key expired
 }
 
 // BoxStatus is one box as the dashboard sees it: never its key.
@@ -812,7 +813,8 @@ func (f *Fleet) MasterStatus() (MasterStatus, bool) {
 	f.mu.Unlock()
 	if out.Relay != "" {
 		f.m.netMu.Lock() // not under mu: State may be slow
-		out.NetConnected, out.NetError = f.netStatus(out.Relay, "this box is off the relay's private network, its boxes cannot reach it: change the relay (the same one will do). "+leaveCost)
+		out.NetConnected, out.NetError, out.NetState = f.netStatus(out.Relay, "this box is off the relay's private network, its boxes cannot reach it: change the relay (the same one will do). "+leaveCost,
+			"this box's login to the relay's private network has expired, so its boxes cannot reach it: change the relay (the same one will do), then give each box a new code. "+leaveCost)
 		f.m.netMu.Unlock()
 	}
 	return out, true

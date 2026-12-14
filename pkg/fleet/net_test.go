@@ -184,9 +184,9 @@ func TestStateParsesRunningAndStopped(t *testing.T) {
 		// `tailscale logout` of an expired node while the relay was down: exit 1, yet logged out locally
 		{"stopped, logout could not reach its server", `{"BackendState":"Stopped","Self":{"Expired":true,"Online":false}}`, `{"ControlURL":"https://relay.example","LoggedOut":true,"WantRunning":false}`, nil, NetState{}, false},
 		{"needs login, key expired", `{"BackendState":"NeedsLogin","Self":{"Expired":true,"Online":true}}`, `{"ControlURL":"https://relay.example","LoggedOut":false,"WantRunning":true}`, nil,
-			NetState{LoginServer: "https://relay.example"}, false},
+			NetState{LoginServer: "https://relay.example", NeedsLogin: true}, false},
 		{"needs login, expired on the default control", `{"BackendState":"NeedsLogin"}`, `{"ControlURL":"","LoggedOut":false}`, nil,
-			NetState{LoginServer: defaultControlURL}, false},
+			NetState{LoginServer: defaultControlURL, NeedsLogin: true}, false},
 		{"needs login, prefs unreadable", `{"BackendState":"NeedsLogin"}`, "nope", nil, NetState{}, true},
 		// the control server does not answer: Running, with an address, but Self.Online false
 		{"running, relay unreachable", `{"BackendState":"Running","Self":{"Online":false,"TailscaleIPs":["100.64.0.7"]}}`, prefsFor("https://relay.example"), nil,

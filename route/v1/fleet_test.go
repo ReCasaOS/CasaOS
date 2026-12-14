@@ -441,7 +441,9 @@ type fakeNet struct {
 	other string
 	upErr error
 	login string
-	calls []string
+	// expired: the login is still there, but the node key expired (tailscale NeedsLogin)
+	expired bool
+	calls   []string
 }
 
 func (n *fakeNet) State(context.Context) (fleet.NetState, error) {
@@ -450,6 +452,8 @@ func (n *fakeNet) State(context.Context) (fleet.NetState, error) {
 	switch {
 	case n.other != "":
 		return fleet.NetState{Connected: true, Addr: "100.100.1.1", LoginServer: n.other}, nil
+	case n.login != "" && n.expired:
+		return fleet.NetState{LoginServer: n.login, NeedsLogin: true}, nil
 	case n.login != "":
 		return fleet.NetState{Connected: true, Addr: "100.64.0.7", LoginServer: n.login}, nil
 	}
@@ -686,6 +690,26 @@ func TestGetFleetMasterNetIsLive(t *testing.T) {
 	_, res := callFleet(t, GetFleet, http.MethodGet, "/v1/fleet", "", nil)
 	net, _ := res.Data.(map[string]any)["net"].(map[string]any)
 	if net["connected"] != false || net["error"] == nil || net["addr"] != "100.64.0.7" {
+		t.Fatalf("net %v", net)
+	}
+}
+
+// An expired node key reaches the dashboard: net.state and the message that names the repair.
+func TestGetFleetSaysAnExpiredNodeKey(t *testing.T) {
+	f, n, _ := relayFixture(t)
+	now := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
+	f.Now = func() time.Time { return now }
+	if code, res := callFleet(t, PutFleetMaster, http.MethodPut, "/v1/fleet/master", `{"enabled":true,"relay":"https://relay.example"}`, nil); code != http.StatusOK {
+		t.Fatalf("enable = %d %q", code, res.Message)
+	}
+	n.mu.Lock()
+	n.expired = true
+	n.mu.Unlock()
+	now = now.Add(time.Minute)
+	_, res := callFleet(t, GetFleet, http.MethodGet, "/v1/fleet", "", nil)
+	net, _ := res.Data.(map[string]any)["net"].(map[string]any)
+	msg, _ := net["error"].(string)
+	if net["connected"] != false || net["state"] != "needs_login" || !strings.Contains(msg, "expired") || !strings.Contains(msg, "change the relay") {
 		t.Fatalf("net %v", net)
 	}
 }
