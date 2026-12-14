@@ -111,7 +111,8 @@ func (f *Fleet) alertBackups(b *BoxBackups) {
 	}
 	prefix := "fleet:" + b.BoxID + ":"
 	for _, c := range b.Couples {
-		what := c.App + " on " + b.Name + " to " + c.Destination
+		app, dest := shortName(c.App), shortName(c.Destination) // the box's own names, in a sentence of ours
+		what := app + " on " + b.Name + " to " + dest
 		backup := prefix + "backup:" + c.App + ":" + c.Destination + ":"
 		switch {
 		case c.State == "failed":
@@ -132,7 +133,7 @@ func (f *Fleet) alertBackups(b *BoxBackups) {
 			case c.ResticCheck == nil:
 				carried[repo] = true
 			case !c.ResticCheck.OK:
-				where := b.Name + " at " + c.Destination
+				where := b.Name + " at " + dest
 				raise(repo, "The restic repository of "+where+" failed its check. See the Fleet page.", "Resolved: the restic repository of "+where+" no longer fails its check.")
 			}
 			continue
@@ -178,9 +179,12 @@ func (f *Fleet) alertBackups(b *BoxBackups) {
 		f.backupProblems[key] = resolution
 	}
 	f.backupMu.Unlock()
+	notes := make([]backupNote, 0, len(calls))
 	for _, c := range calls {
 		f.BackupProblem(c.key, c.sentence, c.problem)
+		notes = append(notes, backupNote(c))
 	}
+	f.noteBackups(b.BoxID, notes)
 }
 
 // forgetBackups drops a removed box's snapshot and its problems, without a

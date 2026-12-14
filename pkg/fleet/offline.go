@@ -58,6 +58,7 @@ func (f *Fleet) checkOffline() {
 		gone := !b.LastSeen.IsZero() && now.Sub(b.LastSeen) >= offlineAfter && now.Sub(f.started) >= startGrace
 		if gone && !f.offline[b.ID] {
 			f.offline[b.ID] = true
+			f.noteOffline(b, f.started)
 			events = append(events, event{b.ID, b.Name, true})
 		}
 	}
