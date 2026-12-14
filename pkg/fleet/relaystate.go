@@ -177,7 +177,11 @@ func (f *Fleet) moveMaster(rs RelayState, addr, port string) error {
 	for i := range st.Boxes {
 		st.Boxes[i].NeedsRecode = !st.Boxes[i].Self // this box's own code names its loopback gateway, not the relay
 	}
-	return f.saveMaster(st)
+	err := f.saveMaster(st)
+	if err == nil {
+		f.note(JournalEntry{Kind: KindRelayChanged, Relay: rs.Relay})
+	}
+	return err
 }
 
 // removeNode takes a removed box off the relay's private network, best-effort
