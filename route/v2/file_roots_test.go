@@ -33,10 +33,10 @@ func TestAV2UploadCannotLeaveItsRoot(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	tmp := service.UploadTempSuffix(data + "/Backups" + "b.txt") // its identifier is path + relativePath (upload below)
+	tmp := service.UploadTempName(data+"/Backups"+"b.txt", "b.txt") // its identifier is path + relativePath (upload below)
 	for link, target := range map[string]string{
-		data + "/escape":              "../secret",
-		data + "/Backups/b.txt" + tmp: "../../secret/b.txt", // the `.tmp` the upload writes first
+		data + "/escape":         "../secret",
+		data + "/Backups/" + tmp: "../../secret/b.txt", // the `.tmp` the upload writes first
 	} {
 		if err := os.Symlink(target, link); err != nil {
 			t.Fatal(err)

@@ -65,7 +65,7 @@ func TestAnUploadClosesTheFileAfterEveryChunk(t *testing.T) {
 // The .tmp of an upload that did not end is still there when the same file is sent again, shorter.
 func TestAnUploadDoesNotKeepTheTailOfAnOlderTmp(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "a.txt"+UploadTempSuffix("a-5")), []byte("an older and longer upload"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, UploadTempName("a-5", "a.txt")), []byte("an older and longer upload"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	uploads := NewFileUploadService()
@@ -259,7 +259,7 @@ func TestChunksSentOutOfOrderAndAtOnceMakeTheWholeFile(t *testing.T) {
 	const chunks, size = 8, 4096
 	want := make([]byte, chunks*size)
 	for i := range want {
-		want[i] = byte(i * 7)
+		want[i] = byte(i*7 + i/size) // each chunk its own bytes: one landing at another's place shows
 	}
 	for round := 0; round < 50; round++ {
 		dir := t.TempDir()
@@ -311,10 +311,10 @@ func TestAnAbandonedUploadIsDroppedByTheNextOneIntoItsFile(t *testing.T) {
 	if _, ok := uploads.uploadStatus.Load(uploadKey{"left", dir + "/a.txt"}); ok {
 		t.Error("the abandoned upload is still known")
 	}
-	if _, err := os.Stat(filepath.Join(dir, "a.txt"+UploadTempSuffix("left"))); err == nil {
+	if _, err := os.Stat(filepath.Join(dir, UploadTempName("left", "a.txt"))); err == nil {
 		t.Error("the abandoned upload's file is still there")
 	}
-	if _, err := os.Stat(filepath.Join(dir, "a.txt"+UploadTempSuffix("recent"))); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, UploadTempName("recent", "a.txt"))); err != nil {
 		t.Errorf("the recent upload's file is gone: %v", err)
 	}
 }

@@ -639,15 +639,6 @@ func PostFileUpload(ctx echo.Context) error {
 		if !ok {
 			return ctx.JSON(http.StatusBadRequest, model.Result{Success: common_err.INVALID_PARAMS, Message: common_err.GetMsg(common_err.INVALID_PARAMS), Data: "chunkNumber must be a number from 1 to totalChunks"})
 		}
-		chunkAssembly.Lock()
-		// a chunk folder nothing was written to for a while is an upload that was left: its chunks
-		// are not this one's
-		if info, err := os.Stat(tempDir); err == nil && time.Since(info.ModTime()) > abandonedChunks {
-			if err := file.RMDir(tempDir); err != nil {
-				logger.Error("error when trying to remove `"+tempDir+"`", zap.Error(err))
-			}
-		}
-		chunkAssembly.Unlock()
 		if !file.CheckNotExist(tempDir + chunkNumber) {
 			if err := file.RMDir(tempDir + chunkNumber); err != nil {
 				logger.Error("error when trying to remove existing `"+tempDir+chunkNumber+"`", zap.Error(err))
@@ -705,12 +696,8 @@ func writeUploaded(path string, r io.Reader) error {
 	return file.WriteFileAtomicFrom(path, r, 0o644)
 }
 
-// chunkAssembly keeps two chunks of one upload from assembling it at once, and a chunk folder
-// from being dropped as abandoned while it is checked.
+// chunkAssembly keeps two chunks of one upload from assembling it at once.
 var chunkAssembly sync.Mutex
-
-// abandonedChunks is how long a chunk folder may go unwritten before it is taken for an upload that was left.
-const abandonedChunks = 24 * time.Hour
 
 // chunksDir is an upload's chunk folder: named after the file, the client's identifier for the
 // upload when it sends one, and the chunk count.

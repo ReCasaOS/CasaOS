@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/ReCasaOS/CasaOS/pkg/utils/file"
 	"github.com/labstack/echo/v4"
@@ -87,31 +86,6 @@ func TestAChunkStillBeingWrittenIsNotAssembled(t *testing.T) {
 	}
 }
 
-// Chunks an upload left behind (stopped, the tab closed) are not stitched into another file
-// sent later under the same name and chunk count.
-func TestChunksOfAnAbandonedUploadAreNotStitchedIntoANewOne(t *testing.T) {
-	dir := t.TempDir()
-	old := chunkUpload{dir: dir, name: "a.txt", chunkSize: 3, totalSize: 6, totalChunks: 2}
-	old.post(t, 1, "OLD")
-	dayAgo := time.Now().Add(-25 * time.Hour)
-	filepath.WalkDir(filepath.Join(dir, ".temp"), func(p string, d fs.DirEntry, err error) error {
-		if err == nil {
-			os.Chtimes(p, dayAgo, dayAgo)
-		}
-		return nil
-	})
-
-	fresh := old
-	fresh.post(t, 2, "def")
-	if got, err := os.ReadFile(filepath.Join(dir, "a.txt")); err == nil {
-		t.Fatalf("a.txt was assembled with a chunk of the abandoned upload: %q", got)
-	}
-	fresh.post(t, 1, "abc")
-	if got, err := os.ReadFile(filepath.Join(dir, "a.txt")); err != nil || string(got) != "abcdef" {
-		t.Errorf("a.txt holds %q (%v), want abcdef", got, err)
-	}
-}
-
 // Two uploads a client names apart (its identifier) do not share their chunks, even at once.
 func TestTwoUploadsWithTheirOwnIdentifiersDoNotShareChunks(t *testing.T) {
 	dir := t.TempDir()
@@ -130,30 +104,30 @@ func TestTwoUploadsWithTheirOwnIdentifiersDoNotShareChunks(t *testing.T) {
 	}
 }
 
-// An assembly that fails leaves the file already at the destination whole.
+// An assembly that fails once begun (a chunk it cannot read) leaves the file already at the
+// destination whole.
 func TestAFailedAssemblyLeavesTheFileInPlace(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a file of mode 0")
+	}
 	dir := t.TempDir()
 	dest := filepath.Join(dir, "a.txt")
 	if err := os.WriteFile(dest, []byte("precious"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	u := chunkUpload{dir: dir, name: "a.txt", chunkSize: 3, totalSize: 6, totalChunks: 2}
-	u.post(t, 1, "abc")
+	u.post(t, 2, "def")
 	chunks := chunkFiles(t, dir)
 	if len(chunks) != 1 {
-		t.Fatalf("chunk files after chunk 1: %v", chunks)
+		t.Fatalf("chunk files after chunk 2: %v", chunks)
 	}
-	// a chunk the assembly cannot read (it refuses links)
-	if err := os.Remove(chunks[0]); err != nil {
-		t.Fatal(err)
-	}
-	other := filepath.Join(t.TempDir(), "other")
-	os.WriteFile(other, []byte("abc"), 0o644)
-	if err := os.Symlink(other, chunks[0]); err != nil {
+	if err := os.Chmod(chunks[0], 0); err != nil {
 		t.Fatal(err)
 	}
 
-	u.post(t, 2, "def")
+	if code := u.post(t, 1, "abc"); code != http.StatusInternalServerError {
+		t.Errorf("the failed assembly answered HTTP %d, want 500", code)
+	}
 
 	if got, err := os.ReadFile(dest); err != nil || string(got) != "precious" {
 		t.Errorf("a.txt holds %q (%v), want it untouched", got, err)
@@ -165,7 +139,7 @@ func TestChunksSentOutOfOrderAndAtOnceAreAssembledWhole(t *testing.T) {
 	const chunks, size = 8, 4096
 	want := make([]byte, chunks*size)
 	for i := range want {
-		want[i] = byte(i * 7)
+		want[i] = byte(i*7 + i/size) // each chunk its own bytes: one landing at another's place shows
 	}
 	for round := 0; round < 30; round++ {
 		dir := t.TempDir()

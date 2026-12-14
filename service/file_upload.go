@@ -23,6 +23,7 @@ type FileInfo struct {
 	uploaded         []bool
 	uploadedChunkNum int64
 	lastWrite        time.Time // when a chunk of it last landed
+	writing          int       // chunks of it being written now: it is not left while one is
 }
 
 // abandonedUpload is how long an upload may go without a chunk before it is taken for one that was left.
@@ -38,12 +39,18 @@ const maxChunks = 1 << 24
 // so the same file sent to two folders carries it twice: the file it lands in tells them apart.
 type uploadKey struct{ identifier, target string }
 
-// UploadTempSuffix ends the name of the file an upload is written to before it takes the
-// uploaded file's name: one per identifier, so two uploads of the same name never write one
-// file, and a file of the user's named like the uploaded one plus .tmp is never taken for it.
-func UploadTempSuffix(identifier string) string {
-	sum := sha256.Sum256([]byte(identifier))
-	return "." + hex.EncodeToString(sum[:6]) + ".tmp"
+// UploadTempName is the name of the file an upload is written to, beside the file name it then
+// takes: one per upload (its identifier) and file, so two uploads of the same name never write
+// one file, of a length that fits whatever the file's name.
+func UploadTempName(identifier, name string) string {
+	sum := sha256.Sum256([]byte(identifier + "\x00" + name))
+	return ".upload-" + hex.EncodeToString(sum[:12]) + ".tmp"
+}
+
+// uploadTemp is the path of the file the upload of relativePath below base is written to.
+func uploadTemp(base, relativePath, identifier string) string {
+	target := filepath.Join(base, relativePath)
+	return filepath.Join(filepath.Dir(target), UploadTempName(identifier, filepath.Base(target)))
 }
 
 type FileUploadService struct {
@@ -117,9 +124,9 @@ func (hostFS) OpenFile(name string, flag int, perm fs.FileMode) (*os.File, error
 func (s *FileUploadService) dropAbandoned(fsys uploadFS, base string, key uploadKey, relativePath string) {
 	s.uploadStatus.Range(func(k, v any) bool {
 		other := k.(uploadKey)
-		if other.target == key.target && time.Since(v.(*FileInfo).lastWrite) > abandonedUpload {
+		if info := v.(*FileInfo); other.target == key.target && info.writing == 0 && time.Since(info.lastWrite) > abandonedUpload {
 			s.uploadStatus.Delete(other)
-			if err := fsys.Remove(filepath.Join(base, relativePath) + UploadTempSuffix(other.identifier)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			if err := fsys.Remove(uploadTemp(base, relativePath, other.identifier)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				logger.Error("remove abandoned upload error: ", zap.Error(err))
 			}
 		}
@@ -183,7 +190,7 @@ func (s *FileUploadService) upload(
 		}
 	}
 
-	temp := filepath.Join(base, relativePath) + UploadTempSuffix(identifier)
+	temp := uploadTemp(base, relativePath, identifier)
 	file, err := fsys.OpenFile(temp, os.O_WRONLY|os.O_CREATE, 0644)
 	if err != nil {
 		s.lock.Unlock()
@@ -209,6 +216,12 @@ func (s *FileUploadService) upload(
 	} else {
 		fileInfo = fileInfoTemp.(*FileInfo)
 	}
+	fileInfo.writing++
+	defer func() {
+		s.lock.Lock()
+		fileInfo.writing--
+		s.lock.Unlock()
+	}()
 
 	s.lock.Unlock()
 
