@@ -23,7 +23,7 @@ import (
 )
 
 func ConnectSambaService(host, port, username, password, directory string) error {
-	conn, err := net.Dial("tcp", host+":"+port)
+	conn, err := net.Dial("tcp", net.JoinHostPort(host, port))
 	if err != nil {
 		return err
 	}

@@ -115,3 +115,29 @@ func splitLikeTheKernel(options string) map[string]string {
 	}
 	return got
 }
+
+// An IPv6 literal host needs its brackets to be dialled: host+":"+port made "::1:445".
+func TestConnectSambaServiceDialsAnIPv6Literal(t *testing.T) {
+	listener, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skip("no IPv6 loopback:", err)
+	}
+	defer listener.Close()
+	accepted := make(chan struct{}, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		accepted <- struct{}{}
+		conn.Close()
+	}()
+	_, port, _ := net.SplitHostPort(listener.Addr().String())
+	// The SMB handshake fails on the closed connection; only the dial matters here.
+	_ = ConnectSambaService("::1", port, "u", "p", "d")
+	select {
+	case <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the IPv6 listener never saw a connection")
+	}
+}
