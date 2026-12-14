@@ -31,9 +31,6 @@ type Box struct {
 	// NeedsRecode: the master changed relay since this box's code was made, so the box
 	// still looks for it on the old relay's network; cleared by RotateCode.
 	NeedsRecode bool `json:"needs_recode,omitempty"`
-	// NodeAddr: the box's address on the relay's private network, from its last hello. The relay
-	// lists nodes by name and address, and a box may have renamed its node: the address finds it.
-	NodeAddr string `json:"node_addr,omitempty"`
 }
 
 // MasterState is master.json. Over a relay, it names the relay and the fleet

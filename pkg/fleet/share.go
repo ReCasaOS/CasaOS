@@ -61,29 +61,28 @@ func (f *Fleet) RegisterOwnBoxKey(ctx context.Context) error {
 	return f.RelayAPI.SetBoxKey(ctx, rs.Relay, rs.FleetID, rs.Secret, ns.NodeID, key.Public().(ed25519.PublicKey))
 }
 
-// helloShare is what a member over a relay adds to its hello: its public key, node id and node
-// address. Empty for a member of an advanced master, or when the key or id is unknown (the master
-// then skips linking).
-func (f *Fleet) helloShare(ctx context.Context, st MemberState) (boxKey, nodeID, nodeAddr string) {
+// helloShare is what a member over a relay adds to its hello: its public key and node id. Empty
+// for a member of an advanced master, or when either is unknown (the master then skips linking).
+func (f *Fleet) helloShare(ctx context.Context, st MemberState) (boxKey, nodeID string) {
 	if st.Relay == "" {
-		return "", "", ""
+		return "", ""
 	}
 	key, err := f.BoxKey()
 	if err != nil {
 		f.Log("fleet: cannot read the box key, it will not be linked at the relay", err)
-		return "", "", ""
+		return "", ""
 	}
 	n, err := f.PrivateNet()
 	if err != nil {
-		return "", "", ""
+		return "", ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, relayTimeout)
 	defer cancel()
 	ns, err := n.State(ctx)
 	if err != nil {
-		return "", "", ""
+		return "", ""
 	}
-	return base64.RawURLEncoding.EncodeToString(key.Public().(ed25519.PublicKey)), ns.NodeID, ns.Addr
+	return base64.RawURLEncoding.EncodeToString(key.Public().(ed25519.PublicKey)), ns.NodeID
 }
 
 // linkBoxKey runs when a member's hello brings its key: it links it to the member's node at the
