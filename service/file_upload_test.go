@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -290,31 +291,15 @@ func TestChunksSentOutOfOrderAndAtOnceMakeTheWholeFile(t *testing.T) {
 	}
 }
 
-// An upload nothing was sent to for a day was left (the tab closed, the upload stopped): the next
-// upload into that file forgets it and removes the file it was written to.
-func TestAnAbandonedUploadIsDroppedByTheNextOneIntoItsFile(t *testing.T) {
-	dir := t.TempDir()
-	uploads := NewFileUploadService()
-	if err := uploads.UploadFile(nil, dir, 1, 3, 3, 2, 6, "left", "a.txt", "a.txt", uploadChunk(t, "abc")); err != nil {
-		t.Fatal(err)
+// The temporary file's name fits in a name of 255 bytes, whatever the uploaded file's.
+func TestTheTemporaryNameOfALongFileNameFits(t *testing.T) {
+	long := strings.Repeat("a", 250)
+	for _, name := range []string{"a.txt", long} {
+		if got := UploadTempName("id", name); len(got) > 255 {
+			t.Errorf("%d bytes for a name of %d", len(got), len(name))
+		}
 	}
-	if err := uploads.UploadFile(nil, dir, 1, 3, 3, 2, 6, "recent", "a.txt", "a.txt", uploadChunk(t, "abc")); err != nil {
-		t.Fatal(err)
-	}
-	left, _ := uploads.uploadStatus.Load(uploadKey{"left", dir + "/a.txt"})
-	left.(*FileInfo).lastWrite = time.Now().Add(-25 * time.Hour)
-
-	if err := uploads.UploadFile(nil, dir, 1, 3, 3, 2, 6, "new", "a.txt", "a.txt", uploadChunk(t, "abc")); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, ok := uploads.uploadStatus.Load(uploadKey{"left", dir + "/a.txt"}); ok {
-		t.Error("the abandoned upload is still known")
-	}
-	if _, err := os.Stat(filepath.Join(dir, UploadTempName("left", "a.txt"))); err == nil {
-		t.Error("the abandoned upload's file is still there")
-	}
-	if _, err := os.Stat(filepath.Join(dir, UploadTempName("recent", "a.txt"))); err != nil {
-		t.Errorf("the recent upload's file is gone: %v", err)
+	if UploadTempName("one", "a.txt") == UploadTempName("two", "a.txt") {
+		t.Error("two uploads of a.txt share their temporary file")
 	}
 }

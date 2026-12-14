@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"time"
 
 	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
 	"github.com/labstack/echo/v4"
@@ -22,12 +21,7 @@ type FileInfo struct {
 	init             bool
 	uploaded         []bool
 	uploadedChunkNum int64
-	lastWrite        time.Time // when a chunk of it last landed
-	writing          int       // chunks of it being written now: it is not left while one is
 }
-
-// abandonedUpload is how long an upload may go without a chunk before it is taken for one that was left.
-const abandonedUpload = 24 * time.Hour
 
 // ErrInvalidChunk is a chunk number outside 1..totalChunks, a chunk count the file's size cannot have, or one that differs from the upload's first chunk.
 var ErrInvalidChunk = errors.New("invalid chunk number")
@@ -41,10 +35,15 @@ type uploadKey struct{ identifier, target string }
 
 // UploadTempName is the name of the file an upload is written to, beside the file name it then
 // takes: one per upload (its identifier) and file, so two uploads of the same name never write
-// one file, of a length that fits whatever the file's name.
+// one file. It shows the file's name, so an upload that was left can be told and deleted,
+// unless that would pass the 255 bytes a name may have.
 func UploadTempName(identifier, name string) string {
 	sum := sha256.Sum256([]byte(identifier + "\x00" + name))
-	return ".upload-" + hex.EncodeToString(sum[:12]) + ".tmp"
+	suffix := "." + hex.EncodeToString(sum[:12]) + ".tmp"
+	if len(name)+len(suffix) > 255 {
+		name = "upload"
+	}
+	return name + suffix
 }
 
 // uploadTemp is the path of the file the upload of relativePath below base is written to.
@@ -105,7 +104,6 @@ type uploadFS interface {
 	MkdirAll(name string, perm fs.FileMode) error
 	OpenFile(name string, flag int, perm fs.FileMode) (*os.File, error)
 	Rename(oldname, newname string) error
-	Remove(name string) error
 }
 
 type hostFS struct{}
@@ -113,25 +111,8 @@ type hostFS struct{}
 func (hostFS) Stat(name string) (fs.FileInfo, error)        { return os.Stat(name) }
 func (hostFS) MkdirAll(name string, perm fs.FileMode) error { return os.MkdirAll(name, perm) }
 func (hostFS) Rename(oldname, newname string) error         { return os.Rename(oldname, newname) }
-func (hostFS) Remove(name string) error                     { return os.Remove(name) }
 func (hostFS) OpenFile(name string, flag int, perm fs.FileMode) (*os.File, error) {
 	return os.OpenFile(name, flag, perm)
-}
-
-// dropAbandoned forgets the uploads into the file of key that nothing was written to for a while,
-// and removes the files they were written to. Only those of this file: this request may write
-// beside it, through fsys. The caller holds s.lock.
-func (s *FileUploadService) dropAbandoned(fsys uploadFS, base string, key uploadKey, relativePath string) {
-	s.uploadStatus.Range(func(k, v any) bool {
-		other := k.(uploadKey)
-		if info := v.(*FileInfo); other.target == key.target && info.writing == 0 && time.Since(info.lastWrite) > abandonedUpload {
-			s.uploadStatus.Delete(other)
-			if err := fsys.Remove(uploadTemp(base, relativePath, other.identifier)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				logger.Error("remove abandoned upload error: ", zap.Error(err))
-			}
-		}
-		return true
-	})
 }
 
 // UploadFile writes a chunk of an upload into the folder path, by the host's paths.
@@ -174,10 +155,6 @@ func (s *FileUploadService) upload(
 		return ErrInvalidChunk
 	}
 
-	if !ok {
-		s.dropAbandoned(fsys, base, key, relativePath)
-	}
-
 	if relativePath != fileName {
 		// uploaded file is folder
 		folderPath := filepath.Dir(filepath.Join(base, relativePath))
@@ -210,19 +187,11 @@ func (s *FileUploadService) upload(
 			init:             true,
 			uploaded:         make([]bool, totalChunks),
 			uploadedChunkNum: 0,
-			lastWrite:        time.Now(),
 		}
 		s.uploadStatus.Store(key, fileInfo)
 	} else {
 		fileInfo = fileInfoTemp.(*FileInfo)
 	}
-	fileInfo.writing++
-	defer func() {
-		s.lock.Lock()
-		fileInfo.writing--
-		s.lock.Unlock()
-	}()
-
 	s.lock.Unlock()
 
 	_, err = file.Seek((chunkNumber-1)*chunkSize, io.SeekStart)
@@ -245,7 +214,6 @@ func (s *FileUploadService) upload(
 
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	fileInfo.lastWrite = time.Now()
 	// handle file after write a chunk
 	// a chunk sent twice counts once, and ends nothing: its first copy did, or will
 	if fileInfo.uploaded[chunkNumber-1] {
