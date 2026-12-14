@@ -54,7 +54,7 @@ func (c *CasaOS) PostUploadFile(ctx echo.Context) error {
 	relativePath := ctx.FormValue("relativePath")
 	// [file] ManagementRoots: the folder, the file it lands in and the `.tmp`
 	// it is written to first (pkg/fileroots)
-	target, temp := path+"/"+relativePath, path+"/"+relativePath+".tmp"
+	target, temp := path+"/"+relativePath, path+"/"+relativePath+service.UploadTempSuffix(ctx.FormValue("identifier"))
 	access, err := uploadScope(ctx)
 	if err == nil {
 		err = access.Check(fileaccess.Write, &path, &target, &temp)

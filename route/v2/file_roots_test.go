@@ -16,6 +16,7 @@ import (
 	"github.com/ReCasaOS/CasaOS-Common/external"
 	"github.com/ReCasaOS/CasaOS/pkg/fileaccess"
 	"github.com/ReCasaOS/CasaOS/pkg/fileroots"
+	"github.com/ReCasaOS/CasaOS/service"
 	"github.com/labstack/echo/v4"
 )
 
@@ -32,9 +33,10 @@ func TestAV2UploadCannotLeaveItsRoot(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	tmp := service.UploadTempSuffix(data + "/Backups" + "b.txt") // its identifier is path + relativePath (upload below)
 	for link, target := range map[string]string{
-		data + "/escape":            "../secret",
-		data + "/Backups/b.txt.tmp": "../../secret/b.txt", // the `.tmp` the upload writes first
+		data + "/escape":              "../secret",
+		data + "/Backups/b.txt" + tmp: "../../secret/b.txt", // the `.tmp` the upload writes first
 	} {
 		if err := os.Symlink(target, link); err != nil {
 			t.Fatal(err)
@@ -122,7 +124,9 @@ func TestAV2UploadOfAnAccountStaysInItsWritableFolders(t *testing.T) {
 	previous := fileroots.Default
 	fileroots.Default = nil
 	wasAccount, wasFolders := fileaccess.AccountOf, fileaccess.FoldersOf
-	t.Cleanup(func() { fileroots.Default, fileaccess.AccountOf, fileaccess.FoldersOf = previous, wasAccount, wasFolders })
+	t.Cleanup(func() {
+		fileroots.Default, fileaccess.AccountOf, fileaccess.FoldersOf = previous, wasAccount, wasFolders
+	})
 	fileaccess.AccountOf = func(string, string) (string, bool, bool) { return "user", false, true }
 	fileaccess.FoldersOf = func(string, string) []external.Folder {
 		return []external.Folder{{Path: kids, Write: true}, {Path: media}}

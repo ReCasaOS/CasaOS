@@ -453,35 +453,20 @@ func appendChunk(w io.Writer, name string) error {
 	return err
 }
 
-func SpliceFiles(dir, path string, length int, startPoint int) error {
-	fullPath := path
-
-	if err := IsNotExistCreateFile(fullPath); err != nil {
-		return err
-	}
-
-	file, _ := os.OpenFile(fullPath,
-		os.O_WRONLY|os.O_TRUNC|os.O_CREATE,
-		0o666,
-	)
-
-	defer file.Close()
-
-	bufferedWriter := bufio.NewWriter(file)
-
-	// todo: here should have a goroutine to remove each partial file after it is read, to save disk space
-
-	for i := 0; i < length+startPoint-1; i++ {
-		// a chunk is a file the upload wrote, never a link planted at its name (read through, it
-		// would bring what it points to into the uploaded file)
-		if err := appendChunk(bufferedWriter, dir+"/"+strconv.Itoa(i+startPoint)); err != nil {
-			return err
+// ChunksReader reads the chunks dir/1..dir/length, in order, as one file. A chunk that is
+// missing or not a regular file ends it with an error.
+func ChunksReader(dir string, length int) io.ReadCloser {
+	r, w := io.Pipe()
+	go func() {
+		var err error
+		for i := 1; i <= length && err == nil; i++ {
+			// a chunk is a file the upload wrote, never a link planted at its name (read through, it
+			// would bring what it points to into the uploaded file)
+			err = appendChunk(w, dir+"/"+strconv.Itoa(i))
 		}
-	}
-
-	bufferedWriter.Flush()
-
-	return nil
+		w.CloseWithError(err)
+	}()
+	return r
 }
 
 func CommonPrefix(sep byte, paths ...string) string {

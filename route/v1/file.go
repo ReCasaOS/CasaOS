@@ -555,7 +555,6 @@ func GetFileUpload(ctx echo.Context) error {
 		return outsideRoots(ctx, err)
 	}
 	dirPath := ""
-	hash := file.GetHashByContent([]byte(fileName))
 	if file.Exists(path + "/" + relative) {
 		return ctx.JSON(http.StatusConflict, model.Result{Success: http.StatusConflict, Message: common_err.GetMsg(common_err.FILE_ALREADY_EXISTS)})
 	}
@@ -563,7 +562,7 @@ func GetFileUpload(ctx echo.Context) error {
 	if !ok {
 		return ctx.JSON(http.StatusBadRequest, model.Result{Success: common_err.INVALID_PARAMS, Message: common_err.GetMsg(common_err.INVALID_PARAMS), Data: "chunkNumber must be a number from 1 to totalChunks"})
 	}
-	tempDir := filepath.Join(path, ".temp", hash+strconv.Itoa(totalChunks)) + "/"
+	tempDir := chunksDir(path, fileName, ctx.QueryParam("identifier"), totalChunks)
 	if fileName != relative {
 		dirPath = strings.TrimSuffix(relative, fileName)
 		tempDir += dirPath
@@ -604,8 +603,9 @@ func PostFileUpload(ctx echo.Context) error {
 	chunkNumber := ctx.FormValue("chunkNumber")
 	dirPath := ""
 	path := ctx.FormValue("path")
-
-	hash := file.GetHashByContent([]byte(fileName))
+	// sizes a chunking client gives (simple-uploader does): each chunk is checked against them
+	chunkSize, _ := strconv.ParseInt(ctx.FormValue("chunkSize"), 10, 64)
+	totalSize, _ := strconv.ParseInt(ctx.FormValue("totalSize"), 10, 64)
 
 	if len(path) == 0 {
 		logger.Error("path should not be empty")
@@ -615,7 +615,7 @@ func PostFileUpload(ctx echo.Context) error {
 	if err := managed(ctx, fileaccess.Write, &path, &target); err != nil {
 		return outsideRoots(ctx, err)
 	}
-	tempDir := filepath.Join(path, ".temp", hash+strconv.Itoa(totalChunks)) + "/"
+	tempDir := chunksDir(path, fileName, ctx.FormValue("identifier"), totalChunks)
 
 	if fileName != relative {
 		dirPath = strings.TrimSuffix(relative, fileName)
@@ -639,6 +639,15 @@ func PostFileUpload(ctx echo.Context) error {
 		if !ok {
 			return ctx.JSON(http.StatusBadRequest, model.Result{Success: common_err.INVALID_PARAMS, Message: common_err.GetMsg(common_err.INVALID_PARAMS), Data: "chunkNumber must be a number from 1 to totalChunks"})
 		}
+		chunkAssembly.Lock()
+		// a chunk folder nothing was written to for a while is an upload that was left: its chunks
+		// are not this one's
+		if info, err := os.Stat(tempDir); err == nil && time.Since(info.ModTime()) > abandonedChunks {
+			if err := file.RMDir(tempDir); err != nil {
+				logger.Error("error when trying to remove `"+tempDir+"`", zap.Error(err))
+			}
+		}
+		chunkAssembly.Unlock()
 		if !file.CheckNotExist(tempDir + chunkNumber) {
 			if err := file.RMDir(tempDir + chunkNumber); err != nil {
 				logger.Error("error when trying to remove existing `"+tempDir+chunkNumber+"`", zap.Error(err))
@@ -651,54 +660,104 @@ func PostFileUpload(ctx echo.Context) error {
 		}
 
 		// the chunk itself: a link planted at its name is neither followed out (fileroots) nor
-		// written through inside the root (O_NOFOLLOW)
-		if err := managedTemp(ctx, tempDir + chunkNumber); err != nil {
+		// read into the file (the assembly takes regular files only)
+		if err := managedTemp(ctx, tempDir+chunkNumber); err != nil {
 			return outsideRoots(ctx, err)
 		}
-		out, err := os.OpenFile(tempDir+chunkNumber, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|file.NoFollow, 0o644)
-		if err != nil {
-			logger.Error("error when trying to open `"+tempDir+chunkNumber+"` for creation", zap.Error(err))
-			return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: err.Error()})
-		}
-
-		defer out.Close()
-
-		if _, err := io.Copy(out, f); err != nil { // recommend to use https://github.com/iceber/iouring-go for faster copy
+		// written under a name of its own (made new, never through a link) and given its chunk's
+		// name once whole: a chunk in flight is never counted, nor two copies of it written into one
+		if err := writeChunk(tempDir, chunkNumber, f); err != nil {
 			logger.Error("error when trying to write to `"+tempDir+chunkNumber+"`", zap.Error(err))
 			return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: err.Error()})
 		}
 
-		fileNum, err := ioutil.ReadDir(tempDir)
-		if err != nil {
-			logger.Error("error when trying to read number of files under `"+tempDir+"`", zap.Error(err))
-			return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: err.Error()})
-		}
-
-		if totalChunks == len(fileNum) {
-			if err := file.SpliceFiles(tempDir, path, totalChunks, 1); err != nil {
-				logger.Error("error when trying to splice files under `"+tempDir+"`", zap.Error(err))
+		// shortcut: one lock for every chunked v1 upload (the dashboard uploads through v2); a lock per folder if this path gets busy
+		chunkAssembly.Lock()
+		defer chunkAssembly.Unlock()
+		if chunksComplete(tempDir, totalChunks, chunkSize, totalSize) {
+			chunks := file.ChunksReader(tempDir, totalChunks)
+			err := writeUploaded(path, chunks)
+			chunks.Close()
+			if err != nil {
+				logger.Error("error when trying to assemble the chunks under `"+tempDir+"`", zap.Error(err))
 				return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: err.Error()})
 			}
-			go func() {
-				time.Sleep(11 * time.Second)
-				if err := file.RMDir(tempDir); err != nil {
-					logger.Error("error when trying to remove `"+tempDir+"`", zap.Error(err))
-				}
-			}()
+			// gone before the lock is let go: a last chunk answered at the same time assembles nothing twice
+			if err := file.RMDir(tempDir); err != nil {
+				logger.Error("error when trying to remove `"+tempDir+"`", zap.Error(err))
+			}
 		}
 	} else {
-		// a temporary file renamed into place: an upload cut short leaves the old file whole
-		if _, statErr := os.Stat(path); statErr == nil {
-			err = file.ReplaceFileFrom(path, f) // an existing file keeps its mode, its owner and its other names; a link to nothing is replaced
-		} else {
-			err = file.WriteFileAtomicFrom(path, f, 0o644)
-		}
-		if err != nil {
+		if err := writeUploaded(path, f); err != nil {
 			logger.Error("error when trying to write to `"+path+"`", zap.Error(err))
 			return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: err.Error()})
 		}
 	}
 	return ctx.JSON(http.StatusOK, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS)})
+}
+
+// writeUploaded writes the uploaded file at path from r: a temporary file renamed into place, so an
+// upload cut short leaves the old file whole.
+func writeUploaded(path string, r io.Reader) error {
+	if _, err := os.Stat(path); err == nil {
+		return file.ReplaceFileFrom(path, r) // an existing file keeps its mode, its owner and its other names; a link to nothing is replaced
+	}
+	return file.WriteFileAtomicFrom(path, r, 0o644)
+}
+
+// chunkAssembly keeps two chunks of one upload from assembling it at once, and a chunk folder
+// from being dropped as abandoned while it is checked.
+var chunkAssembly sync.Mutex
+
+// abandonedChunks is how long a chunk folder may go unwritten before it is taken for an upload that was left.
+const abandonedChunks = time.Hour
+
+// chunksDir is an upload's chunk folder: named after the file, the client's identifier for the
+// upload when it sends one, and the chunk count.
+func chunksDir(path, fileName, identifier string, totalChunks int) string {
+	name := fileName
+	if identifier != "" {
+		name += "\x00" + identifier
+	}
+	return filepath.Join(path, ".temp", file.GetHashByContent([]byte(name))+strconv.Itoa(totalChunks)) + "/"
+}
+
+// writeChunk writes chunk number of the upload in dir from r.
+func writeChunk(dir, number string, r io.Reader) error {
+	out, err := os.CreateTemp(dir, number+".*.part")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(out.Name()) // nothing left to remove once renamed
+	_, err = io.Copy(out, r)    // recommend to use https://github.com/iceber/iouring-go for faster copy
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(out.Name(), dir+number)
+}
+
+// chunksComplete says whether every chunk of the upload is written whole: a regular file, of the
+// size the client gave when it gave one (its last chunk takes the remainder).
+func chunksComplete(dir string, total int, chunkSize, totalSize int64) bool {
+	for n := 1; n <= total; n++ {
+		info, err := os.Lstat(dir + strconv.Itoa(n))
+		if err != nil || !info.Mode().IsRegular() {
+			return false
+		}
+		if chunkSize > 0 && totalSize > 0 {
+			want := chunkSize
+			if n == total {
+				want = totalSize - int64(total-1)*chunkSize
+			}
+			if info.Size() != want {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // chunkName is a chunk's file name in the upload's temporary folder: only a number from 1 to totalChunks, so it never leads out of it
