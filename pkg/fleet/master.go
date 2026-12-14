@@ -227,6 +227,8 @@ func (f *Fleet) attach(t *tunnel, hello frame) bool {
 	}
 	if old != nil {
 		old.close()
+	} else {
+		f.noteBack(t.boxID, st.Boxes[i].Name)
 	}
 	if st.Relay != "" && !st.Boxes[i].Self && hello.NodeID != "" && hello.BoxKey != "" {
 		go f.linkBoxKey(t.boxID, hello.NodeID, hello.BoxKey)
@@ -249,10 +251,13 @@ func (f *Fleet) detach(t *tunnel) {
 
 // Relay sends one request down the box's tunnel and returns what the box
 // answered. The table is checked here, before anything reaches the tunnel.
-func (f *Fleet) Relay(ctx context.Context, boxID, method, path, query, contentType string, body []byte) (Response, error) {
+func (f *Fleet) Relay(ctx context.Context, boxID, method, path, query, contentType string, body []byte) (res Response, err error) {
 	slow, ok := Allowed(method, path)
 	if !ok {
 		return Response{}, ErrNotAllowed
+	}
+	if method != http.MethodGet {
+		defer func() { f.noteAction(boxID, method, path, res, err) }()
 	}
 	f.mu.Lock()
 	st, on := f.master()
@@ -289,12 +294,12 @@ func (f *Fleet) Relay(ctx context.Context, boxID, method, path, query, contentTy
 		}
 		return Response{Status: status, ContentType: res.Headers["Content-Type"], Body: res.Body}, nil
 	case <-t.done:
-		return Response{}, ErrOffline
+		return Response{}, afterSend{ErrOffline}
 	case <-ctx.Done():
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return Response{}, ErrTimeout
+			return Response{}, afterSend{ErrTimeout}
 		}
-		return Response{}, ctx.Err()
+		return Response{}, afterSend{ctx.Err()}
 	}
 }
 
@@ -357,7 +362,11 @@ func (f *Fleet) enableMaster(address, relay, fleetID, netAddr string) error {
 			st.Boxes[i].NeedsRecode = !st.Boxes[i].Self
 		}
 	}
-	return f.saveMaster(st)
+	err := f.saveMaster(st)
+	if err == nil {
+		f.note(JournalEntry{Kind: KindMasterOn, Relay: relay})
+	}
+	return err
 }
 
 // addrWait bounds how long EnableMasterRelay waits for the private network to
@@ -581,6 +590,9 @@ func (f *Fleet) DisableMaster() error {
 		f.leaving()
 		f.leaveRelay(context.Background(), rs, true)
 	}
+	if st.Enabled {
+		f.note(JournalEntry{Kind: KindMasterOff})
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -640,6 +652,7 @@ func (f *Fleet) AddBox(name, link string, self bool) (Box, Code, error) {
 	if err := f.saveMaster(st); err != nil {
 		return Box{}, Code{}, err
 	}
+	f.noteBox(KindBoxAdded, box, "")
 	if self {
 		if err := f.saveMember(MemberState{MasterURL: code.MasterURL, BoxID: box.ID, Key: key, MasterCertSHA256: code.CertSHA256}); err != nil {
 			return Box{}, Code{}, err
@@ -653,13 +666,16 @@ func (f *Fleet) AddBox(name, link string, self bool) (Box, Code, error) {
 func (f *Fleet) RenameBox(id string, name, link *string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.modifyBox(id, func(b *Box) error {
+	var renamed Box
+	old := ""
+	err := f.modifyBox(id, func(b *Box) error {
 		if name != nil {
 			n := strings.TrimSpace(*name)
 			if n == "" {
 				return errors.New("a box needs a name")
 			}
-			b.Name = n
+			old, b.Name = b.Name, n
+			renamed = *b
 		}
 		if link != nil {
 			if err := validLink(*link); err != nil {
@@ -669,6 +685,10 @@ func (f *Fleet) RenameBox(id string, name, link *string) error {
 		}
 		return nil
 	})
+	if err == nil && renamed.Name != old {
+		f.noteBox(KindBoxRenamed, renamed, old)
+	}
+	return err
 }
 
 // RemoveBox revokes a box: its tunnel is closed and its key is worth nothing.
@@ -700,6 +720,7 @@ func (f *Fleet) RemoveBox(id string) error {
 	f.forgetBackups(id)
 	if err == nil {
 		f.removeNode(st, box)
+		f.noteBox(KindBoxRemoved, box, "")
 	}
 	return err
 }
@@ -742,6 +763,9 @@ func (f *Fleet) RotateCode(id string) (Code, error) {
 		return Code{}, ErrNoBox
 	}
 	st.Boxes[i].KeyHash, st.Boxes[i].NeedsRecode = hash, false
+	if f.tunnels[id] != nil { // its tunnel is closed below, where detach no longer stamps it
+		st.Boxes[i].LastSeen = f.Now()
+	}
 	box := st.Boxes[i]
 	code, err := f.code(st, box, key, join)
 	if err == nil {
@@ -762,6 +786,7 @@ func (f *Fleet) RotateCode(id string) (Code, error) {
 	if box.Self {
 		f.pokeMember()
 	}
+	f.noteBox(KindBoxCode, box, "")
 	return code, nil
 }
 

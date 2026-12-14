@@ -1,6 +1,7 @@
 package service
 
 import (
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -34,6 +35,10 @@ func GetIP(request *http.Request) string {
 		ip = strings.Split(request.Header.Get("x-forwarded-for"), ",")[0]
 	} else {
 		ip = request.RemoteAddr
+		// RemoteAddr is host:port. An IPv4 peer keeps its port, as before; an IPv6 peer loses brackets and port so the loopback mapping below matches.
+		if h, _, err := net.SplitHostPort(ip); err == nil && strings.Contains(h, ":") {
+			ip = h
+		}
 	}
 
 	if ip == "::1" || ip == "::ffff:127.0.0.1" {

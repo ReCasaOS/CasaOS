@@ -49,6 +49,7 @@ type Fleet struct {
 	offline map[string]bool    // the boxes an offline alert is up for
 	started time.Time          // when the offline watch first ran: its grace period starts here
 	local   *http.Client       // how a member reaches its own gateway
+	jr      journal            // the master's journal (journal.go)
 
 	backupMu sync.Mutex            // the backup snapshots only, never mu
 	backups  map[string]BoxBackups // the last answer of each box, by id; in memory only
