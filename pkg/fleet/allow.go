@@ -29,6 +29,8 @@ var allowed = []struct {
 	{"GET", "/v1/sys/utilization", false},
 	{"GET", "/v1/sys/modules", false},
 	{"GET", "/v1/sys/autoupdate", false},
+	// the machine's own Statistics history (7 days kept, at most a few hundred KB per answer); ?range= passes with the query
+	{"GET", "/v1/sys/stats/host", false},
 	{"GET", "/v1/sys/packages", true},
 	{"GET", "/v1/sys/packages/update/status", false},
 	{"GET", "/v1/sys/docker/update/status", false},
