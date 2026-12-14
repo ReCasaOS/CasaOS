@@ -204,8 +204,8 @@ func TestAChunkOutsideItsUploadIsRefused(t *testing.T) {
 	}
 }
 
-// Two uploads of different files with the same name and size into one folder (two tabs, two
-// accounts, or an upload stopped and sent again by a dashboard that names each upload apart):
+// Two uploads of different files with the same name and size into one folder (two tabs, or an
+// upload stopped and sent again by a dashboard that names each upload apart):
 // each must land whole, never one file's chunks over the other's.
 func TestTwoUploadsOfTheSameNameAndSizeDoNotMix(t *testing.T) {
 	dir := t.TempDir()
@@ -287,5 +287,34 @@ func TestChunksSentOutOfOrderAndAtOnceMakeTheWholeFile(t *testing.T) {
 		if got, err := os.ReadFile(filepath.Join(dir, "big.bin")); err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("round %d: big.bin is %d bytes (%v), not the file sent", round, len(got), err)
 		}
+	}
+}
+
+// An upload nothing was sent to for a day was left (the tab closed, the upload stopped): the next
+// upload into that file forgets it and removes the file it was written to.
+func TestAnAbandonedUploadIsDroppedByTheNextOneIntoItsFile(t *testing.T) {
+	dir := t.TempDir()
+	uploads := NewFileUploadService()
+	if err := uploads.UploadFile(nil, dir, 1, 3, 3, 2, 6, "left", "a.txt", "a.txt", uploadChunk(t, "abc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := uploads.UploadFile(nil, dir, 1, 3, 3, 2, 6, "recent", "a.txt", "a.txt", uploadChunk(t, "abc")); err != nil {
+		t.Fatal(err)
+	}
+	left, _ := uploads.uploadStatus.Load(uploadKey{"left", dir + "/a.txt"})
+	left.(*FileInfo).lastWrite = time.Now().Add(-25 * time.Hour)
+
+	if err := uploads.UploadFile(nil, dir, 1, 3, 3, 2, 6, "new", "a.txt", "a.txt", uploadChunk(t, "abc")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := uploads.uploadStatus.Load(uploadKey{"left", dir + "/a.txt"}); ok {
+		t.Error("the abandoned upload is still known")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a.txt"+UploadTempSuffix("left"))); err == nil {
+		t.Error("the abandoned upload's file is still there")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a.txt"+UploadTempSuffix("recent"))); err != nil {
+		t.Errorf("the recent upload's file is gone: %v", err)
 	}
 }

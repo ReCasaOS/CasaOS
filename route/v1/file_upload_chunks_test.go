@@ -93,10 +93,10 @@ func TestChunksOfAnAbandonedUploadAreNotStitchedIntoANewOne(t *testing.T) {
 	dir := t.TempDir()
 	old := chunkUpload{dir: dir, name: "a.txt", chunkSize: 3, totalSize: 6, totalChunks: 2}
 	old.post(t, 1, "OLD")
-	hourAgo := time.Now().Add(-2 * time.Hour)
+	dayAgo := time.Now().Add(-25 * time.Hour)
 	filepath.WalkDir(filepath.Join(dir, ".temp"), func(p string, d fs.DirEntry, err error) error {
 		if err == nil {
-			os.Chtimes(p, hourAgo, hourAgo)
+			os.Chtimes(p, dayAgo, dayAgo)
 		}
 		return nil
 	})

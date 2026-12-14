@@ -124,9 +124,7 @@ func TestAV2UploadOfAnAccountStaysInItsWritableFolders(t *testing.T) {
 	previous := fileroots.Default
 	fileroots.Default = nil
 	wasAccount, wasFolders := fileaccess.AccountOf, fileaccess.FoldersOf
-	t.Cleanup(func() {
-		fileroots.Default, fileaccess.AccountOf, fileaccess.FoldersOf = previous, wasAccount, wasFolders
-	})
+	t.Cleanup(func() { fileroots.Default, fileaccess.AccountOf, fileaccess.FoldersOf = previous, wasAccount, wasFolders })
 	fileaccess.AccountOf = func(string, string) (string, bool, bool) { return "user", false, true }
 	fileaccess.FoldersOf = func(string, string) []external.Folder {
 		return []external.Folder{{Path: kids, Write: true}, {Path: media}}

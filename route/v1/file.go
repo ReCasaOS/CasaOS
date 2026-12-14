@@ -710,7 +710,7 @@ func writeUploaded(path string, r io.Reader) error {
 var chunkAssembly sync.Mutex
 
 // abandonedChunks is how long a chunk folder may go unwritten before it is taken for an upload that was left.
-const abandonedChunks = time.Hour
+const abandonedChunks = 24 * time.Hour
 
 // chunksDir is an upload's chunk folder: named after the file, the client's identifier for the
 // upload when it sends one, and the chunk count.
