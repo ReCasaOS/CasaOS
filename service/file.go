@@ -130,7 +130,7 @@ func fileOperate(ctx context.Context, k string) {
 			failed.Finished, failed.Error = true, "internal"
 			FileQueue.Store(k, failed)
 		} else if ok && finished { // a task cancelled meanwhile stays out of the queue
-			temp.ProcessedSize = max(temp.ProcessedSize, task.(model.FileOperate).ProcessedSize) // what the poll saw last
+			temp.ProcessedSize = max(temp.ProcessedSize, min(task.(model.FileOperate).ProcessedSize, temp.TotalSize)) // what the poll saw last, never past the total
 			FileQueue.Store(k, temp)
 		}
 		FileQueueLock.Unlock()
