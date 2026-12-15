@@ -336,7 +336,7 @@ func (x *extraction) entry(ctx context.Context, f archives.FileInfo) error {
 		out.Close()
 		return extractError(err)
 	}
-	_, err = io.Copy(&roomWriter{x: x, w: out}, in)
+	_, err = io.Copy(&roomWriter{w: out, room: x.room, since: &x.written, onCheck: x.report}, in)
 	in.Close()
 	if closeErr := out.Close(); err == nil {
 		err = closeErr
@@ -431,26 +431,31 @@ func (x *extraction) report() error {
 	return nil
 }
 
-// roomWriter writes an entry and, every extractCheckEvery bytes, looks at the room left: an
-// archive that gives far more than it weighs (a bomb) stops at the room kept free.
+// roomWriter writes and, every extractCheckEvery bytes, looks at the room left on the disk of
+// room: an archive that gives far more than it weighs (a bomb), or one being made that grows
+// past the room, stops at the room kept free.
 type roomWriter struct {
-	x *extraction
-	w io.Writer
+	w       io.Writer
+	room    *os.File
+	since   *int64 // bytes written since the room was last looked at, kept across writers
+	onCheck func() error
 }
 
 func (r *roomWriter) Write(p []byte) (int, error) {
 	n, err := r.w.Write(p)
-	r.x.written += int64(n)
-	if err == nil && r.x.written >= extractCheckEvery {
-		r.x.written = 0
-		free, total, roomErr := extractRoom(r.x.room)
+	*r.since += int64(n)
+	if err == nil && *r.since >= extractCheckEvery {
+		*r.since = 0
+		free, total, roomErr := extractRoom(r.room)
 		if roomErr != nil {
 			return n, roomErr
 		}
 		if free < roomToKeep(total) {
 			return n, errNoRoom
 		}
-		r.x.report()
+		if r.onCheck != nil {
+			r.onCheck()
+		}
 	}
 	return n, err
 }

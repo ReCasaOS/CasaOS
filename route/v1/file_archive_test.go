@@ -72,7 +72,31 @@ func TestAnAccountsExtractionStaysInItsFolders(t *testing.T) {
 
 func TestTheArchiveFormatsAreListed(t *testing.T) {
 	rec := callAs(t, "1", GetArchiveFormats, http.MethodGet, "/v1/batch/archive", nil)
-	if got := resultCode(t, rec); got != common_err.SUCCESS || !strings.Contains(rec.Body.String(), `"rar"`) || strings.Contains(rec.Body.String(), "compress") {
+	if got := resultCode(t, rec); got != common_err.SUCCESS || !strings.Contains(rec.Body.String(), `"rar"`) || !strings.Contains(rec.Body.String(), `"compress":["zip","tar","tar.gz"]`) {
 		t.Errorf("answer %s", rec.Body.String())
+	}
+}
+
+// An archive of a selection is a task too; never 7z, never inside what it is made of.
+func TestAnArchiveIsMadeInTheQueue(t *testing.T) {
+	data := accountBox(t)
+	useFakeFileService(t)
+
+	rec := callAs(t, "1", PostCompressArchive, http.MethodPost, "/v1/batch/compress", map[string]any{"items": []string{data + "/Kids"}, "to": data, "format": "zip"})
+	task := waitTask(t, queuedID(t, rec.Body.Bytes()))
+	if task.Type != "compress" || task.Error != "" || task.Name != "Kids" {
+		t.Errorf("the task ended as %+v", task)
+	}
+	if _, err := os.Stat(data + "/Kids.zip"); err != nil {
+		t.Errorf("no Kids.zip: %v", err)
+	}
+	if rec := callAs(t, "1", PostCompressArchive, http.MethodPost, "/v1/batch/compress", map[string]any{"items": []string{data + "/Kids"}, "to": data, "format": "7z"}); resultCode(t, rec) != common_err.INVALID_PARAMS {
+		t.Errorf("a 7z: %s", rec.Body.String())
+	}
+	if rec := callAs(t, "1", PostCompressArchive, http.MethodPost, "/v1/batch/compress", map[string]any{"items": []string{data + "/Kids"}, "to": data + "/Kids", "format": "zip"}); resultCode(t, rec) != common_err.SOURCE_DES_SAME {
+		t.Errorf("into itself: %s", rec.Body.String())
+	}
+	if rec := callAs(t, "4", PostCompressArchive, http.MethodPost, "/v1/batch/compress", map[string]any{"items": []string{data + "/Kids/k.txt"}, "to": data + "/Media", "format": "zip"}); rec.Code != http.StatusForbidden {
+		t.Errorf("an account into Media, which it only reads: %d %s", rec.Code, rec.Body.String())
 	}
 }

@@ -3,7 +3,10 @@ package v1
 import (
 	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/ReCasaOS/CasaOS-Common/utils/common_err"
 	"github.com/ReCasaOS/CasaOS/model"
@@ -12,14 +15,15 @@ import (
 	"github.com/labstack/echo/v4"
 )
 
-// The archives of Files (CasaOS#335): what the box extracts, and an extraction as a task of
-// the copy queue, always into a new folder.
+// The archives of Files (CasaOS#335): what the box extracts and makes, an extraction as a task
+// of the copy queue, always into a new folder, and an archive of a selection made in a folder.
 
-// GetArchiveFormats says which archive formats the box extracts; the dashboard offers its menu
-// only when this answers.
+// GetArchiveFormats says which archive formats the box extracts and makes; the dashboard
+// offers its menus only when this answers.
 func GetArchiveFormats(ctx echo.Context) error {
 	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: map[string][]string{
-		"extract": service.ExtractFormats,
+		"extract":  service.ExtractFormats,
+		"compress": service.CompressFormats,
 	}})
 }
 
@@ -60,4 +64,68 @@ func PostExtractArchive(ctx echo.Context) error {
 	}
 	id := queueFileTask(list)
 	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: id})
+}
+
+type compressRequest struct {
+	Items  []string `json:"items"`  // what goes into the archive
+	To     string   `json:"to"`     // the folder it is written in
+	Format string   `json:"format"` // zip, tar or tar.gz
+}
+
+// PostCompressArchive queues the making of an archive of items the caller may read, in a
+// folder it may write, and answers the task's id. Never 7z or rar.
+func PostCompressArchive(ctx echo.Context) error {
+	var req compressRequest
+	if err := ctx.Bind(&req); err != nil || len(req.Items) == 0 || req.To == "" || !slices.Contains(service.CompressFormats, req.Format) {
+		return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.INVALID_PARAMS, Message: common_err.GetMsg(common_err.INVALID_PARAMS)})
+	}
+	if err := policy(ctx, fileaccess.Write, &req.To); err != nil {
+		return outsideRoots(ctx, err)
+	}
+	req.To = filepath.Clean(req.To)
+	list := model.FileOperate{Type: "compress", To: req.To, Format: req.Format}
+	firstIsDir := false
+	for i := range req.Items {
+		if err := policy(ctx, fileaccess.Read, &req.Items[i]); err != nil {
+			return outsideRoots(ctx, err)
+		}
+		item := filepath.Clean(req.Items[i])
+		// the archive is written in to: never inside what it is made of
+		if req.To == item || strings.HasPrefix(req.To, item+string(filepath.Separator)) {
+			return ctx.JSON(http.StatusConflict, model.Result{Success: common_err.SOURCE_DES_SAME, Message: common_err.GetMsg(common_err.SOURCE_DES_SAME)})
+		}
+		size, err := measured(ctx, item)
+		if errors.Is(err, errNotMeasured) {
+			return outsideRoots(ctx, err)
+		}
+		if err != nil {
+			return ctx.JSON(http.StatusNotFound, model.Result{Success: common_err.FILE_DOES_NOT_EXIST, Message: common_err.GetMsg(common_err.FILE_DOES_NOT_EXIST)})
+		}
+		if i == 0 {
+			firstIsDir = isFolder(ctx, item)
+		}
+		list.Item = append(list.Item, model.FileItem{From: item, Size: size})
+	}
+	list.Name = service.ArchiveName(req.Items, firstIsDir)
+	// an account's task reads its folders again when it runs, and runs inside them
+	if access, err := scope(ctx); err == nil && access.User() {
+		list.Account = ctx.Request().Header.Get("user_id")
+	}
+	id := queueFileTask(list)
+	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: id})
+}
+
+// isFolder says whether p is a folder: for an account through the root of its folder.
+func isFolder(ctx echo.Context, p string) bool {
+	root, rel, err := rooted(ctx, fileaccess.Read, &p, false)
+	if err != nil {
+		return false
+	}
+	if root == nil {
+		info, err := os.Lstat(p)
+		return err == nil && info.IsDir()
+	}
+	defer root.Close()
+	info, err := root.Lstat(rel)
+	return err == nil && info.IsDir()
 }
