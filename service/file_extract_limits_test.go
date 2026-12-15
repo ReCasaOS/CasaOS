@@ -230,3 +230,18 @@ func TestALongArchiveNameStillGivesAFolder(t *testing.T) {
 		}
 	}
 }
+
+// A 7z in LZMA2, the default of 7-Zip, is extracted through the bounded decoder.
+func TestALZMA2SevenZipIsExtracted(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte(strings.Repeat("seven zip, lzma2. ", 5))
+	if err := os.WriteFile(dir+"/l2.7z", sevenZipOf(t, "docs/a.txt", data, lzma2Of(t, data)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := extractInto(t, context.Background(), dir+"/l2.7z", dir); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(dir + "/l2/docs/a.txt"); err != nil || !bytes.Equal(b, data) {
+		t.Errorf("l2/docs/a.txt: %q %v", b, err)
+	}
+}
