@@ -57,3 +57,25 @@ func TestTheNotifierCountsTheItemsOfATask(t *testing.T) {
 		t.Error("nothing was published")
 	}
 }
+
+// An item is counted done when its operation ends well, not only when the progress poll sees it;
+// an account's task that cannot run still counts its items.
+func TestTheItemsOfAnEndedTaskAreCounted(t *testing.T) {
+	useMessageBus(t, false) // a runtime folder with no account
+	root := t.TempDir()
+	writeOperateFile(t, root+"/a.txt", "a")
+	to := t.TempDir()
+
+	runOperation(t, model.FileOperate{Type: "copy", Style: "overwrite", To: to, Item: []model.FileItem{{From: root + "/a.txt"}, {From: root + "/gone.txt"}}})
+	task, _ := FileQueue.Load(t.Name())
+	items := task.(model.FileOperate).Item
+	if !items[0].Finished || items[1].Finished {
+		t.Errorf("items ended as %+v, want the first done only", items)
+	}
+
+	runOperation(t, model.FileOperate{Type: "copy", Style: "overwrite", To: to, Account: "99", Item: []model.FileItem{{From: root + "/a.txt"}, {From: root + "/b.txt"}}})
+	task, _ = FileQueue.Load(t.Name())
+	if got := task.(model.FileOperate); len(got.Item) != 0 || got.Selected != 2 || got.Error == "" {
+		t.Errorf("the account's task ended as %+v, want no item run, 2 selected and an error", got)
+	}
+}
