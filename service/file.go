@@ -172,6 +172,9 @@ func fileOperate(ctx context.Context, k string) {
 	if temp.Type == "extract" {
 		extractItems(ctx, k, &temp, access, fail)
 	}
+	if temp.Type == "compress" {
+		compressItems(ctx, k, &temp, access, fail)
+	}
 	for i := 0; i < len(temp.Item) && ctx.Err() == nil && (temp.Type == "copy" || temp.Type == "move"); i++ {
 		v := temp.Item[i]
 		if access != nil {

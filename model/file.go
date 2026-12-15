@@ -20,6 +20,8 @@ type FileOperate struct {
 	Finished      bool       `json:"finished"`
 	Error         string     `json:"-"` // the first failure of the task, for the notifier
 	Skipped       int        `json:"-"` // entries an extraction left out: links, devices, names leading out
+	Format        string     `json:"-"` // the format of an archive made: zip, tar or tar.gz
+	Name          string     `json:"-"` // its name, without the extension
 	// Account is the account of role user that asked, "" for the owner: its folders are
 	// read again when the task runs, and the task runs inside them (CasaOS#168).
 	Account string `json:"-"`
