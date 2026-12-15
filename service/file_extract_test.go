@@ -559,3 +559,38 @@ func TestAFailedExtractionRemovesOnlyItsOwnFolder(t *testing.T) {
 		t.Errorf("the extraction's folder still holds %v", got)
 	}
 }
+
+// A tar.gz whose checksum is wrong, or a small archive that would eat into the room kept free,
+// leaves nothing.
+func TestABadChecksumOrASmallArchivePastTheRoomLeavesNothing(t *testing.T) {
+	dir := t.TempDir()
+	out := dir + "/out"
+	if err := os.Mkdir(out, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTarGz(t, dir+"/a.tar.gz", []tarEntry{{name: "a.txt", typeflag: tar.TypeReg, body: "a"}})
+	data, err := os.ReadFile(dir + "/a.tar.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[len(data)-8] ^= 0xff // the gzip CRC-32
+	if err := os.WriteFile(dir+"/bad.tar.gz", data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := extractInto(t, context.Background(), dir+"/bad.tar.gz", out); err == nil {
+		t.Error("a tar.gz with a wrong checksum was kept")
+	}
+	if got := entries(t, out); len(got) != 0 {
+		t.Errorf("left %v", got)
+	}
+
+	// 100 MiB, 5 MiB + 1 KiB free: a 2 KiB entry would leave less than the 5 MiB kept free
+	writeTarGz(t, dir+"/small.tar.gz", []tarEntry{{name: "s.txt", typeflag: tar.TypeReg, body: strings.Repeat("s", 2048)}})
+	useRoom(t, 100<<20, 5<<20+1024, out)
+	if _, err := extractInto(t, context.Background(), dir+"/small.tar.gz", out); !errors.Is(err, syscall.ENOSPC) {
+		t.Errorf("a small archive past the room: %v, want no room", err)
+	}
+	if got := entries(t, out); len(got) != 0 {
+		t.Errorf("left %v", got)
+	}
+}

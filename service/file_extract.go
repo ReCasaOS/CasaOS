@@ -106,10 +106,8 @@ func (x *extraction) run(ctx context.Context, access *fileaccess.Scope, from, to
 	if x.uid, x.gid, err = ownerOf(parent, rel); err != nil {
 		return err
 	}
-	if declared > 0 {
-		if err := x.checkRoom(parent, rel, uint64(declared)); err != nil {
-			return err
-		}
+	if err := x.checkRoom(parent, rel, uint64(declared)); err != nil { // a tar says nothing: at least the room kept free
+		return err
 	}
 	name, err := newFolder(parent, rel, extractedName(filepath.Base(from)))
 	if err != nil {
@@ -140,10 +138,13 @@ func (x *extraction) run(ctx context.Context, access *fileaccess.Scope, from, to
 	if _, err := archive.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	if err := format.Extract(ctx, &countingReader{f: archive, n: &x.read}, x.entry); err != nil {
+	if err := extractWhole(ctx, format, &countingReader{f: archive, n: &x.read}, x.entry); err != nil {
 		return extractError(err)
 	}
 	if err := ctx.Err(); err != nil { // cancelled while its last entry was written
+		return err
+	}
+	if err := roomLeft(x.room); err != nil { // less than a room check's worth written, past the room
 		return err
 	}
 	if x.skipped > 0 {
@@ -211,6 +212,46 @@ func identify(ctx context.Context, archive *os.File) (archives.Extractor, error)
 		}
 	}
 	return nil, ErrNotArchive
+}
+
+// extractWhole is format.Extract, and for a compressed tar the stream read to its end after the
+// tar's last entry, so that a gzip, bzip2 or xz checksum is checked before the folder is kept.
+func extractWhole(ctx context.Context, format archives.Extractor, src io.Reader, handle archives.FileHandler) error {
+	compressed, ok := format.(archives.CompressedArchive)
+	if !ok {
+		return format.Extract(ctx, src, handle)
+	}
+	rc, err := compressed.Compression.OpenReader(src)
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	if err := compressed.Extraction.Extract(ctx, rc, handle); err != nil {
+		return err
+	}
+	buf := make([]byte, 32<<10)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := rc.Read(buf); err == io.EOF {
+			return nil
+		} else if err != nil {
+			return err
+		}
+	}
+}
+
+// roomLeft is errNoRoom once the disk of f has less than the room kept free.
+func roomLeft(f *os.File) error {
+	free, total, err := extractRoom(f)
+	if err != nil {
+		return err
+	}
+	if free < roomToKeep(total) {
+		return errNoRoom
+	}
+	return nil
 }
 
 // declaredSize is the size a zip or a 7z says its entries have (0 for the others, read as a
