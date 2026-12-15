@@ -66,10 +66,10 @@ func TestTheItemsOfAnEndedTaskAreCounted(t *testing.T) {
 	writeOperateFile(t, root+"/a.txt", "a")
 	to := t.TempDir()
 
-	runOperation(t, model.FileOperate{Type: "copy", Style: "overwrite", To: to, Item: []model.FileItem{{From: root + "/a.txt"}, {From: root + "/gone.txt"}}})
+	runOperation(t, model.FileOperate{Type: "copy", Style: "overwrite", To: to, Item: []model.FileItem{{From: root + "/a.txt", Size: 1}, {From: root + "/gone.txt", Size: 1}}})
 	task, _ := FileQueue.Load(t.Name())
 	items := task.(model.FileOperate).Item
-	if !items[0].Finished || items[1].Finished {
+	if !items[0].Finished || items[0].ProcessedSize != 1 || items[1].Finished {
 		t.Errorf("items ended as %+v, want the first done only", items)
 	}
 
