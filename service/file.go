@@ -174,7 +174,7 @@ func fileOperate(ctx context.Context, k string) {
 	if temp.Type == "delete" {
 		deleteItems(ctx, k, &temp, access, fail)
 	}
-	for i := 0; i < len(temp.Item) && ctx.Err() == nil && temp.Type != "delete"; i++ {
+	for i := 0; i < len(temp.Item) && ctx.Err() == nil && (temp.Type == "copy" || temp.Type == "move"); i++ {
 		v := temp.Item[i]
 		if access != nil {
 			if err := accountOperate(ctx, access, temp.Type, temp.Style, v.From, temp.To); err != nil {
@@ -383,7 +383,7 @@ func CheckFileStatus() {
 				continue
 			}
 			temp := item.(model.FileOperate)
-			if temp.Type == "delete" { // nothing to measure: its items are marked as they go
+			if temp.Type != "copy" && temp.Type != "move" { // the others say their own progress
 				continue
 			}
 			for i := 0; i < len(temp.Item); i++ {
