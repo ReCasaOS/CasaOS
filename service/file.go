@@ -172,6 +172,9 @@ func fileOperate(ctx context.Context, k string) {
 	if temp.Type == "delete" {
 		deleteItems(ctx, k, &temp, access, fail)
 	}
+	if temp.Type == "extract" {
+		extractItems(ctx, k, &temp, access, fail)
+	}
 	for i := 0; i < len(temp.Item) && ctx.Err() == nil && (temp.Type == "copy" || temp.Type == "move"); i++ {
 		v := temp.Item[i]
 		if access != nil {
@@ -249,6 +252,10 @@ func failureCode(kind string, err error) string {
 		return "not_regular"
 	case errors.Is(err, file.ErrLinkOutside):
 		return "outside_roots"
+	case errors.Is(err, ErrEncrypted):
+		return "encrypted"
+	case errors.Is(err, ErrNotArchive):
+		return "not_archive"
 	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
 		return "no_space"
 	case errors.Is(err, fs.ErrPermission), errors.Is(err, syscall.EROFS):
