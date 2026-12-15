@@ -244,6 +244,9 @@ func InitV1Router() http.Handler {
 			v1BatchGroup.DELETE("/:id/task", v1.DeleteOperateFileOrDir)
 			v1BatchGroup.POST("/task", v1.PostOperateFileOrDir) // file/operate
 			v1BatchGroup.GET("", v1.GetDownloadFile)
+			// the archives of Files (CasaOS#335): the formats it extracts, and an extraction
+			v1BatchGroup.GET("/archive", v1.GetArchiveFormats)
+			v1BatchGroup.POST("/extract", v1.PostExtractArchive)
 		}
 		v1ImageGroup := v1Group.Group("/image")
 		v1ImageGroup.Use()

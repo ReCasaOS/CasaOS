@@ -169,7 +169,10 @@ func fileOperate(ctx context.Context, k string) {
 			temp.Item = nil
 		}
 	}
-	for i := 0; i < len(temp.Item) && ctx.Err() == nil; i++ {
+	if temp.Type == "extract" {
+		extractItems(ctx, k, &temp, access, fail)
+	}
+	for i := 0; i < len(temp.Item) && ctx.Err() == nil && (temp.Type == "copy" || temp.Type == "move"); i++ {
 		v := temp.Item[i]
 		if access != nil {
 			if err := accountOperate(ctx, access, temp.Type, temp.Style, v.From, temp.To); err != nil {
@@ -246,6 +249,10 @@ func failureCode(kind string, err error) string {
 		return "not_regular"
 	case errors.Is(err, file.ErrLinkOutside):
 		return "outside_roots"
+	case errors.Is(err, ErrEncrypted):
+		return "encrypted"
+	case errors.Is(err, ErrNotArchive):
+		return "not_archive"
 	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
 		return "no_space"
 	case errors.Is(err, fs.ErrPermission), errors.Is(err, syscall.EROFS):
@@ -412,6 +419,9 @@ func CheckFileStatus() {
 				continue
 			}
 			temp := item.(model.FileOperate)
+			if temp.Type != "copy" && temp.Type != "move" { // the others say their own progress
+				continue
+			}
 			for i := 0; i < len(temp.Item); i++ {
 				if !temp.Item[i].Finished {
 					size, err := progressOf(temp, temp.Item[i].From)

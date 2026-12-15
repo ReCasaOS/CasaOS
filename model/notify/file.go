@@ -19,7 +19,8 @@ type File struct {
 	Id             string `json:"id"`
 	To             string `json:"to"`
 	Type           string `json:"type"`
-	Error          string `json:"error,omitempty"` // a short code when the task stopped on an error (Status FAILED)
-	ItemsDone      int    `json:"items_done"`      // the items of the task done so far (CasaOS#335)
-	ItemsTotal     int    `json:"items_total"`     // all its items: what was selected, each folder one item
+	Error          string `json:"error,omitempty"`   // a short code when the task stopped on an error (Status FAILED)
+	ItemsDone      int    `json:"items_done"`        // the items of the task done so far (CasaOS#335)
+	ItemsTotal     int    `json:"items_total"`       // all its items: what was selected, each folder one item
+	Skipped        int    `json:"skipped,omitempty"` // entries an extraction left out (links, devices, names leading out)
 }
