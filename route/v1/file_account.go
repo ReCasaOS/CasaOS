@@ -228,6 +228,7 @@ func accountDelete(ctx echo.Context, paths []string) error {
 		}
 		return ctx.JSON(http.StatusConflict, model.Result{Success: common_err.TRASH_UNAVAILABLE, Message: common_err.GetMsg(common_err.TRASH_UNAVAILABLE), Data: refused})
 	}
+	asTask := ctx.QueryParam("as_task") == "true"
 	for _, p := range paths {
 		root, rel, err := rooted(ctx, fileaccess.Write, &p, true)
 		if err != nil {
@@ -237,11 +238,18 @@ func accountDelete(ctx echo.Context, paths []string) error {
 			root.Close()
 			return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.MOUNTED_DIRECTIORIES, Message: common_err.GetMsg(common_err.MOUNTED_DIRECTIORIES), Data: common_err.GetMsg(common_err.MOUNTED_DIRECTIORIES)})
 		}
+		if asTask { // all checked first; the task checks each again when it runs
+			root.Close()
+			continue
+		}
 		err = root.RemoveAll(rel)
 		root.Close()
 		if err != nil {
 			return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.FILE_DELETE_ERROR, Message: common_err.GetMsg(common_err.FILE_DELETE_ERROR), Data: err.Error()})
 		}
+	}
+	if asTask {
+		return queueDelete(ctx, paths, ctx.Request().Header.Get("user_id"))
 	}
 	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS)})
 }
