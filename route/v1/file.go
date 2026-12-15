@@ -910,6 +910,23 @@ func queueFileTask(list model.FileOperate) string {
 	return uid
 }
 
+// queueDelete deletes paths for good as a task of the queue (CasaOS#335), once the route has
+// checked them: the dashboard follows it like a copy, and the folder shown is read again
+// when it ends. account is "" for the owner.
+func queueDelete(ctx echo.Context, paths []string, account string) error {
+	for _, p := range paths {
+		if !filepath.IsAbs(p) || filepath.Clean(p) == "/" { // "" would be the service's own folder
+			return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.INVALID_PARAMS, Message: common_err.GetMsg(common_err.INVALID_PARAMS)})
+		}
+	}
+	list := model.FileOperate{Type: "delete", To: filepath.Dir(paths[0]), Account: account}
+	for _, p := range paths {
+		list.Item = append(list.Item, model.FileItem{From: filepath.Clean(p)})
+	}
+	id := queueFileTask(list)
+	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: id})
+}
+
 // @Summary delete file
 // @Produce  application/json
 // @Accept  application/json
@@ -917,6 +934,7 @@ func queueFileTask(list model.FileOperate) string {
 // @Security ApiKeyAuth
 // @Param body body string true "paths eg ["/a/b/c","/d/e/f"]"
 // @Param to_trash query bool false "move to the trash of each disk instead of deleting"
+// @Param as_task query bool false "delete for good as a task of the copy and move queue, answered at once with its id"
 // @Success 200 {string} string "ok"
 // @Router /file/delete [delete]
 func DeleteFile(ctx echo.Context) error {
@@ -946,6 +964,14 @@ func DeleteFile(ctx echo.Context) error {
 	}
 	if ctx.QueryParam("to_trash") == "true" {
 		return moveToTrash(ctx, paths)
+	}
+	if ctx.QueryParam("as_task") == "true" {
+		for _, v := range paths {
+			if err := file.CheckNoMountPoint(v); err != nil {
+				return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.MOUNTED_DIRECTIORIES, Message: common_err.GetMsg(common_err.MOUNTED_DIRECTIORIES), Data: common_err.GetMsg(common_err.MOUNTED_DIRECTIORIES)})
+			}
+		}
+		return queueDelete(ctx, paths, "")
 	}
 
 	for _, v := range paths {

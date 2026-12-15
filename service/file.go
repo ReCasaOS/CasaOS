@@ -169,6 +169,9 @@ func fileOperate(ctx context.Context, k string) {
 			temp.Item = nil
 		}
 	}
+	if temp.Type == "delete" {
+		deleteItems(ctx, k, &temp, access, fail)
+	}
 	if temp.Type == "extract" {
 		extractItems(ctx, k, &temp, access, fail)
 	}
