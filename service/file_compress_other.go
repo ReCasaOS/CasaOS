@@ -4,4 +4,4 @@ package service
 
 import "os"
 
-func renameNoReplace(*os.Root, *os.File, string, string, string) error { return errLinuxOnly }
+func renameNoReplace(*os.File, string, string) error { return errLinuxOnly }

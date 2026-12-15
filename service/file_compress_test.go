@@ -245,3 +245,38 @@ func TestALateCancelLeavesNoArchiveAndAFifoIsLeftOut(t *testing.T) {
 		t.Errorf("left %v", left)
 	}
 }
+
+// The archive is never written inside what it is made of, a link to it included; a long name
+// still fits; a small archive that would eat into the room kept free is not kept.
+func TestAnArchiveStaysOutOfItsItemsAndInTheRoom(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, map[string]string{dir + "/Photos/output/x.txt": "x", dir + "/Kids/k.txt": "k"})
+	if err := os.Symlink(dir+"/Photos/output", dir+"/Kids/alias"); err != nil {
+		t.Fatal(err)
+	}
+	if !ArchiveInside(dir+"/Kids/alias", []string{dir + "/Photos"}) || !ArchiveInside(dir+"/Photos", []string{dir + "/Photos"}) {
+		t.Error("a folder inside an item was taken")
+	}
+	if ArchiveInside(dir+"/Kids", []string{dir + "/Photos", dir + "/Kids/k.txt"}) {
+		t.Error("a folder beside the items was refused")
+	}
+	if err := (&compression{task: "t"}).run(context.Background(), nil, compressTask("zip", "Photos", dir+"/Kids/alias", dir+"/Photos")); !errors.Is(err, errSamePath) {
+		t.Errorf("into a link inside the item: %v, want refused", err)
+	}
+
+	long := strings.Repeat("a", 236)
+	writeFiles(t, map[string]string{dir + "/" + long + ".txt": "l"})
+	if err := (&compression{task: "0123456789abcdef-0123"}).run(context.Background(), nil, compressTask("zip", long, dir, dir+"/"+long+".txt")); err != nil {
+		t.Errorf("a 240-byte name: %v", err)
+	}
+
+	// 100 MiB, 5 MiB + 1 KiB free: even a small archive would leave less than the 5 MiB kept free
+	useRoom(t, 100<<20, 5<<20+1024, dir+"/Kids")
+	err := (&compression{task: "t"}).run(context.Background(), nil, compressTask("tar", "Photos", dir+"/Kids", dir+"/Photos/output/x.txt"))
+	if !errors.Is(err, syscall.ENOSPC) {
+		t.Errorf("a small archive past the room: %v, want no room", err)
+	}
+	if left := leftovers(t, dir+"/Kids"); len(left) != 0 {
+		t.Errorf("left %v", left)
+	}
+}

@@ -2,11 +2,12 @@ package v1
 
 import (
 	"errors"
+	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 
 	"github.com/ReCasaOS/CasaOS-Common/utils/common_err"
 	"github.com/ReCasaOS/CasaOS/model"
@@ -93,11 +94,8 @@ func PostCompressArchive(ctx echo.Context) error {
 			return outsideRoots(ctx, err)
 		}
 		item := filepath.Clean(req.Items[i])
-		// the archive is written in to: never inside what it is made of
-		if req.To == item || strings.HasPrefix(req.To, item+string(filepath.Separator)) {
-			return ctx.JSON(http.StatusConflict, model.Result{Success: common_err.SOURCE_DES_SAME, Message: common_err.GetMsg(common_err.SOURCE_DES_SAME)})
-		}
-		size, err := measured(ctx, item)
+		// the size is not needed (progress counts what is written): only that it is there
+		info, err := statItem(ctx, item)
 		if errors.Is(err, errNotMeasured) {
 			return outsideRoots(ctx, err)
 		}
@@ -105,9 +103,13 @@ func PostCompressArchive(ctx echo.Context) error {
 			return ctx.JSON(http.StatusNotFound, model.Result{Success: common_err.FILE_DOES_NOT_EXIST, Message: common_err.GetMsg(common_err.FILE_DOES_NOT_EXIST)})
 		}
 		if i == 0 {
-			firstIsDir = isFolder(ctx, item)
+			firstIsDir = info.IsDir()
 		}
-		list.Item = append(list.Item, model.FileItem{From: item, Size: size})
+		list.Item = append(list.Item, model.FileItem{From: item})
+	}
+	// the archive is written in to: never inside what it is made of, links followed
+	if service.ArchiveInside(req.To, req.Items) {
+		return ctx.JSON(http.StatusConflict, model.Result{Success: common_err.SOURCE_DES_SAME, Message: common_err.GetMsg(common_err.SOURCE_DES_SAME)})
 	}
 	list.Name = service.ArchiveName(req.Items, firstIsDir)
 	// an account's task reads its folders again when it runs, and runs inside them
@@ -118,17 +120,16 @@ func PostCompressArchive(ctx echo.Context) error {
 	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: id})
 }
 
-// isFolder says whether p is a folder: for an account through the root of its folder.
-func isFolder(ctx echo.Context, p string) bool {
+// statItem is what p is, a link followed as the archive follows a selected one: for an account
+// through the root of its folder. errNotMeasured when p may not be read.
+func statItem(ctx echo.Context, p string) (fs.FileInfo, error) {
 	root, rel, err := rooted(ctx, fileaccess.Read, &p, false)
 	if err != nil {
-		return false
+		return nil, fmt.Errorf("%w: %w", errNotMeasured, err)
 	}
 	if root == nil {
-		info, err := os.Lstat(p)
-		return err == nil && info.IsDir()
+		return os.Stat(p)
 	}
 	defer root.Close()
-	info, err := root.Lstat(rel)
-	return err == nil && info.IsDir()
+	return root.Stat(rel)
 }

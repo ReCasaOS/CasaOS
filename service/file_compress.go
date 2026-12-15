@@ -69,6 +69,9 @@ func (c *compression) run(ctx context.Context, access *fileaccess.Scope, task *m
 	for i, item := range task.Item {
 		items[i] = item.From
 	}
+	if ArchiveInside(task.To, items) { // checked again: links may have changed since it was asked
+		return errSamePath
+	}
 
 	parent, rel, err := openTarget(access, task.To)
 	if err != nil {
@@ -89,7 +92,10 @@ func (c *compression) run(ctx context.Context, access *fileaccess.Scope, task *m
 	if base == "" {
 		base = "Archive"
 	}
-	tmp := fmt.Sprintf(".%s%s.%.8s.partial", base, ext, c.task)
+	if err := roomLeft(dir); err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf(".archive-%.8s.partial", c.task) // short: the final name may be near the limit
 	out, err := parent.OpenFile(path.Join(rel, tmp), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return err
@@ -123,12 +129,15 @@ func (c *compression) run(ctx context.Context, access *fileaccess.Scope, task *m
 	if err := ctx.Err(); err != nil { // cancelled while its last file was written
 		return err
 	}
+	if err := roomLeft(dir); err != nil { // less than a room check's worth written, past the room
+		return err
+	}
 	for n := 1; n <= 1000; n++ {
 		name := base + ext
 		if n > 1 {
 			name = fmt.Sprintf("%s (%d)%s", base, n, ext)
 		}
-		err := renameNoReplace(parent, dir, rel, tmp, name)
+		err := renameNoReplace(dir, tmp, name)
 		if err == nil {
 			done = true
 			return nil
@@ -164,6 +173,24 @@ func writeAccountArchive(ctx context.Context, access *fileaccess.Scope, w io.Wri
 		return fileaccess.ErrPathNotRooted
 	}
 	return cfile.WriteArchiveIn(ctx, w, format, root, folder, filepath.ToSlash(commonRel), rels)
+}
+
+// ArchiveInside says whether the folder to is one of items or inside one, links resolved: an
+// archive written there would be read while it is made.
+func ArchiveInside(to string, items []string) bool {
+	if real, err := filepath.EvalSymlinks(to); err == nil {
+		to = real
+	}
+	for _, item := range items {
+		if real, err := filepath.EvalSymlinks(item); err == nil {
+			item = real
+		}
+		item = filepath.Clean(item)
+		if to == item || strings.HasPrefix(to, item+string(filepath.Separator)) || item == "/" {
+			return true
+		}
+	}
+	return false
 }
 
 // ArchiveName is the name of an archive of one item: its own name, without the extension of
