@@ -50,6 +50,8 @@ type compression struct {
 	task    string
 	written int64 // bytes of the archive written so far
 	since   int64 // since the room was last looked at
+	// cancelled is the task's ctx.Err: a cancel stops the archive inside a big file too
+	cancelled func() error
 }
 
 // run writes the archive under a hidden temporary name in task.To, then gives it its name,
@@ -101,9 +103,10 @@ func (c *compression) run(ctx context.Context, access *fileaccess.Scope, task *m
 			}
 		}
 	}()
-	if err := parent.Lchown(path.Join(rel, tmp), uid, gid); err != nil {
+	if err := out.Chown(uid, gid); err != nil {
 		return err
 	}
+	c.cancelled = ctx.Err
 
 	w := &roomWriter{w: &countingWriter{w: out, n: &c.written}, room: dir, since: &c.since, onCheck: c.report}
 	if access == nil {
@@ -115,6 +118,9 @@ func (c *compression) run(ctx context.Context, access *fileaccess.Scope, task *m
 		return err
 	}
 	if err := out.Close(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil { // cancelled while its last file was written
 		return err
 	}
 	for n := 1; n <= 1000; n++ {
@@ -188,11 +194,14 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 // report tells the queue how much of the archive is written.
 func (c *compression) report() error {
 	FileQueueLock.Lock()
-	defer FileQueueLock.Unlock()
 	if current, ok := FileQueue.Load(c.task); ok {
 		task := current.(model.FileOperate)
 		task.ProcessedSize = c.written
 		FileQueue.Store(c.task, task)
+	}
+	FileQueueLock.Unlock()
+	if c.cancelled != nil {
+		return c.cancelled()
 	}
 	return nil
 }

@@ -36,7 +36,7 @@ type extractRequest struct {
 // folder of a folder it may write, and answers the task's id.
 func PostExtractArchive(ctx echo.Context) error {
 	var req extractRequest
-	if err := ctx.Bind(&req); err != nil || req.Path == "" || req.To == "" {
+	if err := ctx.Bind(&req); err != nil || !filepath.IsAbs(req.Path) || !filepath.IsAbs(req.To) {
 		return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.INVALID_PARAMS, Message: common_err.GetMsg(common_err.INVALID_PARAMS)})
 	}
 	if err := policy(ctx, fileaccess.Read, &req.Path); err != nil {
@@ -76,7 +76,7 @@ type compressRequest struct {
 // folder it may write, and answers the task's id. Never 7z or rar.
 func PostCompressArchive(ctx echo.Context) error {
 	var req compressRequest
-	if err := ctx.Bind(&req); err != nil || len(req.Items) == 0 || req.To == "" || !slices.Contains(service.CompressFormats, req.Format) {
+	if err := ctx.Bind(&req); err != nil || len(req.Items) == 0 || !filepath.IsAbs(req.To) || !slices.Contains(service.CompressFormats, req.Format) {
 		return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.INVALID_PARAMS, Message: common_err.GetMsg(common_err.INVALID_PARAMS)})
 	}
 	if err := policy(ctx, fileaccess.Write, &req.To); err != nil {
@@ -86,6 +86,9 @@ func PostCompressArchive(ctx echo.Context) error {
 	list := model.FileOperate{Type: "compress", To: req.To, Format: req.Format}
 	firstIsDir := false
 	for i := range req.Items {
+		if !filepath.IsAbs(req.Items[i]) {
+			return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.INVALID_PARAMS, Message: common_err.GetMsg(common_err.INVALID_PARAMS)})
+		}
 		if err := policy(ctx, fileaccess.Read, &req.Items[i]); err != nil {
 			return outsideRoots(ctx, err)
 		}

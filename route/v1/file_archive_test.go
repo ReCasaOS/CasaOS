@@ -42,6 +42,11 @@ func TestAnExtractionRunsInTheQueue(t *testing.T) {
 	if b, err := os.ReadFile(data + "/Kids/pics/inside.txt"); err != nil || string(b) != "inside" {
 		t.Errorf("Kids/pics/inside.txt: %q %v", b, err)
 	}
+	for _, body := range []map[string]string{{"path": "", "to": data + "/Kids"}, {"path": "pics.zip", "to": data + "/Kids"}, {"path": data + "/Media/pics.zip", "to": "Kids"}} {
+		if rec := callAs(t, "1", PostExtractArchive, http.MethodPost, "/v1/batch/extract", body); resultCode(t, rec) != common_err.INVALID_PARAMS {
+			t.Errorf("%v: %s", body, rec.Body.String())
+		}
+	}
 }
 
 // An account extracts an archive it may read, only into a folder it may write.
@@ -89,6 +94,16 @@ func TestAnArchiveIsMadeInTheQueue(t *testing.T) {
 	}
 	if _, err := os.Stat(data + "/Kids.zip"); err != nil {
 		t.Errorf("no Kids.zip: %v", err)
+	}
+	for _, body := range []map[string]any{
+		{"items": []string{}, "to": data, "format": "zip"},
+		{"items": []string{""}, "to": data, "format": "zip"},
+		{"items": []string{"Kids"}, "to": data, "format": "zip"},
+		{"items": []string{data + "/Kids"}, "to": "", "format": "zip"},
+	} {
+		if rec := callAs(t, "1", PostCompressArchive, http.MethodPost, "/v1/batch/compress", body); resultCode(t, rec) != common_err.INVALID_PARAMS {
+			t.Errorf("%v: %s", body, rec.Body.String())
+		}
 	}
 	if rec := callAs(t, "1", PostCompressArchive, http.MethodPost, "/v1/batch/compress", map[string]any{"items": []string{data + "/Kids"}, "to": data, "format": "7z"}); resultCode(t, rec) != common_err.INVALID_PARAMS {
 		t.Errorf("a 7z: %s", rec.Body.String())

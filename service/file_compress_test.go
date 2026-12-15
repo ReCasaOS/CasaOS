@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/ReCasaOS/CasaOS/model"
 	"github.com/klauspost/compress/zip"
@@ -163,6 +164,14 @@ func TestAnAccountMakesArchivesOnlyInItsFolders(t *testing.T) {
 	if got := strings.Join(zipNames(t, base+"/w/doc.zip"), ","); got != "doc.txt" {
 		t.Errorf("w/doc.zip holds %s", got)
 	}
+	// several items at the top of its folder
+	writeFiles(t, map[string]string{base + "/r/sub/x.txt": "x"})
+	if err := (&compression{task: "t"}).run(context.Background(), access, compressTask("zip", "Archive", base+"/w", base+"/r/doc.txt", base+"/r/sub")); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(zipNames(t, base+"/w/Archive.zip"), ","); got != "r/doc.txt,r/sub/,r/sub/x.txt" {
+		t.Errorf("w/Archive.zip holds %s", got)
+	}
 	for _, c := range []*model.FileOperate{
 		compressTask("zip", "doc", base+"/r", base+"/r/doc.txt"),
 		compressTask("zip", "o", base+"/w", base+"/outside/o.txt"),
@@ -197,5 +206,42 @@ func TestAnArchiveIsNamedAfterItsItem(t *testing.T) {
 		if got := ArchiveName(c.items, c.dir); got != c.want {
 			t.Errorf("ArchiveName(%v) = %q, want %q", c.items, got, c.want)
 		}
+	}
+}
+
+// A cancel that comes while the last file is written leaves no archive; a FIFO in a folder is left
+// out, and does not hold the task.
+func TestALateCancelLeavesNoArchiveAndAFifoIsLeftOut(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, map[string]string{dir + "/Docs/a.txt": "a"})
+	if err := syscall.Mkfifo(dir+"/Docs/pipe", 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan error, 1)
+	go func() {
+		ended <- (&compression{task: "t"}).run(context.Background(), nil, compressTask("zip", "Docs", dir, dir+"/Docs"))
+	}()
+	select {
+	case err := <-ended:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		unblockFifo(dir + "/Docs/pipe")
+		t.Fatal("a FIFO held the archive")
+	}
+	if got := strings.Join(zipNames(t, dir+"/Docs.zip"), ","); got != "Docs/a.txt" {
+		t.Errorf("Docs.zip holds %s", got)
+	}
+
+	err := (&compression{task: "t"}).run(&lateCancel{Context: context.Background()}, nil, compressTask("tar", "Docs", dir, dir+"/Docs"))
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("a late cancel: %v, want context.Canceled", err)
+	}
+	if _, err := os.Lstat(dir + "/Docs.tar"); err == nil {
+		t.Error("a cancelled archive was named")
+	}
+	if left := leftovers(t, dir); len(left) != 0 {
+		t.Errorf("left %v", left)
 	}
 }
