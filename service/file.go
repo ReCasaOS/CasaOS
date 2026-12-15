@@ -130,6 +130,7 @@ func fileOperate(ctx context.Context, k string) {
 			failed.Finished, failed.Error = true, "internal"
 			FileQueue.Store(k, failed)
 		} else if ok && finished { // a task cancelled meanwhile stays out of the queue
+			temp.ProcessedSize = max(temp.ProcessedSize, task.(model.FileOperate).ProcessedSize) // what the poll saw last
 			FileQueue.Store(k, temp)
 		}
 		FileQueueLock.Unlock()
@@ -142,6 +143,9 @@ func fileOperate(ctx context.Context, k string) {
 
 	temp = list.(model.FileOperate)
 	temp.Item = slices.Clone(temp.Item) // its own: the progress poll writes the queue's copy meanwhile
+	for i := range temp.Item {
+		temp.Item[i].Finished = false // done is what the worker did, not a size the poll saw
+	}
 	// fail logs every failure and keeps the first one's code for the notifier
 	fail := func(from string, err error) {
 		if ctx.Err() != nil {
