@@ -122,6 +122,12 @@ func (x *extraction) run(ctx context.Context, access *fileaccess.Scope, from, to
 		parent.Remove(name)
 		return err
 	}
+	// still the folder it made, empty: one put under that name meanwhile is not touched
+	if names, _ := x.room.Readdirnames(1); len(names) > 0 {
+		x.room.Close()
+		x.dest.Close()
+		return errChangedWhileExtracted
+	}
 	done := false
 	defer func() {
 		if !done { // also on a panic of a decoder: never half an extraction
@@ -138,7 +144,7 @@ func (x *extraction) run(ctx context.Context, access *fileaccess.Scope, from, to
 	if _, err := archive.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	if err := extractWhole(ctx, format, &countingReader{f: archive, n: &x.read}, x.entry); err != nil {
+	if err := extractWhole(ctx, format, &countingReader{f: archive, n: &x.read, cancelled: ctx.Err}, x.entry); err != nil {
 		return extractError(err)
 	}
 	if err := ctx.Err(); err != nil { // cancelled while its last entry was written
@@ -242,6 +248,8 @@ func extractWhole(ctx context.Context, format archives.Extractor, src io.Reader,
 	}
 }
 
+var errChangedWhileExtracted = errors.New("the new folder was replaced before the extraction began")
+
 // roomLeft is errNoRoom once the disk of f has less than the room kept free.
 func roomLeft(f *os.File) error {
 	free, total, err := extractRoom(f)
@@ -337,11 +345,14 @@ func newFolder(parent *os.Root, rel, name string) (string, error) {
 // checkRoom refuses to write need more bytes on the disk of rel below root when that would
 // leave less than roomToKeep.
 func (x *extraction) checkRoom(root *os.Root, rel string, need uint64) error {
-	f, err := root.Open(rel)
+	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0) // a FIFO there would wait
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	if info, err := f.Stat(); err != nil || !info.IsDir() {
+		return errors.Join(err, syscall.ENOTDIR)
+	}
 	free, total, err := extractRoom(f)
 	if err != nil {
 		return err
@@ -548,17 +559,31 @@ func (r *roomWriter) Write(p []byte) (int, error) {
 
 // countingReader counts what is read of the archive, read as a stream or at offsets (zip, 7z).
 type countingReader struct {
-	f *os.File
-	n *atomic.Int64
+	f         *os.File
+	n         *atomic.Int64
+	cancelled func() error // a cancel stops the read too: a skipped entry is still decompressed
 }
 
 func (c *countingReader) Read(p []byte) (int, error) {
+	if err := c.stopped(); err != nil {
+		return 0, err
+	}
 	n, err := c.f.Read(p)
 	c.n.Add(int64(n))
 	return n, err
 }
 
+func (c *countingReader) stopped() error {
+	if c.cancelled == nil {
+		return nil
+	}
+	return c.cancelled()
+}
+
 func (c *countingReader) ReadAt(p []byte, off int64) (int, error) {
+	if err := c.stopped(); err != nil {
+		return 0, err
+	}
 	n, err := c.f.ReadAt(p, off)
 	c.n.Add(int64(n))
 	return n, err

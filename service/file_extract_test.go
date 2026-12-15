@@ -484,6 +484,21 @@ func (c *lateCancel) Err() error {
 	return nil
 }
 
+// cancelOnceWritten is a context cancelled once file exists.
+type cancelOnceWritten struct {
+	context.Context
+	file string
+	seen bool
+}
+
+func (c *cancelOnceWritten) Err() error {
+	if _, err := os.Stat(c.file); err == nil {
+		c.seen = true
+		return context.Canceled
+	}
+	return nil
+}
+
 // A cancel that comes while the last entry is written, or a FIFO in place of the archive, leaves
 // nothing and does not wait.
 func TestALateCancelOrAFifoLeavesNothing(t *testing.T) {
@@ -495,6 +510,14 @@ func TestALateCancelOrAFifoLeavesNothing(t *testing.T) {
 	writeZip(t, dir+"/one.zip", []zipEntry{{name: "a.txt", body: "a"}})
 	if _, err := extractInto(t, &lateCancel{Context: context.Background()}, dir+"/one.zip", out); !errors.Is(err, context.Canceled) {
 		t.Errorf("a late cancel: %v, want context.Canceled", err)
+	}
+	// cancelled once the entry is written: what it wrote goes too
+	written := &cancelOnceWritten{Context: context.Background(), file: out + "/one/a.txt"}
+	if _, err := extractInto(t, written, dir+"/one.zip", out); !errors.Is(err, context.Canceled) {
+		t.Errorf("a cancel after the last entry was written: %v, want context.Canceled", err)
+	}
+	if !written.seen {
+		t.Error("the entry was never written before the cancel")
 	}
 	if err := syscall.Mkfifo(dir+"/pipe.zip", 0o644); err != nil {
 		t.Fatal(err)
