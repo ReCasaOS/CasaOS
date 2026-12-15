@@ -118,7 +118,7 @@ func fileOperateTasks() (list []notify.File, queued bool) {
 		task.TotalSize = temp.TotalSize
 		task.To = temp.To
 		task.Type = temp.Type
-		task.ItemsTotal = len(temp.Item)
+		task.ItemsTotal = max(len(temp.Item), temp.Selected)
 		for _, item := range temp.Item {
 			if item.Finished {
 				task.ItemsDone++

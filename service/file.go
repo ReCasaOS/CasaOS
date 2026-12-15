@@ -159,6 +159,7 @@ func fileOperate(ctx context.Context, k string) {
 			for _, v := range temp.Item {
 				fail(v.From, err)
 			}
+			temp.Selected = len(temp.Item) // the event still counts them
 			temp.Item = nil
 		}
 	}
@@ -167,6 +168,8 @@ func fileOperate(ctx context.Context, k string) {
 		if access != nil {
 			if err := accountOperate(ctx, access, temp.Type, temp.Style, v.From, temp.To); err != nil {
 				fail(v.From, err)
+			} else {
+				temp.Item[i].Finished = true
 			}
 			continue
 		}
@@ -200,6 +203,8 @@ func fileOperate(ctx context.Context, k string) {
 			}
 			if err != nil {
 				fail(v.From, err)
+			} else {
+				temp.Item[i].Finished = true
 			}
 		} else if temp.Type == "copy" {
 			_, statErr := os.Lstat(target) // a link to nothing there is there too
@@ -209,6 +214,8 @@ func fileOperate(ctx context.Context, k string) {
 					file.RemoveAllNoCross(target) // the half copy of a cancelled task
 				}
 				fail(v.From, err)
+			} else {
+				temp.Item[i].Finished = true
 			}
 		}
 	}
