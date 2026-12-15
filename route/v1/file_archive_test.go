@@ -42,6 +42,11 @@ func TestAnExtractionRunsInTheQueue(t *testing.T) {
 	if b, err := os.ReadFile(data + "/Kids/pics/inside.txt"); err != nil || string(b) != "inside" {
 		t.Errorf("Kids/pics/inside.txt: %q %v", b, err)
 	}
+	for _, body := range []map[string]string{{"path": "", "to": data + "/Kids"}, {"path": "pics.zip", "to": data + "/Kids"}, {"path": data + "/Media/pics.zip", "to": "Kids"}} {
+		if rec := callAs(t, "1", PostExtractArchive, http.MethodPost, "/v1/batch/extract", body); resultCode(t, rec) != common_err.INVALID_PARAMS {
+			t.Errorf("%v: %s", body, rec.Body.String())
+		}
+	}
 }
 
 // An account extracts an archive it may read, only into a folder it may write.

@@ -14,8 +14,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/ReCasaOS/CasaOS/pkg/fileaccess"
 	"github.com/klauspost/compress/zip"
@@ -467,4 +469,93 @@ func accountScope(t *testing.T) *fileaccess.Scope {
 		t.Fatal(err)
 	}
 	return access
+}
+
+// lateCancel is a context cancelled once its Err was asked once: after the first entry has begun.
+type lateCancel struct {
+	context.Context
+	asked atomic.Int32
+}
+
+func (c *lateCancel) Err() error {
+	if c.asked.Add(1) > 1 {
+		return context.Canceled
+	}
+	return nil
+}
+
+// A cancel that comes while the last entry is written, or a FIFO in place of the archive, leaves
+// nothing and does not wait.
+func TestALateCancelOrAFifoLeavesNothing(t *testing.T) {
+	dir := t.TempDir()
+	out := dir + "/out"
+	if err := os.Mkdir(out, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeZip(t, dir+"/one.zip", []zipEntry{{name: "a.txt", body: "a"}})
+	if _, err := extractInto(t, &lateCancel{Context: context.Background()}, dir+"/one.zip", out); !errors.Is(err, context.Canceled) {
+		t.Errorf("a late cancel: %v, want context.Canceled", err)
+	}
+	if err := syscall.Mkfifo(dir+"/pipe.zip", 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan error, 1)
+	go func() { _, err := extractInto(t, context.Background(), dir+"/pipe.zip", out); ended <- err }()
+	select {
+	case err := <-ended:
+		if failureCode("extract", err) != "not_regular" {
+			t.Errorf("a FIFO: %v, want not_regular", err)
+		}
+	case <-time.After(5 * time.Second):
+		unblockFifo(dir + "/pipe.zip")
+		t.Fatal("a FIFO held the extraction")
+	}
+	if got := entries(t, out); len(got) != 0 {
+		t.Errorf("left %v", got)
+	}
+}
+
+// A failed extraction empties the folder it made, and removes it only while its name is still it:
+// a folder an account renamed in its place is kept.
+func TestAFailedExtractionRemovesOnlyItsOwnFolder(t *testing.T) {
+	dir := t.TempDir()
+	parent, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	if err := os.Mkdir(dir+"/pics", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	x := &extraction{}
+	if x.dest, err = parent.OpenRoot("pics"); err != nil {
+		t.Fatal(err)
+	}
+	defer x.dest.Close()
+	if x.room, err = x.dest.Open("."); err != nil {
+		t.Fatal(err)
+	}
+	defer x.room.Close()
+	if err := x.dest.WriteFile("half.txt", []byte("h"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// the account renames the new folder, then gives its name to another of its folders
+	if err := os.Rename(dir+"/pics", dir+"/saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir+"/pics", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/pics/important.txt", []byte("i"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	x.removeNew(parent, "pics")
+
+	if _, err := os.Stat(dir + "/pics/important.txt"); err != nil {
+		t.Errorf("the other folder lost important.txt: %v", err)
+	}
+	if got := entries(t, dir+"/saved"); len(got) != 0 {
+		t.Errorf("the extraction's folder still holds %v", got)
+	}
 }

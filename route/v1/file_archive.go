@@ -32,7 +32,7 @@ type extractRequest struct {
 // folder of a folder it may write, and answers the task's id.
 func PostExtractArchive(ctx echo.Context) error {
 	var req extractRequest
-	if err := ctx.Bind(&req); err != nil || req.Path == "" || req.To == "" {
+	if err := ctx.Bind(&req); err != nil || !filepath.IsAbs(req.Path) || !filepath.IsAbs(req.To) {
 		return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.INVALID_PARAMS, Message: common_err.GetMsg(common_err.INVALID_PARAMS)})
 	}
 	if err := policy(ctx, fileaccess.Read, &req.Path); err != nil {

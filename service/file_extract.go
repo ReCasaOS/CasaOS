@@ -17,6 +17,7 @@ import (
 	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
 	"github.com/ReCasaOS/CasaOS/model"
 	"github.com/ReCasaOS/CasaOS/pkg/fileaccess"
+	"github.com/ReCasaOS/CasaOS/pkg/utils/file"
 	"github.com/bodgit/sevenzip"
 	"github.com/klauspost/compress/zip"
 	"github.com/mholt/archives"
@@ -75,6 +76,8 @@ type extraction struct {
 	gid     int
 	dest    *os.Root // the new folder
 	room    *os.File // the new folder, opened to look at its disk's room
+	// cancelled is the task's ctx.Err: a cancel stops the extraction inside an entry too
+	cancelled func() error
 }
 
 // run extracts the archive from into a new folder of to, named after it. Whatever goes wrong
@@ -112,31 +115,36 @@ func (x *extraction) run(ctx context.Context, access *fileaccess.Scope, from, to
 	if err != nil {
 		return err
 	}
+	if x.dest, err = parent.OpenRoot(name); err != nil {
+		parent.Remove(name) // new and empty
+		return err
+	}
+	if x.room, err = x.dest.Open("."); err != nil {
+		x.dest.Close()
+		parent.Remove(name)
+		return err
+	}
 	done := false
 	defer func() {
 		if !done { // also on a panic of a decoder: never half an extraction
-			if rmErr := parent.RemoveAll(name); rmErr != nil {
-				logger.Error("could not remove a failed extraction", zap.String("folder", name), zap.Error(rmErr))
-			}
+			x.removeNew(parent, name)
 		}
+		x.room.Close()
+		x.dest.Close()
 	}()
-	if err := parent.Lchown(name, x.uid, x.gid); err != nil {
+	x.cancelled = ctx.Err
+	if err := x.room.Chown(x.uid, x.gid); err != nil {
 		return err
 	}
-	if x.dest, err = parent.OpenRoot(name); err != nil {
-		return err
-	}
-	defer x.dest.Close()
-	if x.room, err = x.dest.Open("."); err != nil {
-		return err
-	}
-	defer x.room.Close()
 
 	if _, err := archive.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
 	if err := format.Extract(ctx, &countingReader{f: archive, n: &x.read}, x.entry); err != nil {
 		return extractError(err)
+	}
+	if err := ctx.Err(); err != nil { // cancelled while its last entry was written
+		return err
 	}
 	if x.skipped > 0 {
 		logger.Info("extraction left entries out", zap.String("archive", from), zap.Int("entries", x.skipped))
@@ -146,16 +154,29 @@ func (x *extraction) run(ctx context.Context, access *fileaccess.Scope, from, to
 }
 
 // openArchive opens from for reading: for an account through the root of its folder.
-func openArchive(access *fileaccess.Scope, from string) (*os.File, error) {
+// Opened without waiting, and only a regular file: a FIFO with no writer would hold the queue.
+func openArchive(access *fileaccess.Scope, from string) (f *os.File, err error) {
 	if access == nil {
-		return os.Open(from)
+		f, err = os.OpenFile(from, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	} else {
+		root, _, rel, rootErr := access.Root(fileaccess.Read, from, false)
+		if rootErr != nil {
+			return nil, rootErr
+		}
+		defer root.Close()
+		f, err = root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	}
-	root, _, rel, err := access.Root(fileaccess.Read, from, false)
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
-	return root.Open(rel)
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		f.Close()
+		if err == nil {
+			err = file.ErrNotRegular
+		}
+		return nil, err
+	}
+	return f, nil
 }
 
 // openTarget is the root the new folder is made in, and to relative to it: for an account
@@ -420,15 +441,42 @@ func (x *extraction) mkdirs(dir string) error {
 }
 
 // report tells the queue how much of the archive is read, for the dashboard's bar.
+// It stops the extraction once cancelled, between two entries and inside a big one.
 func (x *extraction) report() error {
 	FileQueueLock.Lock()
-	defer FileQueueLock.Unlock()
 	if current, ok := FileQueue.Load(x.task); ok {
 		task := current.(model.FileOperate)
 		task.ProcessedSize = min(x.read.Load(), task.TotalSize)
 		FileQueue.Store(x.task, task)
 	}
+	FileQueueLock.Unlock()
+	if x.cancelled != nil {
+		return x.cancelled()
+	}
 	return nil
+}
+
+// removeNew removes the folder an extraction made, through its own handle: what it holds, then
+// the folder by name only while that name is still this folder (an account may rename both).
+func (x *extraction) removeNew(parent *os.Root, name string) {
+	if d, err := x.dest.Open("."); err == nil {
+		names, _ := d.Readdirnames(-1)
+		d.Close()
+		for _, n := range names {
+			if err := x.dest.RemoveAll(n); err != nil {
+				logger.Error("could not remove a failed extraction", zap.String("folder", name), zap.Error(err))
+			}
+		}
+	}
+	made, err := x.room.Stat()
+	if err != nil {
+		return
+	}
+	if now, err := parent.Lstat(name); err == nil && os.SameFile(made, now) {
+		if err := parent.Remove(name); err != nil {
+			logger.Error("could not remove a failed extraction", zap.String("folder", name), zap.Error(err))
+		}
+	}
 }
 
 // roomWriter writes an entry and, every extractCheckEvery bytes, looks at the room left: an
@@ -450,7 +498,9 @@ func (r *roomWriter) Write(p []byte) (int, error) {
 		if free < roomToKeep(total) {
 			return n, errNoRoom
 		}
-		r.x.report()
+		if err := r.x.report(); err != nil {
+			return n, err
+		}
 	}
 	return n, err
 }
