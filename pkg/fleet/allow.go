@@ -58,6 +58,10 @@ var allowed = []struct {
 	{"PUT", "/v2/app_management/compose/{id}/status", false},
 	{"PATCH", "/v2/app_management/compose/{id}", false},
 	{"POST", "/v2/app_management/compose/updates", false},
+	// not a route of the box: the member installs the app {id} of its own store (member.go, install). The compose
+	// route itself is not in the table, so a master never hands a box a compose file.
+	// slow: the member makes two calls of up to a minute each, and the master must not give up before it
+	{"POST", installRoute, true},
 	{"POST", "/v2/app_management/image-updates", true},
 	{"POST", "/v2/virt_management/vms/{id}/{action}", false},
 	{"POST", "/v2/app_management/backup/schedules/run", false},

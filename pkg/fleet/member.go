@@ -629,16 +629,53 @@ func (f *Fleet) execute(req frame) frame {
 	if len(req.Body) > MaxBody {
 		return problem(http.StatusRequestEntityTooLarge, "the request body is too big to relay")
 	}
+	if route, id := routeOf(req.Method, req.Path); route == "POST "+installRoute {
+		return f.install(gw, id)
+	}
+	return f.ask(gw, req.Method, req.Path, stripToken(req.Query), req.Headers, req.Body, timeouts(slow))
+}
+
+// installRoute is the one row of the table that is not a route of the box.
+const installRoute = "/v2/app_management/apps/{id}/install"
+
+// maxAppID bounds the name of a store app.
+const maxAppID = 128
+
+// install installs the app id of this box's own store, as its dashboard does:
+// the store's compose file is read here and handed to the install route, with
+// the port check on. Nothing of the master's request but the id is used: its
+// query and its body are dropped, so what gets installed is what this box's
+// store holds under that id, or nothing.
+func (f *Fleet) install(gw GatewayInfo, id string) frame {
+	// The table already let only an {id} through (idSegment: no slash, no escape, never "." or ".."). Checked
+	// again here, where the id is joined into another path, and bounded: nothing is asked of the box otherwise.
+	if len(id) > maxAppID || !idSegment.MatchString(id) || id == ".." {
+		return problem(http.StatusBadRequest, "this is not the name of a store app")
+	}
+	app := f.ask(gw, http.MethodGet, "/v2/app_management/apps/"+id+"/compose", "", map[string]string{"Accept": "application/yaml"}, nil, timeouts(false))
+	if app.Status != http.StatusOK {
+		return app
+	}
+	// the store answers its YAML as plain text; a JSON answer is its other view of the app, not a compose file
+	if ct := app.Headers["Content-Type"]; !strings.HasPrefix(ct, "text/plain") && !strings.HasPrefix(ct, "application/yaml") {
+		return problem(http.StatusBadGateway, "this box's store did not answer a compose file")
+	}
+	headers := map[string]string{"Content-Type": "application/yaml", "Accept": "application/json"}
+	return f.ask(gw, http.MethodPost, "/v2/app_management/compose", "check_port_conflict=true", headers, app.Body, timeouts(false))
+}
+
+// ask sends one request to this box's own gateway, with the internal identity.
+func (f *Fleet) ask(gw GatewayInfo, method, path, query string, headers map[string]string, body []byte, timeout time.Duration) frame {
 	// Build the URL from its parts, never by joining strings: Allowed has
 	// already refused a path with a delimiter or an escape in it, and the
 	// query is re-encoded here, so nothing in the frame can graft on a
 	// second route or a query the member did not mean to send.
 	target := *gw.Public
-	target.Path = req.Path
-	target.RawQuery = stripToken(req.Query)
-	ctx, cancel := context.WithTimeout(context.Background(), timeouts(slow))
+	target.Path = path
+	target.RawQuery = query
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	hreq, err := http.NewRequestWithContext(ctx, req.Method, target.String(), bytes.NewReader(req.Body))
+	hreq, err := http.NewRequestWithContext(ctx, method, target.String(), bytes.NewReader(body))
 	if err != nil {
 		return problem(http.StatusBadRequest, "the relayed request is malformed")
 	}
@@ -646,7 +683,7 @@ func (f *Fleet) execute(req frame) frame {
 		hreq.Header.Set("Authorization", auth)
 	}
 	for _, h := range []string{"Content-Type", "Accept"} {
-		if v := req.Headers[h]; v != "" {
+		if v := headers[h]; v != "" {
 			hreq.Header.Set(h, v)
 		}
 	}
@@ -655,14 +692,14 @@ func (f *Fleet) execute(req frame) frame {
 		return problem(http.StatusBadGateway, "this box's gateway did not answer: "+err.Error())
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxBody+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxBody+1))
 	if err != nil {
 		return problem(http.StatusBadGateway, "this box's gateway did not answer: "+err.Error())
 	}
-	if len(body) > MaxBody {
+	if len(data) > MaxBody {
 		return problem(http.StatusBadGateway, "the answer is too big to relay")
 	}
-	return frame{Status: resp.StatusCode, Headers: map[string]string{"Content-Type": resp.Header.Get("Content-Type")}, Body: body}
+	return frame{Status: resp.StatusCode, Headers: map[string]string{"Content-Type": resp.Header.Get("Content-Type")}, Body: data}
 }
 
 // problem is an answer the member makes itself, in the envelope's shape.
