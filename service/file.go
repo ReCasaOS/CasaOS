@@ -18,6 +18,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -140,6 +141,7 @@ func fileOperate(ctx context.Context, k string) {
 	}
 
 	temp = list.(model.FileOperate)
+	temp.Item = slices.Clone(temp.Item) // its own: the progress poll writes the queue's copy meanwhile
 	// fail logs every failure and keeps the first one's code for the notifier
 	fail := func(from string, err error) {
 		if ctx.Err() != nil {
@@ -219,6 +221,11 @@ func fileOperate(ctx context.Context, k string) {
 			}
 		}
 	}
+	var done int64
+	for _, item := range temp.Item {
+		done += item.ProcessedSize
+	}
+	temp.ProcessedSize = max(temp.ProcessedSize, done)
 	temp.Finished = true
 	finished = true
 }
