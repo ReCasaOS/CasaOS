@@ -638,12 +638,20 @@ func (f *Fleet) execute(req frame) frame {
 // installRoute is the one row of the table that is not a route of the box.
 const installRoute = "/v2/app_management/apps/{id}/install"
 
+// maxAppID bounds the name of a store app.
+const maxAppID = 128
+
 // install installs the app id of this box's own store, as its dashboard does:
 // the store's compose file is read here and handed to the install route, with
 // the port check on. Nothing of the master's request but the id is used: its
 // query and its body are dropped, so what gets installed is what this box's
 // store holds under that id, or nothing.
 func (f *Fleet) install(gw GatewayInfo, id string) frame {
+	// The table already let only an {id} through (idSegment: no slash, no escape, never "." or ".."). Checked
+	// again here, where the id is joined into another path, and bounded: nothing is asked of the box otherwise.
+	if len(id) > maxAppID || !idSegment.MatchString(id) || id == ".." {
+		return problem(http.StatusBadRequest, "this is not the name of a store app")
+	}
 	app := f.ask(gw, http.MethodGet, "/v2/app_management/apps/"+id+"/compose", "", map[string]string{"Accept": "application/yaml"}, nil, timeouts(false))
 	if app.Status != http.StatusOK {
 		return app

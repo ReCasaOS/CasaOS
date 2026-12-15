@@ -97,3 +97,34 @@ func TestMemberInstallsNothingItsStoreDoesNotHold(t *testing.T) {
 		}
 	}
 }
+
+// An id that is not one plain segment never reaches the box's gateway, even
+// sent by a master that skipped its own check: it would turn the store's route
+// into another one.
+func TestMemberInstallRefusesAnIDThatIsNotAStoreName(t *testing.T) {
+	shortWaits(t)
+	master, _ := newMaster(t)
+	gw := &storeGateway{storeType: "text/plain; charset=UTF-8"}
+	member := newMember(t, gw)
+	code := join(t, master, member, "Maison")
+	for _, id := range []string{"..", ".", "", "%2e%2e", "..%2fcompose", "a%2fb", "a/b", "plex?x", "plex#x", "-plex", "a b", strings.Repeat("a", maxAppID+1)} {
+		res, err := master.rawRelay(code.BoxID, frame{Method: "POST", Path: "/v2/app_management/apps/" + id + "/install"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Status != 403 && res.Status != 400 {
+			t.Errorf("id %q = %d %s", id, res.Status, res.Body)
+		}
+		if _, err := master.Relay(context.Background(), code.BoxID, "POST", "/v2/app_management/apps/"+id+"/install", "", "", nil); err != ErrNotAllowed && len(id) <= maxAppID {
+			t.Errorf("the master relayed id %q: %v", id, err)
+		}
+	}
+	if got := gw.requests(); len(got) != 0 {
+		t.Fatalf("the gateway saw %+v", got)
+	}
+	// the longest name the member takes is asked of the store
+	res, err := master.rawRelay(code.BoxID, frame{Method: "POST", Path: "/v2/app_management/apps/" + strings.Repeat("a", maxAppID) + "/install"})
+	if err != nil || res.Status != 404 || len(gw.requests()) != 1 {
+		t.Fatalf("%+v %v", res, err)
+	}
+}
