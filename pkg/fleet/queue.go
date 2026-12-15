@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -47,6 +48,7 @@ type queue struct {
 	mu       sync.Mutex
 	draining map[string]bool // the boxes a drain runs for
 	again    map[string]bool // the boxes whose tunnel attached during that drain: it runs once more
+	sending  map[string]bool // the actions a drain took and is sending; true once one was cancelled meanwhile
 }
 
 func (f *Fleet) queuePath() string { return filepath.Join(f.Root, StateDir, "queue.json") }
@@ -129,6 +131,13 @@ func (f *Fleet) CancelWaiting(id string) error {
 		return err
 	}
 	if !ok {
+		// It is leaving right now, so it is too late to say it was cancelled. But if the box takes nothing, it
+		// must not wait again.
+		f.queue.mu.Lock()
+		if _, leaving := f.queue.sending[id]; leaving {
+			f.queue.sending[id] = true
+		}
+		f.queue.mu.Unlock()
 		return ErrNoWaiting
 	}
 	f.noteWaiting(KindQueueCancelled, w)
@@ -258,7 +267,16 @@ func (f *Fleet) drainOnce(boxID string) {
 		}
 		// The action leaves the file before it leaves the master: a crash, a
 		// lost answer or a tunnel that drops after the send never sends it twice.
-		w, ok, err := f.takeWaiting(waits)
+		w, ok, err := f.takeWaiting(func(w Waiting) bool {
+			if !waits(w) {
+				return false
+			}
+			if f.queue.sending == nil {
+				f.queue.sending = map[string]bool{}
+			}
+			f.queue.sending[w.ID] = false // under queue.mu, with the take: a cancel from now on is seen
+			return true
+		})
 		if err != nil {
 			f.Log("fleet: cannot take a waiting action, it stays unsent", err)
 		}
@@ -272,22 +290,36 @@ func (f *Fleet) drainOnce(boxID string) {
 		case errors.Is(err, ErrOffline): // the box left again before the send: it waits for the next attach
 			f.putBack(w, key)
 			return
-		case errors.Is(err, ErrBusy), err == nil && (res.Status == http.StatusBadGateway || res.Status == http.StatusServiceUnavailable):
-			// the box took nothing: too many requests in flight, or its own services are not up yet. The next minute tries again.
+		case errors.Is(err, ErrBusy), err == nil && res.Status == http.StatusServiceUnavailable && bytes.Contains(res.Body, []byte(ErrBusy.Error())):
+			// the box took nothing, it had too many requests in flight: the next minute tries again
 			if w.Tries++; w.Tries < queueTries {
 				f.putBack(w, key)
 			} else {
+				f.sent(w.ID)
 				f.noteWaiting(KindQueueFailed, w)
 			}
 			return
 		case errors.Is(err, ErrNoBox): // the box was removed or the master turned off meanwhile: the journal says that
+			f.sent(w.ID)
 			return
-		case err != nil: // nothing else is expected here; it is not sent again
+		case err != nil, res.Status == http.StatusBadGateway, res.Status == http.StatusServiceUnavailable:
+			// A 502 or a 503 can come after the box already handled the action: it is not sent again.
+			f.sent(w.ID)
 			f.noteWaiting(KindQueueFailed, w)
 			return
 		}
+		f.sent(w.ID)
 		f.noteWaiting(KindQueueSent, w)
 	}
+}
+
+// sent ends the sending of one action; true when it was cancelled meanwhile.
+func (f *Fleet) sent(id string) bool {
+	f.queue.mu.Lock()
+	defer f.queue.mu.Unlock()
+	cancelled := f.queue.sending[id]
+	delete(f.queue.sending, id)
+	return cancelled
 }
 
 // keyOf is the hash of the key the box has now; ok is false when the master is off or the box is gone.
@@ -304,6 +336,10 @@ func (f *Fleet) keyOf(boxID string) (string, bool) {
 // the box was removed, given a new code (key is the one it had when w was
 // taken) or the master turned off meanwhile: what waited was dropped then.
 func (f *Fleet) putBack(w Waiting, key string) {
+	if f.sent(w.ID) { // cancelled while it was being sent, and it did not leave
+		f.noteWaiting(KindQueueCancelled, w)
+		return
+	}
 	f.queue.mu.Lock()
 	defer f.queue.mu.Unlock()
 	if now, ok := f.keyOf(w.Box); !ok || now != key {

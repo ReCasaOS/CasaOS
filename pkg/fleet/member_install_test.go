@@ -13,6 +13,7 @@ type storeGateway struct {
 	mu        sync.Mutex
 	got       []seen
 	storeType string // the Content-Type the store answers plex's compose with
+	installed int    // what the box answers when asked whether it has plex: 404 when zero
 }
 
 const plexCompose = "name: plex\nservices:\n  plex:\n    image: plex:1\n"
@@ -21,9 +22,16 @@ func (g *storeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := readAll(r)
 	g.mu.Lock()
 	g.got = append(g.got, seen{r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Authorization"), r.Header.Get("Accept"), r.Header.Get("Content-Type"), body})
-	storeType := g.storeType
+	storeType, installed := g.storeType, g.installed
 	g.mu.Unlock()
 	switch {
+	case r.Method == "GET" && r.URL.Path == "/v2/app_management/compose/plex":
+		if installed == 0 {
+			installed = http.StatusNotFound
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(installed)
+		w.Write([]byte(`{"message":"the box's own answer"}`))
 	case r.Method == "GET" && r.URL.Path == "/v2/app_management/apps/plex/compose":
 		w.Header().Set("Content-Type", storeType)
 		w.Write([]byte(plexCompose))
@@ -59,13 +67,16 @@ func TestMemberInstallsAnAppOfItsOwnStore(t *testing.T) {
 		t.Fatalf("%+v %v", res, err)
 	}
 	got := gw.requests()
-	if len(got) != 2 {
+	if len(got) != 3 {
 		t.Fatalf("%+v", got)
+	}
+	if g := got[1]; g.Method != "GET" || g.Path != "/v2/app_management/compose/plex" || g.Query != "" || g.Authorization != "Internal s3cret" || len(g.Body) != 0 {
+		t.Fatalf("the box was asked %+v", g)
 	}
 	if g := got[0]; g.Method != "GET" || g.Path != "/v2/app_management/apps/plex/compose" || g.Query != "" || g.Accept != "application/yaml" || g.Authorization != "Internal s3cret" || len(g.Body) != 0 {
 		t.Fatalf("the store was asked %+v", g)
 	}
-	if g := got[1]; g.Method != "POST" || g.Path != "/v2/app_management/compose" || g.Query != "check_port_conflict=true" || g.ContentType != "application/yaml" || g.Authorization != "Internal s3cret" || string(g.Body) != plexCompose {
+	if g := got[2]; g.Method != "POST" || g.Path != "/v2/app_management/compose" || g.Query != "check_port_conflict=true" || g.ContentType != "application/yaml" || g.Authorization != "Internal s3cret" || string(g.Body) != plexCompose {
 		t.Fatalf("the install got %+v", g)
 	}
 }
@@ -90,6 +101,33 @@ func TestMemberInstallsNothingItsStoreDoesNotHold(t *testing.T) {
 	// the compose route itself is not relayed
 	if _, err := master.Relay(ctx, code.BoxID, "POST", "/v2/app_management/compose", "", "application/yaml", []byte(plexCompose)); err != ErrNotAllowed {
 		t.Fatalf("a compose file was relayed: %v", err)
+	}
+	for _, g := range gw.requests() {
+		if g.Method != "GET" {
+			t.Fatalf("the gateway got %+v", g)
+		}
+	}
+}
+
+// A box that already has the app keeps it as it is: its compose file and its
+// settings are not replaced by the store's. Nothing is installed either when
+// the box cannot say whether it has the app.
+func TestMemberInstallLeavesAnAppTheBoxAlreadyHas(t *testing.T) {
+	shortWaits(t)
+	master, _ := newMaster(t)
+	gw := &storeGateway{storeType: "text/plain; charset=UTF-8", installed: http.StatusOK}
+	member := newMember(t, gw)
+	code := join(t, master, member, "Maison")
+	res, err := master.Relay(context.Background(), code.BoxID, "POST", "/v2/app_management/apps/plex/install", "", "", nil)
+	if err != nil || res.Status != 409 || string(res.Body) != `{"message":"already installed on this box"}` {
+		t.Fatalf("%+v %v", res, err)
+	}
+	gw.mu.Lock()
+	gw.installed = http.StatusInternalServerError
+	gw.mu.Unlock()
+	res, err = master.Relay(context.Background(), code.BoxID, "POST", "/v2/app_management/apps/plex/install", "", "", nil)
+	if err != nil || res.Status != 500 {
+		t.Fatalf("%+v %v", res, err)
 	}
 	for _, g := range gw.requests() {
 		if g.Method != "GET" {
