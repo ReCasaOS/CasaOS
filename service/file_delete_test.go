@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -47,5 +48,30 @@ func TestRemoveTreeStopsWhenCancelledAndRemovesLinksNotTargets(t *testing.T) {
 	}
 	if _, err := os.Stat(outside + "/keep.txt"); err != nil {
 		t.Errorf("the link's target lost keep.txt: %v", err)
+	}
+}
+
+// An empty folder that cannot be read is still removed; a path that is not absolute never is.
+func TestAnEmptyFolderIsDeletedAndARelativePathNever(t *testing.T) {
+	dir := t.TempDir()
+	locked := filepath.Join(dir, "locked")
+	if err := os.Mkdir(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := removeTree(context.Background(), root, "locked"); err != nil {
+		t.Errorf("an empty folder it cannot read: %v", err)
+	}
+	if _, err := os.Lstat(locked); !os.IsNotExist(err) {
+		t.Errorf("locked is still there: %v", err)
+	}
+	for _, p := range []string{"", ".", "Kids", "/"} {
+		if err := deleteOne(context.Background(), nil, p); !errors.Is(err, fs.ErrInvalid) {
+			t.Errorf("deleteOne(%q) = %v, want refused", p, err)
+		}
 	}
 }

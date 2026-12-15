@@ -914,6 +914,11 @@ func queueFileTask(list model.FileOperate) string {
 // checked them: the dashboard follows it like a copy, and the folder shown is read again
 // when it ends. account is "" for the owner.
 func queueDelete(ctx echo.Context, paths []string, account string) error {
+	for _, p := range paths {
+		if !filepath.IsAbs(p) || filepath.Clean(p) == "/" { // "" would be the service's own folder
+			return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.INVALID_PARAMS, Message: common_err.GetMsg(common_err.INVALID_PARAMS)})
+		}
+	}
 	list := model.FileOperate{Type: "delete", To: filepath.Dir(paths[0]), Account: account}
 	for _, p := range paths {
 		list.Item = append(list.Item, model.FileItem{From: filepath.Clean(p)})

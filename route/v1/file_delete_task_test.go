@@ -42,6 +42,18 @@ func TestADeleteAsATaskRunsInTheQueue(t *testing.T) {
 	if _, err := os.Stat(data + "/Other/o.txt"); err != nil {
 		t.Errorf("deleting the link reached Other: %v", err)
 	}
+	// already gone is deleted
+	rec = callAs(t, "1", DeleteFile, http.MethodDelete, "/v1/batch?as_task=true", []string{data + "/Kids/gone"})
+	if task := waitTask(t, queuedID(t, rec.Body.Bytes())); task.Error != "" || !task.Item[0].Finished {
+		t.Errorf("deleting what is gone ended as %+v", task)
+	}
+	// a path that is not absolute is refused before anything is queued (here by the managed roots first)
+	for _, p := range []string{"", "Kids", "/"} {
+		rec = callAs(t, "1", DeleteFile, http.MethodDelete, "/v1/batch?as_task=true", []string{p})
+		if resultCode(t, rec) == common_err.SUCCESS {
+			t.Errorf("deleting %q: %s", p, rec.Body.String())
+		}
+	}
 }
 
 // An account's delete as a task stays in the folders it may write, checked when asked and again when it runs.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -18,7 +19,7 @@ import (
 // entries; what is already deleted stays deleted.
 func deleteItems(ctx context.Context, k string, task *model.FileOperate, access *fileaccess.Scope, fail func(string, error)) {
 	for i := 0; i < len(task.Item) && ctx.Err() == nil; i++ {
-		if err := deleteOne(ctx, access, task.Item[i].From); err != nil {
+		if err := deleteOne(ctx, access, task.Item[i].From); err != nil && !errors.Is(err, fs.ErrNotExist) { // already gone is deleted
 			fail(task.Item[i].From, err)
 			continue
 		}
@@ -38,6 +39,9 @@ func deleteItems(ctx context.Context, k string, task *model.FileOperate, access 
 // deleteOne deletes from: for an account through the root of its folder, checked against its
 // folders as they are now; never a folder that holds a mounted disk.
 func deleteOne(ctx context.Context, access *fileaccess.Scope, from string) error {
+	if !filepath.IsAbs(from) || filepath.Clean(from) == "/" {
+		return fs.ErrInvalid
+	}
 	if access != nil {
 		root, folder, rel, err := access.Root(fileaccess.Write, from, true)
 		if err != nil {
@@ -74,6 +78,9 @@ func removeTree(ctx context.Context, root *os.Root, rel string) error {
 		return err
 	}
 	if info.IsDir() {
+		if root.Remove(rel) == nil { // empty: gone, even when it cannot be read
+			return nil
+		}
 		for {
 			// read again from the start each time: entries are removed while it is read
 			dir, err := root.Open(rel)
