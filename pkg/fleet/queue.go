@@ -294,8 +294,9 @@ func (f *Fleet) drainOnce(boxID string) {
 			// the box took nothing, it had too many requests in flight: the next minute tries again
 			if w.Tries++; w.Tries < queueTries {
 				f.putBack(w, key)
+			} else if f.sent(w.ID) { // cancelled during this last try
+				f.noteWaiting(KindQueueCancelled, w)
 			} else {
-				f.sent(w.ID)
 				f.noteWaiting(KindQueueFailed, w)
 			}
 			return
@@ -317,6 +318,11 @@ func (f *Fleet) drainOnce(boxID string) {
 func (f *Fleet) sent(id string) bool {
 	f.queue.mu.Lock()
 	defer f.queue.mu.Unlock()
+	return f.sentLocked(id)
+}
+
+// sentLocked is sent for a caller that holds queue.mu.
+func (f *Fleet) sentLocked(id string) bool {
 	cancelled := f.queue.sending[id]
 	delete(f.queue.sending, id)
 	return cancelled
@@ -336,11 +342,13 @@ func (f *Fleet) keyOf(boxID string) (string, bool) {
 // the box was removed, given a new code (key is the one it had when w was
 // taken) or the master turned off meanwhile: what waited was dropped then.
 func (f *Fleet) putBack(w Waiting, key string) {
-	if f.sent(w.ID) { // cancelled while it was being sent, and it did not leave
+	// One lock from the end of the sending to the save: a cancel finds the action either being sent or in the file.
+	f.queue.mu.Lock()
+	if f.sentLocked(w.ID) { // cancelled while it was being sent, and it did not leave
+		f.queue.mu.Unlock()
 		f.noteWaiting(KindQueueCancelled, w)
 		return
 	}
-	f.queue.mu.Lock()
 	defer f.queue.mu.Unlock()
 	if now, ok := f.keyOf(w.Box); !ok || now != key {
 		return
