@@ -14,9 +14,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -128,6 +130,7 @@ func fileOperate(ctx context.Context, k string) {
 			failed.Finished, failed.Error = true, "internal"
 			FileQueue.Store(k, failed)
 		} else if ok && finished { // a task cancelled meanwhile stays out of the queue
+			temp.ProcessedSize = max(temp.ProcessedSize, min(task.(model.FileOperate).ProcessedSize, temp.TotalSize)) // what the poll saw last, never past the total
 			FileQueue.Store(k, temp)
 		}
 		FileQueueLock.Unlock()
@@ -139,6 +142,10 @@ func fileOperate(ctx context.Context, k string) {
 	}
 
 	temp = list.(model.FileOperate)
+	temp.Item = slices.Clone(temp.Item) // its own: the progress poll writes the queue's copy meanwhile
+	for i := range temp.Item {
+		temp.Item[i].Finished = false // done is what the worker did, not a size the poll saw
+	}
 	// fail logs every failure and keeps the first one's code for the notifier
 	fail := func(from string, err error) {
 		if ctx.Err() != nil {
@@ -146,18 +153,8 @@ func fileOperate(ctx context.Context, k string) {
 			return
 		}
 		logger.Error("file "+temp.Type+" failed", zap.String("from", from), zap.String("to", temp.To), zap.Error(err))
-		switch {
-		case temp.Error != "":
-		case errors.Is(err, errSamePath):
-			temp.Error = "same_path"
-		case errors.Is(err, file.ErrHoldsMountPoint):
-			temp.Error = "mount_point"
-		case errors.Is(err, file.ErrNotRegular):
-			temp.Error = "not_regular"
-		case errors.Is(err, file.ErrLinkOutside):
-			temp.Error = "outside_roots"
-		default:
-			temp.Error = temp.Type + "_failed"
+		if temp.Error == "" {
+			temp.Error = failureCode(temp.Type, err)
 		}
 	}
 	// an account's task: its folders as they are now, and only inside them
@@ -168,6 +165,7 @@ func fileOperate(ctx context.Context, k string) {
 			for _, v := range temp.Item {
 				fail(v.From, err)
 			}
+			temp.Selected = len(temp.Item) // the event still counts them
 			temp.Item = nil
 		}
 	}
@@ -176,6 +174,8 @@ func fileOperate(ctx context.Context, k string) {
 		if access != nil {
 			if err := accountOperate(ctx, access, temp.Type, temp.Style, v.From, temp.To); err != nil {
 				fail(v.From, err)
+			} else {
+				temp.Item[i].Finished, temp.Item[i].ProcessedSize = true, temp.Item[i].Size
 			}
 			continue
 		}
@@ -209,6 +209,8 @@ func fileOperate(ctx context.Context, k string) {
 			}
 			if err != nil {
 				fail(v.From, err)
+			} else {
+				temp.Item[i].Finished, temp.Item[i].ProcessedSize = true, temp.Item[i].Size
 			}
 		} else if temp.Type == "copy" {
 			_, statErr := os.Lstat(target) // a link to nothing there is there too
@@ -218,11 +220,41 @@ func fileOperate(ctx context.Context, k string) {
 					file.RemoveAllNoCross(target) // the half copy of a cancelled task
 				}
 				fail(v.From, err)
+			} else {
+				temp.Item[i].Finished, temp.Item[i].ProcessedSize = true, temp.Item[i].Size
 			}
 		}
 	}
+	var done int64
+	for _, item := range temp.Item {
+		done += item.ProcessedSize
+	}
+	temp.ProcessedSize = max(temp.ProcessedSize, done)
 	temp.Finished = true
 	finished = true
+}
+
+// failureCode is what the dashboard is told of a failed task: a short code, never a path or
+// the error's own text, which may name folders outside the caller's (CasaOS#335).
+func failureCode(kind string, err error) string {
+	switch {
+	case errors.Is(err, errSamePath):
+		return "same_path"
+	case errors.Is(err, file.ErrHoldsMountPoint):
+		return "mount_point"
+	case errors.Is(err, file.ErrNotRegular):
+		return "not_regular"
+	case errors.Is(err, file.ErrLinkOutside):
+		return "outside_roots"
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
+		return "no_space"
+	case errors.Is(err, fs.ErrPermission), errors.Is(err, syscall.EROFS):
+		return "permission_denied"
+	case errors.Is(err, fs.ErrNotExist):
+		return "not_found"
+	default:
+		return kind + "_failed"
+	}
 }
 
 // progressOf is the size copied so far of from, at its destination: for an account's

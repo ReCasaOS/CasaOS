@@ -23,6 +23,8 @@ type FileOperate struct {
 	// Account is the account of role user that asked, "" for the owner: its folders are
 	// read again when the task runs, and the task runs inside them (CasaOS#168).
 	Account string `json:"-"`
+	// Selected is the count of items of a task whose items were dropped unrun, for its event.
+	Selected int `json:"-"`
 }
 
 type FileItem struct {
