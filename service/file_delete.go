@@ -19,7 +19,7 @@ import (
 // entries; what is already deleted stays deleted.
 func deleteItems(ctx context.Context, k string, task *model.FileOperate, access *fileaccess.Scope, fail func(string, error)) {
 	for i := 0; i < len(task.Item) && ctx.Err() == nil; i++ {
-		if err := deleteOne(ctx, access, task.Item[i].From); err != nil && !errors.Is(err, fs.ErrNotExist) { // already gone is deleted
+		if err := deleteOne(ctx, access, task.Item[i].From); goneIsRemoved(err) != nil { // already gone is deleted
 			fail(task.Item[i].From, err)
 			continue
 		}
@@ -68,39 +68,74 @@ func deleteOne(ctx context.Context, access *fileaccess.Scope, from string) error
 }
 
 // removeTree removes rel below root, what it holds first, and stops between two entries once
-// ctx is done. A link is removed, never followed.
+// ctx is done. A link is removed, never followed, and each folder is walked through its own
+// handle, checked to be the folder that was listed: one swapped for a link meanwhile is refused.
+// What is already gone counts as removed.
 func removeTree(ctx context.Context, root *os.Root, rel string) error {
+	dir, name := root, path.Base(rel)
+	if parent := path.Dir(rel); parent != "." {
+		sub, err := root.OpenRoot(parent)
+		if err != nil {
+			return goneIsRemoved(err)
+		}
+		defer sub.Close()
+		dir = sub
+	}
+	return removeEntry(ctx, dir, name)
+}
+
+// removeEntry removes name, one element, from the folder dir.
+func removeEntry(ctx context.Context, dir *os.Root, name string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	info, err := root.Lstat(rel)
+	info, err := dir.Lstat(name)
 	if err != nil {
-		return err
+		return goneIsRemoved(err)
 	}
-	if info.IsDir() {
-		if root.Remove(rel) == nil { // empty: gone, even when it cannot be read
-			return nil
+	if !info.IsDir() { // a file or a link
+		return goneIsRemoved(dir.Remove(name))
+	}
+	if dir.Remove(name) == nil { // empty, even one it cannot read
+		return nil
+	}
+	sub, err := dir.OpenRoot(name)
+	if err != nil {
+		return goneIsRemoved(err)
+	}
+	defer sub.Close()
+	if now, err := sub.Stat("."); err != nil || !os.SameFile(now, info) {
+		return errChangedWhileDeleted
+	}
+	for {
+		// read again from the start each time: entries are removed while it is read
+		d, err := sub.Open(".")
+		if err != nil {
+			return err
 		}
-		for {
-			// read again from the start each time: entries are removed while it is read
-			dir, err := root.Open(rel)
-			if err != nil {
+		names, err := d.Readdirnames(1024)
+		d.Close()
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		if len(names) == 0 {
+			break
+		}
+		for _, n := range names {
+			if err := removeEntry(ctx, sub, n); err != nil {
 				return err
 			}
-			names, err := dir.Readdirnames(1024)
-			dir.Close()
-			if err != nil && !errors.Is(err, io.EOF) {
-				return err
-			}
-			if len(names) == 0 {
-				break
-			}
-			for _, name := range names {
-				if err := removeTree(ctx, root, path.Join(rel, name)); err != nil {
-					return err
-				}
-			}
 		}
 	}
-	return root.Remove(rel)
+	return goneIsRemoved(dir.Remove(name))
+}
+
+var errChangedWhileDeleted = errors.New("a folder was replaced while it was deleted")
+
+// goneIsRemoved takes an entry that is not there any more as removed.
+func goneIsRemoved(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
 }

@@ -75,3 +75,38 @@ func TestAnEmptyFolderIsDeletedAndARelativePathNever(t *testing.T) {
 		}
 	}
 }
+
+// A child that vanishes while its folder is deleted is not an error, and its siblings still go.
+func TestAVanishedChildDoesNotStopTheDelete(t *testing.T) {
+	dir := t.TempDir()
+	for _, p := range []string{"tree/a.txt", "tree/b/c.txt", "tree/d.txt"} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, p)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, p), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	sub, err := root.OpenRoot("tree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	if err := removeEntry(context.Background(), sub, "gone.txt"); err != nil {
+		t.Errorf("a child already gone: %v", err)
+	}
+	if err := removeTree(context.Background(), root, "tree/b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeTree(context.Background(), root, "tree"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "tree")); !os.IsNotExist(err) {
+		t.Errorf("tree is still there: %v", err)
+	}
+}
