@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ReCasaOS/CasaOS/model"
+	ufile "github.com/ReCasaOS/CasaOS/pkg/utils/file"
 	"github.com/klauspost/compress/zip"
 )
 
@@ -277,6 +278,43 @@ func TestAnArchiveStaysOutOfItsItemsAndInTheRoom(t *testing.T) {
 		t.Errorf("a small archive past the room: %v, want no room", err)
 	}
 	if left := leftovers(t, dir+"/Kids"); len(left) != 0 {
+		t.Errorf("left %v", left)
+	}
+}
+
+// A long name is cut before the archive is written, so "name (2).tar.gz" still fits; a selection
+// that holds a mounted disk is refused, as for a copy.
+func TestALongNameIsCutAndAMountIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	long := strings.Repeat("a", 250)
+	writeFiles(t, map[string]string{dir + "/src/" + long: "l"})
+	for range 2 {
+		if err := (&compression{task: "t"}).run(context.Background(), nil, compressTask("tar.gz", long, dir, dir+"/src/"+long)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := strings.Repeat("a", maxNamePart-len(" (1000)")-len(".tar.gz"))
+	for _, name := range []string{base + ".tar.gz", base + " (2).tar.gz"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Error(err)
+		}
+	}
+
+	was := checkNoMountPoint
+	t.Cleanup(func() { checkNoMountPoint = was })
+	checkNoMountPoint = func(p string) error {
+		if p == dir+"/src" {
+			return ufile.ErrHoldsMountPoint
+		}
+		return nil
+	}
+	out := dir + "/out"
+	writeFiles(t, map[string]string{out + "/keep": "k"})
+	err := (&compression{task: "t"}).run(context.Background(), nil, compressTask("zip", "src", out, dir+"/src"))
+	if failureCode("compress", err) != "mount_point" {
+		t.Errorf("a selection holding a mount: %v, want mount_point", err)
+	}
+	if left := leftovers(t, out); len(left) != 0 {
 		t.Errorf("left %v", left)
 	}
 }

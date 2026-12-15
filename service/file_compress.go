@@ -29,6 +29,9 @@ var CompressFormats = []string{"zip", "tar", "tar.gz"}
 // compressAlgorithms are their names for CasaOS-Common's GetCompressionAlgorithm.
 var compressAlgorithms = map[string]string{"zip": "zip", "tar": "tar", "tar.gz": "targz"}
 
+// checkNoMountPoint refuses an item that holds a mounted disk or share, a var for the tests.
+var checkNoMountPoint = file.CheckNoMountPoint
+
 // ErrNotCompressFormat is a format CompressFormats does not name.
 var ErrNotCompressFormat = errors.New("not a format the box makes archives in")
 
@@ -72,6 +75,12 @@ func (c *compression) run(ctx context.Context, access *fileaccess.Scope, task *m
 	if ArchiveInside(task.To, items) { // checked again: links may have changed since it was asked
 		return errSamePath
 	}
+	for _, item := range items {
+		// as copy and move: a mount inside could show the archive being made, or another disk
+		if err := checkNoMountPoint(item); err != nil {
+			return err
+		}
+	}
 
 	parent, rel, err := openTarget(access, task.To)
 	if err != nil {
@@ -92,6 +101,7 @@ func (c *compression) run(ctx context.Context, access *fileaccess.Scope, task *m
 	if base == "" {
 		base = "Archive"
 	}
+	base = fitName(base, maxNamePart-len(" (1000)")-len(ext)) // cut now: a rename past it fails once all is written
 	if err := roomLeft(dir); err != nil {
 		return err
 	}

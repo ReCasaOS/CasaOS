@@ -2,17 +2,22 @@ package service
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
+	"unicode/utf8"
 
 	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
 	"github.com/ReCasaOS/CasaOS/model"
@@ -22,6 +27,7 @@ import (
 	"github.com/klauspost/compress/zip"
 	"github.com/mholt/archives"
 	"github.com/nwaples/rardecode/v2"
+	"github.com/ulikunitz/xz/lzma"
 	"go.uber.org/zap"
 )
 
@@ -44,6 +50,29 @@ var extractRoom = diskRoom
 
 // extractCheckEvery is how many bytes are written between two looks at the room left.
 var extractCheckEvery int64 = 4 << 20
+
+// entryCost is what each folder or file made counts for in the room: it takes some even empty.
+var entryCost int64 = 4 << 10
+
+// maxEntries is the most entries one archive may have: more is refused, a var for the tests.
+var maxEntries = 1_000_000
+
+// maxDictionary is the most memory a RAR or 7z decoder may take for one dictionary: their
+// headers ask for it, up to gigabytes at once, before a byte is read. A var for the tests.
+var maxDictionary int64 = 256 << 20
+
+// maxNameBytes and maxNameDepth bound an entry's name: a longer one is left out.
+const (
+	maxNameBytes = 4096
+	maxNameDepth = 256
+	maxNamePart  = 255 // bytes of one folder or file name on the disks of a box
+)
+
+var (
+	errTooManyEntries    = errors.New("the archive has too many entries")
+	errDictionaryTooBig  = errors.New("the archive asks for a dictionary larger than the box allows")
+	errTooMuchLeftUnread = errors.New("the archive gives far more than it writes")
+)
 
 // roomToKeep is what an extraction leaves free on its disk: 5 % of it, at most 5 GiB, the
 // rule of the copy made before an app update.
@@ -72,10 +101,16 @@ type extraction struct {
 	read    atomic.Int64 // bytes of the archive read so far
 	written int64        // bytes written since the room was last looked at
 	skipped int          // entries not written: links, devices, pipes, names leading out
-	uid     int          // the owner of the folder extracted into, given to all it gets
-	gid     int
-	dest    *os.Root // the new folder
-	room    *os.File // the new folder, opened to look at its disk's room
+	left    []string     // the first names left out, for the log
+	entries int          // entries seen
+	total   int64        // bytes of data written in all
+	// unwritten is the most a compressed stream may give that is not written: refused entries
+	// and what follows the tar's end are decompressed too
+	unwritten int64
+	uid       int // the owner of the folder extracted into, given to all it gets
+	gid       int
+	dest      *os.Root // the new folder
+	room      *os.File // the new folder, opened to look at its disk's room
 	// cancelled is the task's ctx.Err: a cancel stops the extraction inside an entry too
 	cancelled func() error
 }
@@ -109,7 +144,10 @@ func (x *extraction) run(ctx context.Context, access *fileaccess.Scope, from, to
 	if err := x.checkRoom(parent, rel, uint64(declared)); err != nil { // a tar says nothing: at least the room kept free
 		return err
 	}
-	name, err := newFolder(parent, rel, extractedName(filepath.Base(from)))
+	if info, err := archive.Stat(); err == nil {
+		x.unwritten = 4*info.Size() + 16<<20
+	}
+	name, err := newFolder(parent, rel, fitName(extractedName(filepath.Base(from)), maxNamePart-len(" (1000)")))
 	if err != nil {
 		return err
 	}
@@ -144,7 +182,7 @@ func (x *extraction) run(ctx context.Context, access *fileaccess.Scope, from, to
 	if _, err := archive.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	if err := extractWhole(ctx, format, &countingReader{f: archive, n: &x.read, cancelled: ctx.Err}, x.entry); err != nil {
+	if err := extractWhole(ctx, format, &countingReader{f: archive, n: &x.read, cancelled: ctx.Err}, x.entry, x.decompressed); err != nil {
 		return extractError(err)
 	}
 	if err := ctx.Err(); err != nil { // cancelled while its last entry was written
@@ -153,8 +191,8 @@ func (x *extraction) run(ctx context.Context, access *fileaccess.Scope, from, to
 	if err := roomLeft(x.room); err != nil { // less than a room check's worth written, past the room
 		return err
 	}
-	if x.skipped > 0 {
-		logger.Info("extraction left entries out", zap.String("archive", from), zap.Int("entries", x.skipped))
+	if x.skipped > 0 { // one line: an archive may leave out a million entries
+		logger.Info("extraction left entries out", zap.String("archive", from), zap.Int("entries", x.skipped), zap.Strings("first", x.left))
 	}
 	done = true
 	return nil
@@ -208,7 +246,7 @@ func identify(ctx context.Context, archive *os.File) (archives.Extractor, error)
 	case archives.Zip, archives.Tar, archives.SevenZip:
 		return f.(archives.Extractor), nil
 	case archives.Rar:
-		return archives.Rar{}, nil // never by name: Name opens a path outside the folder's root
+		return rarArchive{}, nil // never by name: Name opens a path outside the folder's root
 	case archives.CompressedArchive:
 		if _, ok := f.Extraction.(archives.Tar); ok {
 			switch f.Compression.(type) {
@@ -222,16 +260,18 @@ func identify(ctx context.Context, archive *os.File) (archives.Extractor, error)
 
 // extractWhole is format.Extract, and for a compressed tar the stream read to its end after the
 // tar's last entry, so that a gzip, bzip2 or xz checksum is checked before the folder is kept.
-func extractWhole(ctx context.Context, format archives.Extractor, src io.Reader, handle archives.FileHandler) error {
+// decompressed is told the bytes the stream gave so far, and stops it with an error.
+func extractWhole(ctx context.Context, format archives.Extractor, src io.Reader, handle archives.FileHandler, decompressed func(int64) error) error {
 	compressed, ok := format.(archives.CompressedArchive)
 	if !ok {
 		return format.Extract(ctx, src, handle)
 	}
-	rc, err := compressed.Compression.OpenReader(src)
+	opened, err := compressed.Compression.OpenReader(src)
 	if err != nil {
 		return err
 	}
-	defer rc.Close()
+	defer opened.Close()
+	rc := &budgetReader{r: opened, check: decompressed}
 	if err := compressed.Extraction.Extract(ctx, rc, handle); err != nil {
 		return err
 	}
@@ -246,6 +286,33 @@ func extractWhole(ctx context.Context, format archives.Extractor, src io.Reader,
 			return err
 		}
 	}
+}
+
+// budgetReader counts what a decompressor gives, and stops once check says so.
+type budgetReader struct {
+	r     io.Reader
+	n     int64
+	check func(int64) error
+}
+
+func (b *budgetReader) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	b.n += int64(n)
+	if b.check != nil {
+		if checkErr := b.check(b.n); checkErr != nil {
+			return n, checkErr
+		}
+	}
+	return n, err
+}
+
+// decompressed refuses a stream that gives far more than is written: a bomb of entries left out,
+// or of bytes after the tar's end, is never written so the room never stops it.
+func (x *extraction) decompressed(n int64) error {
+	if x.unwritten > 0 && n-x.total > x.unwritten {
+		return errTooMuchLeftUnread
+	}
+	return nil
 }
 
 var errChangedWhileExtracted = errors.New("the new folder was replaced before the extraction began")
@@ -263,25 +330,52 @@ func roomLeft(f *os.File) error {
 }
 
 // declaredSize is the size a zip or a 7z says its entries have (0 for the others, read as a
-// stream), and ErrEncrypted for one that needs a password. Only a first look: an entry that
-// gives more than it says is stopped by the room kept free.
+// stream), and ErrEncrypted for one that needs a password, errTooManyEntries for one past
+// maxEntries. Only a first look: an entry that gives more than it says is stopped by the room.
 func declaredSize(ctx context.Context, format archives.Extractor, archive *os.File) (int64, error) {
+	var total uint64
+	count := 0
 	switch format.(type) {
-	case archives.Zip, archives.SevenZip:
+	case archives.Zip:
+		// read here, not through Extract: that one opens a link's target before its handler
+		// sees the entry, and an encrypted link would fail as a damaged archive
+		info, err := archive.Stat()
+		if err != nil {
+			return 0, err
+		}
+		zr, err := zip.NewReader(archive, info.Size())
+		if err != nil {
+			return 0, err
+		}
+		if len(zr.File) > maxEntries {
+			return 0, errTooManyEntries
+		}
+		for _, f := range zr.File {
+			if f.Flags&0x1 != 0 {
+				return 0, ErrEncrypted
+			}
+			if !f.FileInfo().IsDir() {
+				total += min(f.UncompressedSize64, math.MaxInt64-total)
+			}
+		}
+		return int64(total), nil
+	case archives.SevenZip:
 	default:
 		return 0, nil
 	}
-	var total int64
 	err := format.Extract(ctx, archive, func(_ context.Context, f archives.FileInfo) error {
 		if encrypted(f) {
 			return ErrEncrypted
 		}
-		if !f.IsDir() {
-			total += f.Size()
+		if count++; count > maxEntries {
+			return errTooManyEntries
+		}
+		if !f.IsDir() && f.Size() > 0 {
+			total += min(uint64(f.Size()), math.MaxInt64-total)
 		}
 		return nil
 	})
-	return total, extractError(err)
+	return int64(total), extractError(err)
 }
 
 // encrypted says whether the entry needs a password, as its header says it.
@@ -306,6 +400,22 @@ func extractError(err error) error {
 		return fmt.Errorf("%w: %w", ErrEncrypted, err)
 	}
 	return err
+}
+
+// fitName cuts name to at most n bytes, on a whole character: the final name, with " (2)" or an
+// extension, must stay within maxNamePart, or it fails after all is written.
+func fitName(name string, n int) string {
+	if len(name) <= n {
+		return name
+	}
+	name = name[:n]
+	for len(name) > 0 {
+		if r, size := utf8.DecodeLastRuneInString(name); r != utf8.RuneError || size > 1 {
+			break
+		}
+		name = name[:len(name)-1]
+	}
+	return name
 }
 
 // extractedName is the folder an archive is extracted into: its name without its extension.
@@ -371,10 +481,12 @@ func (x *extraction) entry(ctx context.Context, f archives.FileInfo) error {
 	if encrypted(f) {
 		return ErrEncrypted
 	}
+	if x.entries++; x.entries > maxEntries {
+		return errTooManyEntries
+	}
 	name, ok := entryName(f.NameInArchive)
-	if !ok {
-		x.skipped++
-		logger.Info("extraction refused an entry that leads out", zap.String("entry", f.NameInArchive))
+	if !ok { // leads out, or too long
+		x.leaveOut(f.NameInArchive)
 		return nil
 	}
 	if name == "." {
@@ -384,18 +496,22 @@ func (x *extraction) entry(ctx context.Context, f archives.FileInfo) error {
 		if err := x.mkdirs(name); err != nil {
 			return x.skip(f, err)
 		}
-		return x.dest.Chmod(name, f.Mode().Perm()|0o700)
+		// never writable by the group or others: a zip made on Windows says 0777
+		return x.dest.Chmod(name, (f.Mode().Perm()|0o700)&^0o022)
 	}
 	if !regular(f) {
-		x.skipped++
+		x.leaveOut(f.NameInArchive)
 		return nil
 	}
 	if err := x.mkdirs(path.Dir(name)); err != nil {
 		return x.skip(f, err)
 	}
-	perm := f.Mode().Perm()
+	perm := f.Mode().Perm() &^ 0o022
 	if perm == 0 {
 		perm = 0o644
+	}
+	if err := x.made(); err != nil { // an empty file takes room too
+		return err
 	}
 	out, err := x.dest.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if errors.Is(err, fs.ErrExist) { // the same name twice in the archive: the first one stays
@@ -409,7 +525,7 @@ func (x *extraction) entry(ctx context.Context, f archives.FileInfo) error {
 		out.Close()
 		return extractError(err)
 	}
-	_, err = io.Copy(&roomWriter{w: out, room: x.room, since: &x.written, onCheck: x.report}, in)
+	_, err = io.Copy(&roomWriter{w: &totalWriter{w: out, n: &x.total}, room: x.room, since: &x.written, onCheck: x.report}, in)
 	in.Close()
 	if closeErr := out.Close(); err == nil {
 		err = closeErr
@@ -430,22 +546,47 @@ func (x *extraction) entry(ctx context.Context, f archives.FileInfo) error {
 // first); any other error stops the extraction.
 func (x *extraction) skip(f archives.FileInfo, err error) error {
 	if errors.Is(err, fs.ErrExist) || errors.Is(err, syscall.ENOTDIR) {
-		x.skipped++
-		logger.Info("extraction left out an entry whose name is taken", zap.String("entry", f.NameInArchive))
+		x.leaveOut(f.NameInArchive)
 		return nil
 	}
 	return err
 }
 
+// leaveOut counts an entry not written, and keeps the first names for the log.
+func (x *extraction) leaveOut(name string) {
+	x.skipped++
+	if len(x.left) < 5 {
+		x.left = append(x.left, fitName(name, 200))
+	}
+}
+
+// made counts a folder or a file made for the room: one look at it every extractCheckEvery.
+func (x *extraction) made() error {
+	x.written += entryCost
+	if x.written < extractCheckEvery {
+		return nil
+	}
+	x.written = 0
+	if err := roomLeft(x.room); err != nil {
+		return err
+	}
+	return x.report()
+}
+
 // entryName is the entry's name as a path below the new folder, false for one that is absolute
-// or goes up (`..`): those are refused, not moved inside.
+// or goes up (`..`): those are refused, not moved inside. One too long for a disk, or deeper
+// than maxNameDepth, is refused too: it would fail the whole extraction.
 func entryName(raw string) (string, bool) {
 	name := strings.ReplaceAll(raw, `\`, "/")
-	if name == "" || strings.ContainsRune(name, 0) || path.IsAbs(name) {
+	if name == "" || len(name) > maxNameBytes || strings.ContainsRune(name, 0) || path.IsAbs(name) {
 		return "", false
 	}
-	for _, part := range strings.Split(name, "/") {
-		if part == ".." {
+	parts := strings.Split(name, "/")
+	if len(parts) > maxNameDepth {
+		return "", false
+	}
+	for _, part := range parts {
+		if part == ".." || len(part) > maxNamePart {
 			return "", false
 		}
 	}
@@ -480,6 +621,14 @@ func (x *extraction) mkdirs(dir string) error {
 			continue
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if x.cancelled != nil { // a deep name makes many folders: a cancel stops it between two
+			if err := x.cancelled(); err != nil {
+				return err
+			}
+		}
+		if err := x.made(); err != nil {
 			return err
 		}
 		if err := x.dest.Mkdir(p, 0o755); err != nil {
@@ -560,6 +709,112 @@ func (r *roomWriter) Write(p []byte) (int, error) {
 		}
 	}
 	return n, err
+}
+
+// totalWriter counts all that is written through it.
+type totalWriter struct {
+	w io.Writer
+	n *int64
+}
+
+func (t *totalWriter) Write(p []byte) (int, error) {
+	n, err := t.w.Write(p)
+	*t.n += int64(n)
+	return n, err
+}
+
+// rarArchive is archives.Rar with a bound on the dictionary: that one lets rardecode take up to
+// 4 GiB at once, which a small archive may ask.
+type rarArchive struct{}
+
+func (rarArchive) Extract(ctx context.Context, src io.Reader, handle archives.FileHandler) error {
+	rr, err := rardecode.NewReader(src, rardecode.MaxDictionarySize(maxDictionary))
+	if err != nil {
+		return err
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		hdr, err := rr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		info := rarInfo{hdr}
+		err = handle(ctx, archives.FileInfo{FileInfo: info, Header: hdr, NameInArchive: hdr.Name,
+			Open: func() (fs.File, error) { return rarFile{Reader: rr, info: info}, nil }})
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// rarInfo is the fs.FileInfo of a RAR entry.
+type rarInfo struct{ h *rardecode.FileHeader }
+
+func (i rarInfo) Name() string       { return path.Base(i.h.Name) }
+func (i rarInfo) Size() int64        { return i.h.UnPackedSize }
+func (i rarInfo) Mode() fs.FileMode  { return i.h.Mode() }
+func (i rarInfo) ModTime() time.Time { return i.h.ModificationTime }
+func (i rarInfo) IsDir() bool        { return i.h.IsDir }
+func (i rarInfo) Sys() any           { return nil }
+
+// rarFile is the content of the RAR entry being read.
+type rarFile struct {
+	io.Reader
+	info rarInfo
+}
+
+func (f rarFile) Stat() (fs.FileInfo, error) { return f.info, nil }
+func (rarFile) Close() error                 { return nil }
+
+// The 7z LZMA and LZMA2 decoders take the dictionary their header asks for, up to 4 GiB, before
+// a byte is read: these are the same with maxDictionary as the bound, for all 7z of the box.
+func init() {
+	sevenzip.RegisterDecompressor([]byte{0x03, 0x01, 0x01}, boundedLZMA)
+	sevenzip.RegisterDecompressor([]byte{0x21}, boundedLZMA2)
+}
+
+var errBadCoder = errors.New("7z: bad LZMA properties")
+
+func boundedLZMA(p []byte, size uint64, readers []io.ReadCloser) (io.ReadCloser, error) {
+	if len(readers) != 1 || len(p) != 5 {
+		return nil, errBadCoder
+	}
+	dict := int64(binary.LittleEndian.Uint32(p[1:]))
+	if dict > maxDictionary {
+		return nil, errDictionaryTooBig
+	}
+	header := binary.LittleEndian.AppendUint64(bytes.Clone(p), size) // the classic .lzma header
+	r, err := lzma.ReaderConfig{DictCap: max(int(dict), lzma.MinDictCap)}.NewReader(io.MultiReader(bytes.NewReader(header), readers[0]))
+	if err != nil {
+		return nil, err
+	}
+	return decoder{Reader: r, Closer: readers[0]}, nil
+}
+
+func boundedLZMA2(p []byte, _ uint64, readers []io.ReadCloser) (io.ReadCloser, error) {
+	if len(readers) != 1 || len(p) != 1 || p[0] > 40 {
+		return nil, errBadCoder
+	}
+	dict := int64(2|p[0]&1) << (p[0]/2 + 11)
+	if dict > maxDictionary {
+		return nil, errDictionaryTooBig
+	}
+	r, err := lzma.Reader2Config{DictCap: int(dict)}.NewReader2(readers[0])
+	if err != nil {
+		return nil, err
+	}
+	return decoder{Reader: r, Closer: readers[0]}, nil
+}
+
+// decoder reads the decoded stream and closes the one under it.
+type decoder struct {
+	io.Reader
+	io.Closer
 }
 
 // countingReader counts what is read of the archive, read as a stream or at offsets (zip, 7z).

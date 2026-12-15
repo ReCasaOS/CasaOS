@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"os"
 
+	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
+	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 )
 
@@ -28,7 +30,11 @@ func renameNoReplace(dir *os.File, tmp, name string) error {
 			}
 			return err
 		}
-		return unix.Unlinkat(int(dir.Fd()), tmp, 0)
+		if err := unix.Unlinkat(int(dir.Fd()), tmp, 0); err != nil {
+			// the archive has its name: only the hidden temporary link stays behind
+			logger.Error("could not remove the temporary name of an archive", zap.String("file", tmp), zap.Error(err))
+		}
+		return nil
 	}
 	return err
 }
