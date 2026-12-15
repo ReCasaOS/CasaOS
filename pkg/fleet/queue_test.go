@@ -304,4 +304,14 @@ func TestQueueABoxThatIsNotReadyIsTriedAgain(t *testing.T) {
 	if m.Load() != queueTries || len(waiting(t, f)) != 0 {
 		t.Fatalf("tried %d times, waiting %+v", m.Load(), waiting(t, f))
 	}
+	// the journal says it was given up, after the five refused sends
+	var last JournalEntry
+	waitFor(t, "the journal says it was given up", func() bool {
+		all, _ := readJournal(t, f)
+		last = all[len(all)-1]
+		return last.Kind == KindQueueFailed
+	})
+	if last.Box != never.BoxID || last.Name != "Chalet" || last.Route != updateRoute || last.Since.IsZero() {
+		t.Fatalf("given up = %+v", last)
+	}
 }

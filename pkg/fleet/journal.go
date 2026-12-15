@@ -58,6 +58,7 @@ const (
 	KindQueueSent      = "queue_sent"      // it left when the box came back (its own action line says what the box answered); Since when it was asked
 	KindQueueCancelled = "queue_cancelled" // Since when it was asked
 	KindQueueExpired   = "queue_expired"   // it waited too long and was dropped unsent; Since when it was asked
+	KindQueueFailed    = "queue_failed"    // given up: the box was back and did not take it, try after try (their action lines say why); Since when it was asked
 )
 
 // JournalEntry is one line. Never a body, a query or a key; of what a box sent,

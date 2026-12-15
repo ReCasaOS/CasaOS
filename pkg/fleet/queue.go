@@ -276,9 +276,14 @@ func (f *Fleet) drainOnce(boxID string) {
 			// the box took nothing: too many requests in flight, or its own services are not up yet. The next minute tries again.
 			if w.Tries++; w.Tries < queueTries {
 				f.putBack(w, key)
+			} else {
+				f.noteWaiting(KindQueueFailed, w)
 			}
 			return
-		case err != nil:
+		case errors.Is(err, ErrNoBox): // the box was removed or the master turned off meanwhile: the journal says that
+			return
+		case err != nil: // nothing else is expected here; it is not sent again
+			f.noteWaiting(KindQueueFailed, w)
 			return
 		}
 		f.noteWaiting(KindQueueSent, w)
