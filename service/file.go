@@ -172,7 +172,7 @@ func fileOperate(ctx context.Context, k string) {
 			if err := accountOperate(ctx, access, temp.Type, temp.Style, v.From, temp.To); err != nil {
 				fail(v.From, err)
 			} else {
-				temp.Item[i].Finished = true
+				temp.Item[i].Finished, temp.Item[i].ProcessedSize = true, temp.Item[i].Size
 			}
 			continue
 		}
@@ -207,7 +207,7 @@ func fileOperate(ctx context.Context, k string) {
 			if err != nil {
 				fail(v.From, err)
 			} else {
-				temp.Item[i].Finished = true
+				temp.Item[i].Finished, temp.Item[i].ProcessedSize = true, temp.Item[i].Size
 			}
 		} else if temp.Type == "copy" {
 			_, statErr := os.Lstat(target) // a link to nothing there is there too
@@ -218,7 +218,7 @@ func fileOperate(ctx context.Context, k string) {
 				}
 				fail(v.From, err)
 			} else {
-				temp.Item[i].Finished = true
+				temp.Item[i].Finished, temp.Item[i].ProcessedSize = true, temp.Item[i].Size
 			}
 		}
 	}
