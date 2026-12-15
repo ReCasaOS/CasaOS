@@ -126,18 +126,19 @@ func (f *Fleet) Waitings() (out []Waiting, on bool) {
 
 // CancelWaiting drops a waiting action. One that already left, expired or never was answers ErrNoWaiting.
 func (f *Fleet) CancelWaiting(id string) error {
-	w, ok, err := f.takeWaiting(func(w Waiting) bool { return w.ID == id })
+	// One lock for the file and the mark: the action is either in the file or being sent, never missed between the two.
+	f.queue.mu.Lock()
+	w, ok, err := f.takeLocked(func(w Waiting) bool { return w.ID == id })
+	if _, leaving := f.queue.sending[id]; !ok && err == nil && leaving {
+		// It is leaving right now, so it is too late to say it was cancelled. But if the box takes nothing, it
+		// must not wait again.
+		f.queue.sending[id] = true
+	}
+	f.queue.mu.Unlock()
 	if err != nil {
 		return err
 	}
 	if !ok {
-		// It is leaving right now, so it is too late to say it was cancelled. But if the box takes nothing, it
-		// must not wait again.
-		f.queue.mu.Lock()
-		if _, leaving := f.queue.sending[id]; leaving {
-			f.queue.sending[id] = true
-		}
-		f.queue.mu.Unlock()
 		return ErrNoWaiting
 	}
 	f.noteWaiting(KindQueueCancelled, w)
@@ -150,6 +151,11 @@ func (f *Fleet) CancelWaiting(id string) error {
 func (f *Fleet) takeWaiting(pick func(Waiting) bool) (Waiting, bool, error) {
 	f.queue.mu.Lock()
 	defer f.queue.mu.Unlock()
+	return f.takeLocked(pick)
+}
+
+// takeLocked is takeWaiting for a caller that holds queue.mu.
+func (f *Fleet) takeLocked(pick func(Waiting) bool) (Waiting, bool, error) {
 	items := f.loadQueue()
 	for i, w := range items {
 		if !pick(w) {
