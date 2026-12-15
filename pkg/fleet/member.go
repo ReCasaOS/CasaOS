@@ -660,6 +660,16 @@ func (f *Fleet) install(gw GatewayInfo, id string) frame {
 	if ct := app.Headers["Content-Type"]; !strings.HasPrefix(ct, "text/plain") && !strings.HasPrefix(ct, "application/yaml") {
 		return problem(http.StatusBadGateway, "this box's store did not answer a compose file")
 	}
+	// An app the box already has keeps its own compose file and settings: installing over it would replace them
+	// with the store's, and the port check lets it through when the app is stopped or its ports were changed.
+	// The store's id is the name of its compose, which is the name the box knows an installed app by.
+	switch have := f.ask(gw, http.MethodGet, "/v2/app_management/compose/"+id, "", map[string]string{"Accept": "application/json"}, nil, timeouts(false)); have.Status {
+	case http.StatusNotFound:
+	case http.StatusOK:
+		return problem(http.StatusConflict, "already installed on this box")
+	default: // the box cannot say: nothing is installed
+		return have
+	}
 	headers := map[string]string{"Content-Type": "application/yaml", "Accept": "application/json"}
 	return f.ask(gw, http.MethodPost, "/v2/app_management/compose", "check_port_conflict=true", headers, app.Body, timeouts(false))
 }

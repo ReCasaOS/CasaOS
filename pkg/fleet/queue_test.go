@@ -2,6 +2,8 @@ package fleet
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -253,9 +255,67 @@ func TestQueueNothingComesBackAfterAPurge(t *testing.T) {
 	}
 }
 
-// A box whose services are not up yet answers 502: the update waits and is
-// tried again at the next minute, a few times, then given up.
-func TestQueueABoxThatIsNotReadyIsTriedAgain(t *testing.T) {
+// A 502 can come after the box already handled the update: it is not sent
+// again, and the journal says it was given up.
+func TestQueueAnAnswerThatMayHideASendIsNotSentAgain(t *testing.T) {
+	noSettle(t)
+	f, srv := newMaster(t)
+	for _, status := range []int{502, 503} {
+		code := addBox(t, f, fmt.Sprintf("Box %d", status))
+		if _, err := f.Enqueue(code.BoxID, "POST", "/v1/sys/update"); err != nil {
+			t.Fatal(err)
+		}
+		var n atomic.Int32
+		fakeMember(t, srv, code, func(fr frame) frame {
+			if fr.Path == "/v1/sys/update" {
+				n.Add(1)
+				return frame{Status: status, Body: []byte(`{"message":"upstream"}`)}
+			}
+			return okJSON(fr)
+		})
+		waitFor(t, "given up", func() bool {
+			all, _ := readJournal(t, f)
+			return all[len(all)-1].Kind == KindQueueFailed && all[len(all)-1].Box == code.BoxID
+		})
+		f.kickQueue()
+		if n.Load() != 1 || len(waiting(t, f)) != 0 {
+			t.Fatalf("%d: sent %d times, waiting %+v", status, n.Load(), waiting(t, f))
+		}
+	}
+}
+
+// A cancel that comes while the update is being sent is not undone when the box took nothing.
+func TestQueueACancelDuringTheSendIsNotUndone(t *testing.T) {
+	noSettle(t)
+	f, srv := newMaster(t)
+	code := addBox(t, f, "Maison")
+	w, err := f.Enqueue(code.BoxID, "POST", "/v1/sys/update")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeMember(t, srv, code, func(fr frame) frame {
+		if fr.Path != "/v1/sys/update" {
+			return okJSON(fr)
+		}
+		if err := f.CancelWaiting(w.ID); err != ErrNoWaiting {
+			t.Errorf("cancel during the send = %v", err)
+		}
+		return busyFrame()
+	})
+	waitFor(t, "the journal says cancelled", func() bool {
+		all, _ := readJournal(t, f)
+		return all[len(all)-1].Kind == KindQueueCancelled
+	})
+	if got := waiting(t, f); len(got) != 0 {
+		t.Fatalf("came back: %+v", got)
+	}
+}
+
+func busyFrame() frame { return problem(http.StatusServiceUnavailable, ErrBusy.Error()) }
+
+// A box with too many requests in flight answers its own 503: the update waits
+// and is tried again at the next minute, a few times, then given up.
+func TestQueueABoxThatIsBusyIsTriedAgain(t *testing.T) {
 	noSettle(t)
 	f, srv := newMaster(t)
 	code := addBox(t, f, "Maison")
@@ -270,7 +330,7 @@ func TestQueueABoxThatIsNotReadyIsTriedAgain(t *testing.T) {
 		}
 		n.Add(1)
 		if !ready.Load() {
-			return frame{Status: 502}
+			return busyFrame()
 		}
 		return okJSON(fr)
 	})
@@ -292,7 +352,7 @@ func TestQueueABoxThatIsNotReadyIsTriedAgain(t *testing.T) {
 	fakeMember(t, srv, never, func(fr frame) frame {
 		if fr.Path == "/v1/sys/update" {
 			m.Add(1)
-			return frame{Status: 503}
+			return busyFrame()
 		}
 		return okJSON(fr)
 	})
