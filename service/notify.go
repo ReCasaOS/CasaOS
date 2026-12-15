@@ -118,6 +118,12 @@ func fileOperateTasks() (list []notify.File, queued bool) {
 		task.TotalSize = temp.TotalSize
 		task.To = temp.To
 		task.Type = temp.Type
+		task.ItemsTotal = len(temp.Item)
+		for _, item := range temp.Item {
+			if item.Finished {
+				task.ItemsDone++
+			}
+		}
 		if task.ProcessedSize == 0 {
 			task.Status = "STARTING"
 		} else {

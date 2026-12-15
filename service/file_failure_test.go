@@ -1,0 +1,59 @@
+package service
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/ReCasaOS/CasaOS/model"
+	"github.com/ReCasaOS/CasaOS/pkg/utils/file"
+)
+
+// A failed task tells the dashboard a short code, never the error's text (CasaOS#335).
+func TestAFailedTaskIsToldByAShortCode(t *testing.T) {
+	wrapped := func(err error) error {
+		return fmt.Errorf("copying /DATA/secret/a: %w", &os.PathError{Op: "write", Path: "/DATA/secret/a", Err: err})
+	}
+	for _, c := range []struct {
+		err  error
+		want string
+	}{
+		{wrapped(syscall.ENOSPC), "no_space"},
+		{wrapped(syscall.EDQUOT), "no_space"},
+		{wrapped(syscall.EACCES), "permission_denied"},
+		{wrapped(syscall.EPERM), "permission_denied"},
+		{wrapped(syscall.EROFS), "permission_denied"},
+		{wrapped(syscall.ENOENT), "not_found"},
+		{fmt.Errorf("x: %w", errSamePath), "same_path"},
+		{fmt.Errorf("x: %w", file.ErrHoldsMountPoint), "mount_point"},
+		{wrapped(syscall.EIO), "move_failed"},
+	} {
+		if got := failureCode("move", c.err); got != c.want {
+			t.Errorf("failureCode(%v) = %q, want %q", c.err, got, c.want)
+		}
+	}
+}
+
+// The event says how many of the task's items are done (CasaOS#335).
+func TestTheNotifierCountsTheItemsOfATask(t *testing.T) {
+	events := useMessageBus(t, true)
+	useFileQueue(t, []string{"running"}, map[string]model.FileOperate{
+		"running": {Type: "copy", TotalSize: 30, ProcessedSize: 10, Item: []model.FileItem{
+			{From: "/DATA/a", Size: 10, ProcessedSize: 10, Finished: true}, {From: "/DATA/b", Size: 10}, {From: "/DATA/c", Size: 10},
+		}},
+	})
+
+	NewNotifyService(nil).SendFileOperateNotify(true)
+
+	select {
+	case event := <-events:
+		if !strings.Contains(event, `\"items_done\":1`) || !strings.Contains(event, `\"items_total\":3`) {
+			t.Errorf("published %s, want 1 of 3 items done", event)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("nothing was published")
+	}
+}

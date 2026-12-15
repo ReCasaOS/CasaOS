@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -146,18 +147,8 @@ func fileOperate(ctx context.Context, k string) {
 			return
 		}
 		logger.Error("file "+temp.Type+" failed", zap.String("from", from), zap.String("to", temp.To), zap.Error(err))
-		switch {
-		case temp.Error != "":
-		case errors.Is(err, errSamePath):
-			temp.Error = "same_path"
-		case errors.Is(err, file.ErrHoldsMountPoint):
-			temp.Error = "mount_point"
-		case errors.Is(err, file.ErrNotRegular):
-			temp.Error = "not_regular"
-		case errors.Is(err, file.ErrLinkOutside):
-			temp.Error = "outside_roots"
-		default:
-			temp.Error = temp.Type + "_failed"
+		if temp.Error == "" {
+			temp.Error = failureCode(temp.Type, err)
 		}
 	}
 	// an account's task: its folders as they are now, and only inside them
@@ -223,6 +214,29 @@ func fileOperate(ctx context.Context, k string) {
 	}
 	temp.Finished = true
 	finished = true
+}
+
+// failureCode is what the dashboard is told of a failed task: a short code, never a path or
+// the error's own text, which may name folders outside the caller's (CasaOS#335).
+func failureCode(kind string, err error) string {
+	switch {
+	case errors.Is(err, errSamePath):
+		return "same_path"
+	case errors.Is(err, file.ErrHoldsMountPoint):
+		return "mount_point"
+	case errors.Is(err, file.ErrNotRegular):
+		return "not_regular"
+	case errors.Is(err, file.ErrLinkOutside):
+		return "outside_roots"
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
+		return "no_space"
+	case errors.Is(err, fs.ErrPermission), errors.Is(err, syscall.EROFS):
+		return "permission_denied"
+	case errors.Is(err, fs.ErrNotExist):
+		return "not_found"
+	default:
+		return kind + "_failed"
+	}
 }
 
 // progressOf is the size copied so far of from, at its destination: for an account's
