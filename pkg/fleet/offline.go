@@ -23,6 +23,8 @@ func (f *Fleet) watchOffline(ctx context.Context) {
 			return
 		case <-tick.C:
 			f.checkOffline()
+			f.expireQueue()
+			f.kickQueue()
 		}
 	}
 }

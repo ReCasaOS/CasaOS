@@ -235,6 +235,7 @@ func (f *Fleet) attach(t *tunnel, hello frame) bool {
 		go f.linkBoxKey(t.boxID, hello.NodeID, hello.BoxKey)
 	}
 	f.RefreshBackups(t.boxID)
+	go f.drain(t.boxID)
 	return true
 }
 
@@ -583,6 +584,7 @@ func (f *Fleet) DisableMaster() error {
 	for _, b := range st.Boxes { // master.json is gone: re-enabling starts with new boxes
 		f.forgetBackups(b.ID)
 	}
+	f.purgeQueue("")
 	if selfGone {
 		f.pokeMember()
 	}
@@ -719,6 +721,7 @@ func (f *Fleet) RemoveBox(id string) error {
 		t.close()
 	}
 	f.forgetBackups(id)
+	f.purgeQueue(id)
 	if err == nil {
 		f.removeNode(st, box)
 		f.noteBox(KindBoxRemoved, box, "")
@@ -787,6 +790,7 @@ func (f *Fleet) RotateCode(id string) (Code, error) {
 	if box.Self {
 		f.pokeMember()
 	}
+	f.purgeQueue(id) // the new code may go to another machine: what waited for the old one does not follow
 	f.noteBox(KindBoxCode, box, "")
 	return code, nil
 }

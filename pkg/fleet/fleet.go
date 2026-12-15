@@ -50,6 +50,7 @@ type Fleet struct {
 	started time.Time          // when the offline watch first ran: its grace period starts here
 	local   *http.Client       // how a member reaches its own gateway
 	jr      journal            // the master's journal (journal.go)
+	queue   queue              // the actions that wait for a box (queue.go)
 
 	backupMu sync.Mutex            // the backup snapshots only, never mu
 	backups  map[string]BoxBackups // the last answer of each box, by id; in memory only
