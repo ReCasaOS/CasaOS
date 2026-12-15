@@ -132,6 +132,7 @@ func fileOperateTasks() (list []notify.File, queued bool) {
 		if temp.Finished { // its operation ended: what is already at the destination says nothing of that
 			task.Finished = true
 			task.Status = "FINISHED"
+			task.Skipped = temp.Skipped
 			if temp.Error != "" {
 				task.Status = "FAILED"
 				task.Error = temp.Error

@@ -829,7 +829,8 @@ func PostOperateFileOrDir(ctx echo.Context) error {
 	list := model.FileOperate{}
 	ctx.Bind(&list)
 
-	if len(list.Item) == 0 {
+	// a delete or another kind of task has its own route and its own checks
+	if len(list.Item) == 0 || list.Type != "copy" && list.Type != "move" {
 		return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.INVALID_PARAMS, Message: common_err.GetMsg(common_err.INVALID_PARAMS)})
 	}
 	if err := policy(ctx, fileaccess.Write, &list.To); err != nil {
@@ -886,6 +887,14 @@ func PostOperateFileOrDir(ctx echo.Context) error {
 		list.Account = ctx.Request().Header.Get("user_id")
 	}
 
+	queueFileTask(list)
+
+	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS)})
+}
+
+// queueFileTask puts the task at the end of the copy and move queue, starting the queue when
+// it was empty, and gives its id.
+func queueFileTask(list model.FileOperate) string {
 	uid := uuid.NewString()
 	service.FileQueueLock.Lock()
 	service.FileQueue.Store(uid, list)
@@ -898,8 +907,7 @@ func PostOperateFileOrDir(ctx echo.Context) error {
 
 	}
 	service.FileQueueLock.Unlock()
-
-	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS)})
+	return uid
 }
 
 // @Summary delete file
