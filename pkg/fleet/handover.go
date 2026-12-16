@@ -76,6 +76,7 @@ var (
 	errHandoverOld     = errors.New("the box's ReCasaOS is too old to take the role: update it first")
 	errNotYet          = errors.New("the new master has not taken the role yet")
 	errHandoverNoNode  = errors.New("this box is not found on the relay's private network: try again once it is")
+	errNoFleetID       = errors.New("this box joined the fleet with an older code: give it a new code from the master, then try again")
 	errSecretInDoubt   = errors.New("the relay has not confirmed the fleet secret's last renewal yet: this box asks it again, try later")
 	errNothingPrepared = errors.New("no change of master is prepared for this order")
 	errHandoverBusy    = errors.New("this box is busy with its fleet settings: try again")
@@ -1104,7 +1105,10 @@ func (f *Fleet) takePrepare(st MemberState, c ctlPrepare) (ctlPrepared, error) {
 		return ctlPrepared{}, errHandoverBusy
 	}
 	defer f.relayMu.Unlock()
-	if c.Hid == "" || len(c.Hid) > 64 || c.Gen <= st.Gen || c.Gen > maxGen || !sameURL(c.Relay, st.Relay) || st.FleetID == "" || c.FleetID != st.FleetID {
+	if st.FleetID == "" { // its code carried no fleet id: it cannot tell this fleet's orders from another's
+		return ctlPrepared{}, errNoFleetID
+	}
+	if c.Hid == "" || len(c.Hid) > 64 || c.Gen <= st.Gen || c.Gen > maxGen || !sameURL(c.Relay, st.Relay) || c.FleetID != st.FleetID {
 		return ctlPrepared{}, errors.New("this order is not for the fleet this box is in")
 	}
 	if err := validHandBoxes(c.Boxes, st); err != nil {

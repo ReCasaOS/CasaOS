@@ -1469,3 +1469,18 @@ func TestACommitTakenUpAgainDoesNotRewriteMasterJSON(t *testing.T) {
 		t.Fatalf("%d refusals, master.json written again: %v", r, w)
 	}
 }
+
+// A box that joined with a code carrying no fleet id is told to get a new code,
+// not that the order is for another fleet.
+func TestABoxWithoutAFleetIDAsksForANewCode(t *testing.T) {
+	_, _, n, m := fleetOf(t)
+	nst, _ := n.f.loadMember()
+	mst, _ := m.f.loadMember()
+	boxes := []Box{{ID: nst.BoxID, KeyHash: KeyHash(nst.Key), Self: true}, {ID: mst.BoxID, KeyHash: KeyHash(mst.Key)}}
+	old := nst
+	old.FleetID = ""
+	res, _ := n.f.obey(old, frame{T: "ctl", Op: "prepare", Body: mustJSON(t, ctlPrepare{Hid: "h1", Gen: nst.Gen + 1, From: mst.BoxID, Relay: nst.Relay, FleetID: "", Boxes: boxes})})
+	if res.Status != http.StatusConflict || !strings.Contains(string(res.Body), "new code") {
+		t.Fatalf("%d %s", res.Status, res.Body)
+	}
+}
