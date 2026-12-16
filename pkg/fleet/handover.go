@@ -1504,14 +1504,19 @@ func (f *Fleet) takeAbort(st MemberState, c ctlAbort) {
 func (f *Fleet) takeUnpost(st MemberState, c ctlUnpost) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if _, err := os.ReadFile(f.postPath()); errors.Is(err, fs.ErrNotExist) {
+	// one read decides: a post that cannot be read is not known, so the new master tells it again
+	data, err := os.ReadFile(f.postPath())
+	if errors.Is(err, fs.ErrNotExist) {
 		return f.syncOf(filepath.Dir(f.postPath())) // gone already: its removal lasts before it is acknowledged
 	} else if err != nil {
-		return fmt.Errorf("cannot read the post: %w", err) // which post is there is not known: told again
+		return fmt.Errorf("cannot read the post: %w", err)
 	}
-	p, ok := f.loadPost()
-	if !ok {
-		return nil // expired and removed, or not a post a master could have given
+	var p post
+	if json.Unmarshal(data, &p) != nil || ValidMasterURL(p.URL) != nil {
+		return nil // not a post a master could have given
+	}
+	if !p.Until.IsZero() && !f.Now().Before(p.Until) {
+		return f.hremove(f.postPath()) // expired: it goes, and the ack waits for that
 	}
 	if p.URL != st.MasterURL || p.Gen != st.Gen {
 		return nil // not this master's: nothing to do

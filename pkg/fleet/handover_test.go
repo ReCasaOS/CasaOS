@@ -1775,6 +1775,19 @@ func TestABackupAlertAndAChangeOfTenureDoNotCross(t *testing.T) {
 	}
 }
 
+// bareOf stops box b and gives a Fleet on its disk that runs nothing on its own
+// (no watch): what a test calls is all that asks the relay.
+func bareOf(l *lab, b *labBox) *Fleet {
+	b.stop()
+	f := New(b.root)
+	f.Gateway = b.f.Gateway
+	f.Hostname = b.f.Hostname
+	f.Log = b.f.Log
+	f.Net = b.f.Net
+	f.RelayAPI.HTTP = l.relay.Client()
+	return f
+}
+
 // secretAsks counts the renewals asked of the fake relay, answered or not.
 func secretAsks(l *lab) int {
 	n := 0
@@ -1827,80 +1840,66 @@ func TestARoleTakenWithAnUnsyncedLastRemovalStillTakesEffect(t *testing.T) {
 
 // No renewal of the secret while a commit this box took is unfinished, nor
 // while it cannot be told whether one is: the commit still needs the secret it
-// carried. What blocks the renewal is in place before the renewal is due, so
-// the lab's own watch cannot renew first.
+// carried. The box runs no watch: each call is the only one asking.
 func TestNoRenewalWhileAnIncomingCommitIsUnfinished(t *testing.T) {
 	l, o, _, _ := fleetOf(t)
 	l.relay.set(func(r *fakeRelay) { r.rotates = true })
-	if err := os.Mkdir(o.f.handoverInPath(), 0o700); err != nil { // there, and unreadable
+	f := bareOf(l, o)
+	if err := os.Mkdir(f.handoverInPath(), 0o700); err != nil { // there, and unreadable
 		t.Fatal(err)
 	}
-	o.f.mu.Lock()
-	st, _ := o.f.loadMaster()
+	st, _ := f.loadMaster()
 	st.SecretRotation = "pending"
-	err := o.f.saveMaster(st)
-	o.f.mu.Unlock()
-	if err != nil {
+	if err := f.saveMaster(st); err != nil {
 		t.Fatal(err)
 	}
 	before := secretAsks(l)
-	o.f.rotateSecret()
+	f.rotateSecret()
 	if secretAsks(l) != before {
 		t.Fatal("the secret was renewed while an incoming commit might need it")
 	}
-	if err := os.Remove(o.f.handoverInPath()); err != nil {
+	if err := os.Remove(f.handoverInPath()); err != nil {
 		t.Fatal(err)
 	}
-	o.f.rotateSecret()
-	if secretAsks(l) == before {
+	f.rotateSecret()
+	if secretAsks(l) != before+1 {
 		t.Fatal("no renewal once the commit was surely finished")
 	}
 }
 
 // A secret proposed by an earlier try is synced before the relay is asked for
-// it: while its folder cannot be synced, the relay is not asked. The failing
-// sync is in place before the renewal is due.
+// it: while its folder cannot be synced, the relay is not asked. The box runs
+// no watch: each call is the only one asking.
 func TestAKeptProposalIsSyncedBeforeTheRelayIsAsked(t *testing.T) {
 	l, o, _, _ := fleetOf(t)
-	var failSync atomic.Bool
-	failSync.Store(true)
-	o.f.syncDir = func(string) error {
-		if failSync.Load() {
-			return errors.New("injected sync failure")
-		}
-		return nil
-	}
 	l.relay.set(func(r *fakeRelay) { r.rotates = true })
-	o.f.relayMu.Lock()
-	rs, _ := o.f.loadRelay()
+	f := bareOf(l, o)
+	f.syncDir = func(string) error { return errors.New("injected sync failure") }
+	rs, _ := f.loadRelay()
 	next, _, err := NewKey()
-	if err == nil {
-		rs.NextSecret = next
-		err = saveJSON(o.f.relayPath(), rs)
-	}
-	o.f.relayMu.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
-	o.f.mu.Lock()
-	st, _ := o.f.loadMaster()
+	rs.NextSecret = next
+	if err := saveJSON(f.relayPath(), rs); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := f.loadMaster()
 	st.SecretRotation = "failed"
-	err = saveJSON(o.f.masterPath(), st)
-	o.f.mu.Unlock()
-	if err != nil {
+	if err := saveJSON(f.masterPath(), st); err != nil {
 		t.Fatal(err)
 	}
 	before := secretAsks(l)
-	o.f.rotateSecret()
+	f.rotateSecret()
 	if secretAsks(l) != before {
 		t.Fatal("the relay was asked for a proposal never synced")
 	}
-	failSync.Store(false)
-	o.f.rotateSecret()
-	if secretAsks(l) == before {
-		t.Fatal("the relay was never asked once the proposal was synced")
+	f.syncDir = nil
+	f.rotateSecret()
+	if secretAsks(l) != before+1 {
+		t.Fatal("the relay was not asked once the proposal was synced")
 	}
-	if rs, _ := o.f.loadRelay(); rs.Secret != next {
+	if rs, _ := f.loadRelay(); rs.Secret != next {
 		t.Fatal("the renewal did not use the kept proposal")
 	}
 }
