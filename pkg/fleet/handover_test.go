@@ -2174,3 +2174,96 @@ func TestAStepDownWithAnUnsyncedLastRemovalEnds(t *testing.T) {
 		t.Fatal("the sync failure was never injected")
 	}
 }
+
+// N, master now, keeps the fleet as it is until O became a box of it: no
+// disable, relay change or new change of master, each refused as a change of
+// master under way, in words that say to wait. Once O followed, the guard lifts.
+func TestNWaitsForTheOldMasterBeforeLeavingTheFleet(t *testing.T) {
+	l, o, n, _ := fleetOf(t)
+	var hold atomic.Bool
+	hold.Store(true)
+	l.setHook(func(box, what string) error {
+		if box == "salon" && what == "handover.json" && hold.Load() {
+			if _, on := n.f.MasterStatus(); on {
+				return errCut // O never records the step-down: it stays behind
+			}
+		}
+		return nil
+	})
+	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
+		t.Fatal(err)
+	}
+	waitAll(t, "N the master, O behind", func() bool { return n.f.oldMasterBehind() })
+	for name, call := range map[string]func() error{
+		"disable":        n.f.DisableMaster,
+		"relay change":   func() error { return n.f.ChangeRelay(context.Background(), l.relay.URL) },
+		"another change": func() error { return n.f.Handover(boxID(n.f, "cave")) },
+	} {
+		err := call()
+		if !errors.Is(err, ErrHandoverPending) || !strings.Contains(err.Error(), "wait until the old master") {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if _, on := n.f.MasterStatus(); !on {
+		t.Fatal("N is no longer the master")
+	}
+	hold.Store(false)
+	if got := waitSettled(t, l); got != "grenier" {
+		t.Fatalf("master is %s", got)
+	}
+	waitAll(t, "the guard lifted", func() bool { return !n.f.oldMasterBehind() })
+}
+
+// A box following its next master while that master has not finished taking
+// the role is refused, and stays where it is; once the role is taken, it moves.
+func TestAFollowDuringTheNewMastersCommitIsRefused(t *testing.T) {
+	_, o, _, m := fleetOf(t)
+	mst, _ := m.f.loadMember()
+	m.stop()
+	if err := saveJSON(o.f.handoverInPath(), handoverIn{Hid: "h9", Step: "committing"}); err != nil {
+		t.Fatal(err)
+	}
+	next := NextMaster{URL: "https://" + o.ip, CertSHA256: o.fp(), Gen: mst.Gen + 1, Name: "salon"}
+	if m.f.follow(context.Background(), mst, next) {
+		t.Fatal("a box followed a master that has not finished taking the role")
+	}
+	if cur, _ := m.f.loadMember(); cur.Gen != mst.Gen {
+		t.Fatal("the box recorded a move it was refused")
+	}
+	if err := os.Remove(o.f.handoverInPath()); err != nil {
+		t.Fatal(err)
+	}
+	if !m.f.follow(context.Background(), mst, next) {
+		t.Fatal("the box did not follow once the role was taken")
+	}
+}
+
+// A box refused by its master (401) waits refusedWait, but a poke, what
+// finishing the role does, ends that wait at once.
+func TestARefusedBoxComesBackAtThePoke(t *testing.T) {
+	_, o, _, m := fleetOf(t)
+	mID := boxID(o.f, "cave")
+	rw := refusedWait
+	refusedWait = time.Hour // only the poke can end it within the test
+	t.Cleanup(func() { refusedWait = rw })
+	if err := saveJSON(o.f.handoverInPath(), handoverIn{Hid: "h9", Step: "committing"}); err != nil {
+		t.Fatal(err)
+	}
+	o.f.mu.Lock()
+	tn := o.f.tunnels[mID]
+	o.f.mu.Unlock()
+	if tn == nil {
+		t.Fatal("M has no tunnel")
+	}
+	tn.close()
+	waitAll(t, "M refused", func() bool {
+		ms, _ := m.f.MemberStatus()
+		return ms.LastError == refusedByMaster
+	})
+	time.Sleep(200 * time.Millisecond) // in its refusedWait now
+	if err := os.Remove(o.f.handoverInPath()); err != nil {
+		t.Fatal(err)
+	}
+	m.f.pokeMember()
+	waitAll(t, "M back on O", func() bool { return boxStatus(t, o.f, mID).Online })
+}

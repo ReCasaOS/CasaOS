@@ -223,6 +223,27 @@ var ErrHandoverPending = errors.New("a change of master is under way on this box
 
 // handoverPending says whether either handover file exists: while one does,
 // nothing deletes the fleet at its relay or leaves its private network.
+// oldMasterBehind says this box took the master role from one that has not
+// become a box of it yet: that box still waits on the fleet at the relay, so
+// the fleet must not be deleted, moved or handed on meanwhile. Removing the old
+// master from the fleet (gone for good) lifts it. The caller does not hold f.mu.
+func (f *Fleet) oldMasterBehind() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st, on := f.master()
+	return on && st.PostTo != "" && slices.Contains(st.Pending, st.PostTo) && indexOf(st.Boxes, st.PostTo) >= 0
+}
+
+// errOldMasterBehind refuses what would delete, move or hand on the fleet while
+// the old master has not followed: a change of master under way, for the routes.
+var errOldMasterBehind = pendingError("the change of master has not finished: wait until the old master has become a box of this one, or remove it from the fleet if it is gone for good")
+
+// pendingError is a refusal of its own words that counts as ErrHandoverPending.
+type pendingError string
+
+func (e pendingError) Error() string        { return string(e) }
+func (e pendingError) Is(target error) bool { return target == ErrHandoverPending }
+
 func (f *Fleet) handoverPending() bool {
 	for _, p := range []string{f.handoverPath(), f.handoverInPath()} {
 		if _, err := os.Lstat(p); err == nil {
@@ -343,6 +364,9 @@ func (f *Fleet) Handover(id string) error {
 	defer f.relayMu.Unlock()
 	if f.handoverPending() {
 		return ErrHandoverPending
+	}
+	if f.oldMasterBehind() {
+		return errOldMasterBehind
 	}
 	f.mu.Lock()
 	st, on := f.master()

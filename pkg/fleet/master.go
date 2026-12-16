@@ -632,6 +632,9 @@ func (f *Fleet) DisableMaster() error {
 	if f.handoverPending() { // the fleet at the relay is the one being handed over
 		return ErrHandoverPending
 	}
+	if f.oldMasterBehind() { // the fleet at the relay is the one the old master still waits on
+		return errOldMasterBehind
+	}
 	f.mu.Lock()
 	st, _ := f.loadMaster()
 	rs, haveRelay := f.loadRelay()

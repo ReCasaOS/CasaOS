@@ -260,6 +260,9 @@ func (f *Fleet) ChangeRelay(ctx context.Context, relayURL string) error {
 	if f.handoverPending() {
 		return ErrHandoverPending
 	}
+	if f.oldMasterBehind() {
+		return errOldMasterBehind
+	}
 	st, on := f.snapshot()
 	if !on || st.Relay == "" {
 		return errors.New("the master does not run over a relay: enable it over one first")
