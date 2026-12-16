@@ -2089,3 +2089,88 @@ func TestLeavingTheRoleEndsTheTenureOnceTheFileIsGone(t *testing.T) {
 	close(release)
 	<-left
 }
+
+// A step-down that cannot read master.json does not take the role as gone: it
+// tries again, and finishes once the file reads again.
+func TestAStepDownThatCannotReadMasterJSONTriesAgain(t *testing.T) {
+	l, o, _, _ := fleetOf(t)
+	var refuse atomic.Bool
+	refused := make(chan struct{}, 1)
+	refuse.Store(true)
+	l.setHook(func(box, what string) error {
+		if box == "salon" && what == "rm master.json" && refuse.Load() {
+			select {
+			case refused <- struct{}{}:
+			default:
+			}
+			return errCut
+		}
+		return nil
+	})
+	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-refused:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the step-down never came")
+	}
+	// master.json there, but unreadable: in its place a folder, the file kept aside
+	aside := o.f.masterPath() + ".aside"
+	o.f.mu.Lock()
+	err := os.Rename(o.f.masterPath(), aside)
+	if err == nil {
+		err = os.Mkdir(o.f.masterPath(), 0o700)
+	}
+	o.f.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	refuse.Store(false)
+	time.Sleep(10 * handoverRetry) // ten tries of the step-down
+	if !exists(t, o.f.handoverPath()) {
+		t.Fatal("the step-down took an unreadable master.json as gone")
+	}
+	o.f.mu.Lock()
+	err = os.Remove(o.f.masterPath())
+	if err == nil {
+		err = os.Rename(aside, o.f.masterPath())
+	}
+	o.f.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitAll(t, "the step-down done", func() bool {
+		time.Sleep(100 * time.Millisecond) // on Windows, a read while O removes the file fails the removal
+		_, on := o.f.MasterStatus()
+		return !on && !exists(t, o.f.handoverPath())
+	})
+}
+
+// A step-down whose last removal of handover.json is done but unsynced ends
+// its run at the next try: the box can start another change of master.
+func TestAStepDownWithAnUnsyncedLastRemovalEnds(t *testing.T) {
+	l, o, _, _ := fleetOf(t)
+	var armed atomic.Bool
+	armed.Store(true)
+	o.f.syncDir = func(string) error {
+		if absent(o.f.handoverPath()) && absent(o.f.masterPath()) && armed.CompareAndSwap(true, false) {
+			return errors.New("injected sync failure")
+		}
+		return nil
+	}
+	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitSettled(t, l); got != "grenier" {
+		t.Fatalf("master is %s", got)
+	}
+	waitAll(t, "the run over", func() bool {
+		o.f.ho.mu.Lock()
+		defer o.f.ho.mu.Unlock()
+		return !o.f.ho.running
+	})
+	if armed.Load() {
+		t.Fatal("the sync failure was never injected")
+	}
+}

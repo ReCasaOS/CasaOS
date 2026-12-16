@@ -887,12 +887,20 @@ func (f *Fleet) probeNext(ctx context.Context, h handoverOut) error {
 func (f *Fleet) stepDown(h handoverOut) error {
 	f.relayMu.Lock()
 	defer f.relayMu.Unlock()
-	if now, ok := f.loadOut(); !ok || now.Hid != h.Hid || now.Step != "down" {
+	now, ok := f.loadOut()
+	if !ok && absent(f.handoverPath()) {
+		// removed by an earlier try whose folder sync failed: synced now, the step-down is over
+		return f.syncOf(filepath.Dir(f.handoverPath()))
+	}
+	if !ok || now.Hid != h.Hid || now.Step != "down" {
 		return errNothingToCancel // cancelled, or never written as down: nothing to step down from
 	}
 	f.mu.Lock()
 	cur, stillMaster := f.loadMaster()
 	f.mu.Unlock()
+	if !stillMaster && !absent(f.masterPath()) {
+		return errors.New("cannot read master.json: the step-down is tried again") // not known to be gone
+	}
 	if !stillMaster || cur.Gen > h.Gen {
 		// the role went already (a try of the clean-up alone), or came back since: only this change's record goes
 		return f.hremove(f.handoverPath())
