@@ -1243,3 +1243,57 @@ func TestACancelStoppedAfterTheRenewalStaysCancelled(t *testing.T) {
 		t.Fatal("O lost the relay's secret")
 	}
 }
+
+// A probe is answered once the master checked the key again, and never becomes
+// a tunnel; a next master that does not answer it is not followed.
+func TestAProbeIsAnsweredAndNeverATunnel(t *testing.T) {
+	l, o, _, m := fleetOf(t)
+	mst, _ := m.f.loadMember()
+	o.f.mu.Lock()
+	before := o.f.tunnels[mst.BoxID]
+	o.f.mu.Unlock()
+	conn, _, err := dialTLS(o, mst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.WriteJSON(frame{T: "hello", Probe: true})
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var ack frame
+	if err := conn.ReadJSON(&ack); err != nil || ack.T != "probe" {
+		t.Fatalf("no answer to the probe: %v %+v", err, ack)
+	}
+	conn.Close()
+	o.f.mu.Lock()
+	after := o.f.tunnels[mst.BoxID]
+	o.f.mu.Unlock()
+	if before == nil || after != before {
+		t.Fatal("the probe took the box's tunnel")
+	}
+
+	// a master that opens the socket and never answers
+	cert, key := makeCert(t, "silent", false, nil, nil)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/fleet/tunnel", func(w http.ResponseWriter, r *http.Request) {
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		var hello frame
+		c.ReadJSON(&hello) //nolint:errcheck
+		c.Close()
+	})
+	srv := httptest.NewUnstartedServer(mux)
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{cert.Raw}, PrivateKey: key}}}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	l.mu.Lock()
+	l.ports["100.64.0.66:443"] = srv.Listener.Addr().String()
+	l.mu.Unlock()
+	next := NextMaster{URL: "https://100.64.0.66", CertSHA256: Fingerprint(cert), Gen: mst.Gen + 1, Name: "silent"}
+	if m.f.follow(context.Background(), mst, next) {
+		t.Fatal("followed a master that never confirmed the key")
+	}
+	if now, _ := m.f.loadMember(); now.MasterURL != mst.MasterURL {
+		t.Fatal("member.json moved")
+	}
+}

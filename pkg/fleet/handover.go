@@ -1458,8 +1458,8 @@ func movedTo(st MemberState, resp *http.Response) *NextMaster {
 	return &n
 }
 
-// follow moves this box to next once next took its key: a tunnel opened there
-// and a hello said, then member.json names next. Anything else leaves the box on
+// follow moves this box to next once next took its key: a probe hello there,
+// answered once next checked the key, then member.json names next. Anything else leaves the box on
 // its master. It says whether member.json changed.
 func (f *Fleet) follow(ctx context.Context, st MemberState, next NextMaster) bool {
 	probe := st
@@ -1472,8 +1472,16 @@ func (f *Fleet) follow(ctx context.Context, st MemberState, next NextMaster) boo
 	hostname, _ := f.Hostname()
 	conn.SetWriteDeadline(time.Now().Add(writeWait))
 	err = conn.WriteJSON(frame{T: "hello", Hostname: cut(hostname), Version: cut(f.Version()), Caps: []string{CapHandover}, Probe: true})
+	if err == nil { // the move is saved only once next checked the key again and said so
+		conn.SetReadDeadline(time.Now().Add(helloWait))
+		var ack frame
+		if err = conn.ReadJSON(&ack); err == nil && ack.T != "probe" {
+			err = errors.New("no confirmation of this box's key")
+		}
+	}
 	conn.Close()
 	if err != nil {
+		f.Log("fleet: the next master did not confirm this box's key; it stays where it is", err)
 		return false
 	}
 	f.mu.Lock()

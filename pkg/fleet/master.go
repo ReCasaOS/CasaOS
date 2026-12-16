@@ -169,6 +169,14 @@ func (f *Fleet) HandleTunnel(w http.ResponseWriter, r *http.Request) {
 		conn.Close()
 		return
 	}
+	if hello.Probe { // a box checking it may move here: answered once its key is checked again, never a tunnel
+		if f.keyHolds(box) {
+			conn.SetWriteDeadline(time.Now().Add(writeWait))
+			conn.WriteJSON(frame{T: "probe"}) //nolint:errcheck // no answer: the box stays where it is
+		}
+		conn.Close()
+		return
+	}
 	t := &tunnel{boxID: box.ID, keyHash: box.KeyHash, conn: conn, pending: map[string]chan frame{}, done: make(chan struct{})}
 	if !f.attach(t, hello) {
 		// revoked between the handshake and the hello: close, serve nothing
@@ -197,6 +205,15 @@ func (f *Fleet) HandleTunnel(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+// keyHolds says box b's key, as the handshake checked it, is still the one in the list.
+func (f *Fleet) keyHolds(b Box) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st, on := f.master()
+	i := indexOf(st.Boxes, b.ID)
+	return on && i >= 0 && st.Boxes[i].KeyHash == b.KeyHash
 }
 
 // authorize finds the box behind a "Fleet <id>:<key>" header.
@@ -240,8 +257,7 @@ func (f *Fleet) attach(t *tunnel, hello frame) bool {
 	st.Boxes[i].LastSeen, st.Boxes[i].Hostname, st.Boxes[i].Version = f.Now(), cut(hello.Hostname), cut(hello.Version)
 	st.Boxes[i].WebScheme, st.Boxes[i].WebPort = validWeb(hello.WebScheme, hello.WebPort)
 	st.Boxes[i].Caps = knownCaps(hello.Caps)
-	// a probe is not a box that followed: it may still fail to record the move
-	unpost := !hello.Probe && f.followed(&st, t.boxID)
+	unpost := f.followed(&st, t.boxID)
 	err := f.saveMaster(st)
 	clearNext := !st.Boxes[i].Self && slices.Contains(st.Boxes[i].Caps, CapHandover) && !f.handoverPending()
 	f.mu.Unlock()
