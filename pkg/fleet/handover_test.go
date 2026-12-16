@@ -1062,3 +1062,30 @@ func TestACancelBeforeCommitStopsNothing(t *testing.T) {
 		t.Fatal("the change was touched")
 	}
 }
+
+// While a change of master is under way the secret it hands over stays the
+// relay's: a renewal asked meanwhile waits, and a change of master does not
+// start while a renewal is in doubt.
+func TestNoRenewalWhileAChangeOfMasterHoldsTheSecret(t *testing.T) {
+	l, o, n, _ := fleetOf(t)
+	goneAfterCommit(t, l, o, n, false)
+	var before int
+	l.relay.set(func(r *fakeRelay) { before = r.rotations })
+	o.f.rotateSecret()
+	var after int
+	var secret string
+	l.relay.set(func(r *fakeRelay) { after, secret = r.rotations, r.secret })
+	if rs, _ := o.f.loadRelay(); after != before || (secret != "" && secret != rs.Secret) {
+		t.Fatal("the secret was renewed under a change of master")
+	}
+
+	_, o2, _, _ := fleetOf(t)
+	rs, _ := o2.f.loadRelay()
+	rs.NextSecret = strings.Repeat("ab", 32)
+	if err := o2.f.saveRelay(rs); err != nil {
+		t.Fatal(err)
+	}
+	if err := o2.f.Handover(boxID(o2.f, "grenier")); !errors.Is(err, errSecretInDoubt) {
+		t.Fatalf("got %v", err)
+	}
+}

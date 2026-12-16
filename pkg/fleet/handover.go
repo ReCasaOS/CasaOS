@@ -76,6 +76,7 @@ var (
 	errHandoverOld     = errors.New("the box's ReCasaOS is too old to take the role: update it first")
 	errNotYet          = errors.New("the new master has not taken the role yet")
 	errHandoverNoNode  = errors.New("this box is not found on the relay's private network: try again once it is")
+	errSecretInDoubt   = errors.New("the relay has not confirmed the fleet secret's last renewal yet: this box asks it again, try later")
 	errNothingPrepared = errors.New("no change of master is prepared for this order")
 	errHandoverBusy    = errors.New("this box is busy with its fleet settings: try again")
 	errNothingToCancel = errors.New("no change of master waits to be cancelled: only one whose new master never confirmed can be")
@@ -315,6 +316,9 @@ func (f *Fleet) Handover(id string) error {
 	rs, err := f.relayFor(context.Background(), st)
 	if err != nil {
 		return err
+	}
+	if rs.NextSecret != "" { // the relay may hold the new one already: N must not get a secret that no longer opens the fleet
+		return errSecretInDoubt
 	}
 	hostname, err := f.Hostname()
 	if err != nil {
@@ -1564,6 +1568,9 @@ func (f *Fleet) rotateSecret() {
 	stopped := f.ho.ctx != nil && f.ho.ctx.Err() != nil
 	f.ho.mu.Unlock()
 	if stopped { // the service stops: the next start asks again
+		return
+	}
+	if _, ok := f.loadOut(); ok { // a change of master owns the secret: the one handed over must stay the relay's
 		return
 	}
 	rs, ok := f.loadRelay()
