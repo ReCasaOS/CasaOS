@@ -243,7 +243,11 @@ func (f *Fleet) hsave(path string, v any) error {
 	if err := f.cutHere(filepath.Base(path)); err != nil {
 		return err
 	}
-	return saveJSON(path, v)
+	if err := saveJSON(path, v); err != nil {
+		return err
+	}
+	syncDir(filepath.Dir(path))
+	return nil
 }
 
 func (f *Fleet) hremove(path string) error {
@@ -253,7 +257,20 @@ func (f *Fleet) hremove(path string) error {
 	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
+	syncDir(filepath.Dir(path))
 	return nil
+}
+
+// syncDir makes a rename or a removal in dir last through a power cut before the
+// next step relies on it (the order frames sent once a step is written).
+// Best-effort: Windows cannot sync a folder.
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	d.Sync() //nolint:errcheck // see above
+	d.Close()
 }
 
 func (f *Fleet) loadOut() (handoverOut, bool) {
