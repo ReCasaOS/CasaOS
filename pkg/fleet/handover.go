@@ -197,6 +197,7 @@ type handoverRun struct {
 	running bool
 	rotAt   time.Time // the last renewal of the secret asked again
 	err     string    // why the last one stopped, for the status
+	ended   string    // how: failed, or cancelled by the owner
 	ctx     context.Context
 	stop    context.CancelFunc // ends the run under way
 	done    chan struct{}      // closed when it ended
@@ -424,7 +425,7 @@ func (f *Fleet) runHandover(h handoverOut) {
 // handoverFailed keeps why the change of master stopped, for the status.
 func (f *Fleet) handoverFailed(err error) {
 	f.ho.mu.Lock()
-	f.ho.err = err.Error()
+	f.ho.err, f.ho.ended = err.Error(), "failed"
 	f.ho.mu.Unlock()
 }
 
@@ -656,7 +657,9 @@ func (f *Fleet) cancelHandover(h handoverOut) error {
 	}
 	f.relayMu.Unlock()
 	unlocked = true
-	f.handoverFailed(fmt.Errorf("the change of master to %s was cancelled: this box stays the master", h.ToName))
+	f.ho.mu.Lock()
+	f.ho.err, f.ho.ended = fmt.Sprintf("the change of master to %s was cancelled: this box stays the master", h.ToName), "cancelled"
+	f.ho.mu.Unlock()
 	f.control(h.To, "abort", ctlAbort{Hid: h.Hid}) //nolint:errcheck // gone, most likely
 	f.clearNexts(h.To)
 	return nil
@@ -1476,14 +1479,14 @@ func (f *Fleet) rotateSecret() {
 // The caller holds f.mu.
 func (f *Fleet) handoverStatus() *HandoverStatus {
 	f.ho.mu.Lock()
-	msg := f.ho.err
+	msg, ended := f.ho.err, f.ho.ended
 	f.ho.mu.Unlock()
 	h, ok := f.loadOut()
 	if !ok {
 		if msg == "" {
 			return nil
 		}
-		return &HandoverStatus{Step: "failed", Error: msg}
+		return &HandoverStatus{Step: ended, Error: msg}
 	}
 	return &HandoverStatus{To: h.To, ToName: h.ToName, Step: h.Step, URL: h.URL, Error: msg, Started: h.Started}
 }

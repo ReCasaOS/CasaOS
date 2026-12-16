@@ -839,7 +839,10 @@ func TestTheOwnerCancelsAChangeOfMasterWhoseNewMasterIsGone(t *testing.T) {
 		t.Fatalf("gen %d/%d, rotation %q, %d renewals, secret kept %v", st.Gen, h.Gen, st.SecretRotation, rotations, rs.Secret == cur)
 	}
 	waitAll(t, "M at the cancelled gen", func() bool { ms, _ := m.f.loadMember(); return ms.Gen == h.Gen && ms.Next == nil })
-	if hs := o.f.handoverStatus(); hs == nil || !strings.Contains(hs.Error, "cancelled") {
+	o.f.mu.Lock()
+	hs := o.f.handoverStatus()
+	o.f.mu.Unlock()
+	if hs == nil || hs.Step != "cancelled" || !strings.Contains(hs.Error, "grenier") {
 		t.Fatalf("status %+v", hs)
 	}
 	if _, err := o.f.RotateCode(boxID(o.f, "grenier")); err != nil {
