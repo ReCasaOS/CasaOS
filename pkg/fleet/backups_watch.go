@@ -54,6 +54,7 @@ func (f *Fleet) passBackups(ctx context.Context) {
 // pollBoxes polls the online boxes, or only the box only when it is not "",
 // stores each answer and raises or resolves its alerts.
 func (f *Fleet) pollBoxes(ctx context.Context, only string) {
+	tenure := f.tenureNow() // before the boxes are read: a list of an earlier tenure never gets a later one
 	var boxes []Box
 	f.mu.Lock()
 	st, on := f.master()
@@ -65,7 +66,6 @@ func (f *Fleet) pollBoxes(ctx context.Context, only string) {
 	f.mu.Unlock()
 	sort.Slice(boxes, func(i, j int) bool { return boxes[i].ID < boxes[j].ID })
 
-	tenure := f.tenureNow()
 	slots := make(chan struct{}, backupsAtOnce)
 	var all sync.WaitGroup
 	for _, box := range boxes {

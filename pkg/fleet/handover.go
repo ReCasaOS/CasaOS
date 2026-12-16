@@ -899,27 +899,33 @@ func (f *Fleet) stepDown(h handoverOut) error {
 	if err := f.hsave(f.memberPath(), MemberState{MasterURL: h.URL, BoxID: h.SelfID, Key: h.SelfKey, MasterCertSHA256: h.CertSHA256, Relay: h.Relay, FleetID: h.FleetID, Gen: h.Gen, MasterName: h.ToName, MovedAt: movedAt}); err != nil {
 		return err
 	}
-	f.mu.Lock()
-	st, _ := f.loadMaster()
-	if err := f.hremove(f.masterPath()); err != nil {
+	if stillMaster { // the role goes once: a try of the clean-up below alone leaves the session to N alone
+		f.mu.Lock()
+		st, _ := f.loadMaster()
+		rmErr := f.hremove(f.masterPath())
+		if _, still := f.loadMaster(); still {
+			f.mu.Unlock()
+			return rmErr // still the master: its boxes keep their tunnels until the next try
+		}
+		tunnels := f.tunnels
+		f.tunnels = map[string]*tunnel{}
+		f.offline = map[string]bool{}
 		f.mu.Unlock()
-		return err // still the master: its boxes keep their tunnels until the next try
+		for _, t := range tunnels {
+			t.close()
+		}
+		f.newTenure()
+		for _, b := range st.Boxes {
+			f.forgetBackups(b.ID)
+		}
+		f.purgeQueue("")
+		// a box of N from here: its member loop goes there, whatever the clean-up below
+		f.m.drop()
+		f.pokeMember()
+		if rmErr != nil {
+			return rmErr // gone, its folder not synced: the next try syncs it with handover.json's removal
+		}
 	}
-	tunnels := f.tunnels
-	f.tunnels = map[string]*tunnel{}
-	f.offline = map[string]bool{}
-	f.mu.Unlock()
-	for _, t := range tunnels {
-		t.close()
-	}
-	f.newTenure()
-	for _, b := range st.Boxes {
-		f.forgetBackups(b.ID)
-	}
-	f.purgeQueue("")
-	// a box of N from here: its member loop goes there, whatever the clean-up below
-	f.m.drop()
-	f.pokeMember()
 	return f.hremove(f.handoverPath())
 }
 
@@ -1334,8 +1340,11 @@ func (f *Fleet) finishCommit(in handoverIn) error {
 	if err := f.hsave(f.memberPath(), MemberState{MasterURL: code.MasterURL, BoxID: self.ID, Key: in.SelfKey, MasterCertSHA256: code.CertSHA256, Gen: in.Gen}); err != nil {
 		return err
 	}
-	if err := f.hremove(f.handoverInPath()); err != nil {
-		return err
+	// the role is taken once handover-in.json is gone, even when its folder could
+	// not be synced after: what follows runs then, nothing would run it again
+	rmErr := f.hremove(f.handoverInPath())
+	if _, still := f.loadIn(); still {
+		return rmErr
 	}
 	f.mu.Lock()
 	f.started, f.offline = time.Time{}, map[string]bool{} // the boxes come over: the offline alert's grace starts again
@@ -1348,7 +1357,7 @@ func (f *Fleet) finishCommit(in handoverIn) error {
 	f.m.drop()
 	f.pokeMember()
 	go f.rotateSecret()
-	return nil
+	return rmErr
 }
 
 // resumeCommit finishes a commit kept by this box, at a start or a minute after a
@@ -1412,12 +1421,13 @@ func (f *Fleet) dropCommit(in handoverIn, cause error) error {
 			return err
 		}
 	}
-	if err := f.hremove(f.handoverInPath()); err != nil {
-		return err
+	rmErr := f.hremove(f.handoverInPath())
+	if _, still := f.loadIn(); still {
+		return rmErr
 	}
-	f.m.drop()
+	f.m.drop() // gone, even if its folder could not be synced: nothing would wake the member loop again
 	f.pokeMember()
-	return nil
+	return rmErr
 }
 
 // takeAbort drops a prepared change of master; with no hid, it only forgets the
@@ -1456,8 +1466,14 @@ func (f *Fleet) takeUnpost(st MemberState, c ctlUnpost) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p, ok := f.loadPost()
-	if !ok || p.URL != st.MasterURL || p.Gen != st.Gen {
-		return nil // gone already, or not this master's: nothing to do
+	if !ok {
+		if _, err := os.Stat(f.postPath()); errors.Is(err, fs.ErrNotExist) {
+			return f.syncOf(filepath.Dir(f.postPath())) // gone already: its removal lasts before it is acknowledged
+		}
+		return nil
+	}
+	if p.URL != st.MasterURL || p.Gen != st.Gen {
+		return nil // not this master's: nothing to do
 	}
 	kept := map[string]string{}
 	for _, id := range c.Keep {
@@ -1647,6 +1663,8 @@ func (f *Fleet) renewSecret(rs RelayState, forHid string) error {
 		if err := f.hsave(f.relayPath(), rs); err != nil {
 			return err
 		}
+	} else if err := f.syncOf(filepath.Dir(f.relayPath())); err != nil {
+		return err // a proposal kept from an earlier try, maybe never synced: the relay is asked once it lasts
 	}
 	ask := func(bearer string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
@@ -1706,6 +1724,9 @@ func (f *Fleet) rotateSecret() {
 		return
 	}
 	if _, ok := f.loadOut(); ok { // a change of master owns the secret: the one handed over must stay the relay's
+		return
+	}
+	if _, ok := f.loadIn(); ok { // a commit taken but not finished still needs the secret it carried
 		return
 	}
 	f.mu.Lock()

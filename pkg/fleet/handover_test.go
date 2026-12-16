@@ -1774,3 +1774,174 @@ func TestABackupAlertAndAChangeOfTenureDoNotCross(t *testing.T) {
 		t.Fatalf("%d alerts went out, one of them of an ended tenure", n)
 	}
 }
+
+// secretAsks counts the renewals asked of the fake relay, answered or not.
+func secretAsks(l *lab) int {
+	n := 0
+	for _, c := range l.relay.seenCalls() {
+		if strings.HasSuffix(c, "/secret") {
+			n++
+		}
+	}
+	return n
+}
+
+// A box taking the role back whose handover-in.json goes but whose folder then
+// fails to sync still does what taking the role means: its boxes' backups are
+// read again, as nothing would run it later.
+func TestARoleTakenWithAnUnsyncedLastRemovalStillTakesEffect(t *testing.T) {
+	l, o, n, _ := fleetOf(t)
+	mID := boxID(o.f, "cave")
+	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitSettled(t, l); got != "grenier" {
+		t.Fatalf("master is %s", got)
+	}
+	var failed atomic.Bool
+	o.f.syncDir = func(dir string) error {
+		_, in := o.f.loadIn()
+		if _, err := os.Stat(o.f.masterPath()); err == nil && !in && failed.CompareAndSwap(false, true) {
+			return errors.New("injected sync failure")
+		}
+		return nil
+	}
+	oID := boxID(n.f, "salon")
+	waitAll(t, "O's caps on N", func() bool { return boxStatus(t, n.f, oID).Caps != nil })
+	if err := n.f.Handover(oID); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitSettled(t, l); got != "salon" {
+		t.Fatalf("master is %s", got)
+	}
+	if !failed.Load() {
+		t.Fatal("the sync failure was never injected")
+	}
+	o.f.backupMu.Lock()
+	gone := o.f.backupGone[mID]
+	o.f.backupMu.Unlock()
+	if gone {
+		t.Fatal("M is still gone for O's backups")
+	}
+}
+
+// No renewal of the secret while a commit this box took is unfinished: the
+// commit still needs the secret it carried.
+func TestNoRenewalWhileAnIncomingCommitIsUnfinished(t *testing.T) {
+	l, o, _, _ := fleetOf(t)
+	l.relay.set(func(r *fakeRelay) { r.rotates = true })
+	o.f.mu.Lock()
+	st, _ := o.f.loadMaster()
+	st.SecretRotation = "pending"
+	err := o.f.saveMaster(st)
+	o.f.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveJSON(o.f.handoverInPath(), handoverIn{Hid: "h9", Step: "committing"}); err != nil {
+		t.Fatal(err)
+	}
+	before := secretAsks(l)
+	o.f.rotateSecret()
+	if secretAsks(l) != before {
+		t.Fatal("the secret was renewed while an incoming commit needed it")
+	}
+	if err := os.Remove(o.f.handoverInPath()); err != nil {
+		t.Fatal(err)
+	}
+	o.f.rotateSecret()
+	if secretAsks(l) == before {
+		t.Fatal("no renewal once the commit was finished")
+	}
+}
+
+// A secret proposed by an earlier try is synced before the relay is asked for
+// it: while its folder cannot be synced, the relay is not asked.
+func TestAKeptProposalIsSyncedBeforeTheRelayIsAsked(t *testing.T) {
+	l, o, _, _ := fleetOf(t)
+	l.relay.set(func(r *fakeRelay) { r.rotates = true })
+	o.f.relayMu.Lock()
+	rs, _ := o.f.loadRelay()
+	next, _, err := NewKey()
+	if err == nil {
+		rs.NextSecret = next
+		err = saveJSON(o.f.relayPath(), rs)
+	}
+	o.f.relayMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.f.mu.Lock()
+	st, _ := o.f.loadMaster()
+	st.SecretRotation = "failed"
+	err = o.f.saveMaster(st)
+	o.f.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.f.syncDir = func(string) error { return errors.New("injected sync failure") }
+	before := secretAsks(l)
+	o.f.rotateSecret()
+	if secretAsks(l) != before {
+		t.Fatal("the relay was asked for a proposal never synced")
+	}
+	o.f.syncDir = nil
+	o.f.rotateSecret()
+	if secretAsks(l) == before {
+		t.Fatal("the relay was never asked once the proposal was synced")
+	}
+	if rs, _ := o.f.loadRelay(); rs.Secret != next {
+		t.Fatal("the renewal did not use the kept proposal")
+	}
+}
+
+// A post already gone is acknowledged once its removal is synced: while its
+// folder cannot be synced, the unpost is refused and told again.
+func TestAPostAlreadyGoneIsSyncedBeforeItsAck(t *testing.T) {
+	_, _, n, _ := fleetOf(t)
+	n.f.syncDir = func(string) error { return errors.New("injected sync failure") }
+	if err := n.f.takeUnpost(MemberState{}, ctlUnpost{}); err == nil {
+		t.Fatal("a removal never synced was acknowledged")
+	}
+	n.f.syncDir = nil
+	if err := n.f.takeUnpost(MemberState{}, ctlUnpost{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// While O cannot remove handover.json, each try of that clean-up leaves O's
+// session to N alone: the role went once, the box does not leave N again.
+func TestACleanUpTriedAgainKeepsTheSessionToN(t *testing.T) {
+	l, o, n, _ := fleetOf(t)
+	var refuse atomic.Bool
+	refuse.Store(true)
+	l.setHook(func(box, what string) error {
+		if box == "salon" && what == "rm handover.json" && refuse.Load() {
+			return errCut
+		}
+		return nil
+	})
+	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
+		t.Fatal(err)
+	}
+	waitAll(t, "O a box of N", func() bool {
+		_, on := o.f.MasterStatus()
+		return !on && boxStatus(t, n.f, boxID(n.f, "salon")).Online
+	})
+	l.mu.Lock()
+	before := l.dials[n.ip]
+	l.mu.Unlock()
+	time.Sleep(10 * handoverRetry) // ten tries of the clean-up
+	l.mu.Lock()
+	after := l.dials[n.ip]
+	l.mu.Unlock()
+	if after-before > 3 { // M's own session counts too
+		t.Fatalf("O dialled N %d times while its clean-up was tried again", after-before)
+	}
+	refuse.Store(false)
+	waitAll(t, "handover.json gone", func() bool {
+		time.Sleep(100 * time.Millisecond) // on Windows, a read while O removes the file fails the removal
+		_, out := o.f.loadOut()
+		return !out
+	})
+}
