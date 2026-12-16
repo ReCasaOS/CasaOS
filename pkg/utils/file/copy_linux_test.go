@@ -25,15 +25,19 @@ func TestCopyDirStopsAtTheFirstErrorAndReportsIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeTestFile(t, filepath.Join(src, "a.jpg"), "a")
-	// a link to nothing cannot be read: the copy of the folder b fails
-	if err := os.Symlink(filepath.Join(src, "missing"), filepath.Join(src, "b", "broken.jpg")); err != nil {
+	// a file it may not read: the copy of the folder b fails (a link to nothing is left out instead, CasaOS#353)
+	if os.Getuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	writeTestFile(t, filepath.Join(src, "b", "locked.jpg"), "b")
+	if err := os.Chmod(filepath.Join(src, "b", "locked.jpg"), 0); err != nil {
 		t.Fatal(err)
 	}
 	writeTestFile(t, filepath.Join(src, "c.jpg"), "c")
 	dst := t.TempDir()
 
 	if err := CopyDir(src, dst, "overwrite"); err == nil {
-		t.Fatal("CopyDir() = nil, want the error of b/broken.jpg")
+		t.Fatal("CopyDir() = nil, want the error of b/locked.jpg")
 	}
 	if Exists(filepath.Join(dst, "Photos", "c.jpg")) {
 		t.Error("CopyDir() went on after the error")

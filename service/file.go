@@ -255,6 +255,8 @@ func failureCode(kind string, err error) string {
 		return "not_regular"
 	case errors.Is(err, file.ErrLinkOutside):
 		return "outside_roots"
+	case errors.Is(err, file.ErrLinkBroken):
+		return "broken_link"
 	case errors.Is(err, ErrEncrypted):
 		return "encrypted"
 	case errors.Is(err, ErrNotArchive):

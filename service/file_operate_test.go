@@ -110,7 +110,7 @@ func TestAMoveAcrossDisksKeepsTheSourceWhenTheCopyFails(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "Photos")
 	writeOperateFile(t, filepath.Join(src, "a.jpg"), "a")
-	if err := os.Symlink(filepath.Join(root, "missing"), filepath.Join(src, "b.jpg")); err != nil { // cannot be read: the copy fails there
+	if err := os.Symlink(filepath.Join(root, "missing"), filepath.Join(src, "b.jpg")); err != nil { // left out (CasaOS#353): the copy says so, and a move keeps its source
 		t.Fatal(err)
 	}
 	writeOperateFile(t, filepath.Join(src, "c.jpg"), "c")
