@@ -41,6 +41,10 @@ import (
 //   - O steps down: a post (moved.json) first, relay.json removed, member.json
 //     names N, master.json removed. O never deletes the fleet at the relay.
 //   - abort -> N: before commit only.
+//   - cancel, by the owner, after commit, when N is gone for good: O renews the
+//     fleet's secret at the relay first (N's copy then opens nothing), takes the
+//     gen of the cancelled change for itself, tells its boxes to forget N and
+//     that gen, and stays the master.
 //
 // A box moves to N only once N took its key in a tunnel (follow): when O answers
 // 409 with X-Fleet-Moved (the post), when O refuses its key with a Next known,
@@ -62,7 +66,7 @@ var (
 	inKeep        = 24 * time.Hour      // N drops a handover that was never committed after this
 	maxHandBoxes  = 1000                // a prepare's list is refused beyond this
 	movedHeader   = "X-Fleet-Moved"     // the post's answer: where the master went
-	handoverSteps = []string{"preparing", "prepared", "committed", "down"}
+	handoverSteps = []string{"preparing", "prepared", "committed", "cancelling", "down"}
 )
 
 var (
@@ -74,7 +78,15 @@ var (
 	errHandoverNoNode  = errors.New("this box is not found on the relay's private network: try again once it is")
 	errNothingPrepared = errors.New("no change of master is prepared for this order")
 	errHandoverBusy    = errors.New("this box is busy with its fleet settings: try again")
+	errNothingToCancel = errors.New("no change of master waits to be cancelled: only one whose new master never confirmed can be")
+	errNewMasterTook   = errors.New("the new master took the role: the change of master ends now")
+	errSecretDead      = errors.New("the fleet's secret no longer works at the relay: the new master may have taken the role; nothing was cancelled")
 )
+
+// ErrCancelNoRenewal refuses a cancel the relay cannot make safe: it cannot
+// renew the fleet's secret, so the box that was to become the master keeps one
+// that still works there. Asked again with withoutRenewal, the cancel goes on.
+var ErrCancelNoRenewal = errors.New("the relay cannot renew the fleet's secret: the box that was to become the master keeps a copy that still works at the relay")
 
 // handoverOut is handover.json, on O.
 type handoverOut struct {
@@ -82,7 +94,7 @@ type handoverOut struct {
 	Gen        int               `json:"gen"`
 	To         string            `json:"to"`
 	ToName     string            `json:"to_name"`
-	Step       string            `json:"step"` // preparing | prepared | committed | down
+	Step       string            `json:"step"` // preparing | prepared | committed | cancelling | down
 	SelfID     string            `json:"self_id"`
 	SelfKey    string            `json:"self_key"`
 	SelfName   string            `json:"self_name"`
@@ -93,6 +105,7 @@ type handoverOut struct {
 	FleetID    string            `json:"fleet_id"`
 	Keys       map[string]string `json:"keys"` // the boxes that follow N, by id: their key hash, for the post
 	Started    time.Time         `json:"started"`
+	NoRenewal  bool              `json:"no_renewal,omitempty"` // the owner cancels knowing the relay cannot renew the secret
 }
 
 // handoverIn is handover-in.json, on N. The secret is there only from commit on.
@@ -143,6 +156,7 @@ type (
 	}
 	ctlAbort struct {
 		Hid string `json:"hid"`
+		Gen int    `json:"gen,omitempty"` // the master's gen: a next master of a gen up to it is stale
 	}
 	ctlUnpost struct {
 		Keep []string `json:"keep"`
@@ -184,6 +198,8 @@ type handoverRun struct {
 	rotAt   time.Time // the last renewal of the secret asked again
 	err     string    // why the last one stopped, for the status
 	ctx     context.Context
+	stop    context.CancelFunc // ends the run under way
+	done    chan struct{}      // closed when it ended
 }
 
 func (f *Fleet) handoverPath() string   { return filepath.Join(f.Root, StateDir, "handover.json") }
@@ -377,15 +393,24 @@ func (f *Fleet) releaseHandover() {
 // runHandover drives O's side to its end; the caller claimed the run.
 func (f *Fleet) runHandover(h handoverOut) {
 	f.ho.mu.Lock()
-	ctx := f.ho.ctx
+	parent := f.ho.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, stop := context.WithCancel(parent)
+	done := make(chan struct{})
+	f.ho.stop, f.ho.done = stop, done
 	f.ho.mu.Unlock()
 	defer func() {
+		stop()
 		f.ho.mu.Lock()
-		f.ho.running = false
+		f.ho.running, f.ho.stop = false, nil
 		f.ho.mu.Unlock()
+		close(done)
 	}()
-	if ctx == nil {
-		ctx = context.Background()
+	if h.Step == "cancelling" {
+		f.resumeCancel(ctx, h)
+		return
 	}
 	if h.Step == "preparing" || h.Step == "prepared" {
 		if err := f.prepareAndCommit(&h); err != nil {
@@ -495,6 +520,7 @@ func (f *Fleet) clearNexts(to string) {
 	f.mu.Lock()
 	st, _ := f.master()
 	f.mu.Unlock()
+	clear := ctlAbort{Gen: st.Gen}
 	var wg sync.WaitGroup
 	for _, b := range st.Boxes {
 		if b.Self || b.ID == to || !slices.Contains(b.Caps, CapHandover) {
@@ -503,7 +529,7 @@ func (f *Fleet) clearNexts(to string) {
 		wg.Add(1)
 		go func(id string) {
 			defer wg.Done()
-			f.control(id, "abort", ctlAbort{}) //nolint:errcheck // offline: told at its next attach
+			f.control(id, "abort", clear) //nolint:errcheck // offline: told at its next attach
 		}(b.ID)
 	}
 	wg.Wait()
@@ -518,11 +544,131 @@ func (f *Fleet) giveUpCommitted(h handoverOut) {
 	go f.rotateSecret()
 }
 
+// CancelHandover is the owner's way back from a change of master whose new master
+// never confirmed (step committed), when that box is gone for good: this box
+// renews the fleet's secret at the relay, then stays the master. withoutRenewal
+// is the owner's answer to ErrCancelNoRenewal.
+func (f *Fleet) CancelHandover(withoutRenewal bool) error {
+	// the run that waits on N stops first, and nothing else starts meanwhile
+	f.ho.mu.Lock()
+	stop, done := f.ho.stop, f.ho.done
+	f.ho.mu.Unlock()
+	if stop != nil {
+		stop()
+		select {
+		case <-done:
+		case <-time.After(ctlWait + relayTimeout):
+			return errHandoverBusy
+		}
+	}
+	if !f.claimHandover() {
+		return errHandoverBusy
+	}
+	h, ok := f.loadOut()
+	if !ok || h.Step != "committed" {
+		f.releaseHandover()
+		if ok && h.Step == "down" {
+			return errNewMasterTook
+		}
+		return errNothingToCancel
+	}
+	// N may have taken the role after all: then the change ends, forward
+	ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
+	err := f.probeNext(ctx, h)
+	cancel()
+	if err == nil {
+		go f.runHandover(h)
+		return errNewMasterTook
+	}
+	h.Step, h.NoRenewal = "cancelling", withoutRenewal
+	if err := f.cancelHandover(h); err != nil {
+		if now, ok := f.loadOut(); ok {
+			go f.runHandover(now) // committed again: waiting on N, as before; cancelling: finished in the background
+		} else {
+			f.releaseHandover()
+		}
+		return err
+	}
+	f.releaseHandover()
+	return nil
+}
+
+// resumeCancel finishes a cancel a stop cut; when it cannot, the change of master
+// waits on N again, as before the cancel. The caller claimed the run.
+func (f *Fleet) resumeCancel(ctx context.Context, h handoverOut) {
+	if err := f.cancelHandover(h); err != nil {
+		f.Log("fleet: the change of master could not be cancelled; this box waits on the new master again", err)
+		if now, ok := f.loadOut(); ok && now.Step == "committed" {
+			f.finishHandover(ctx, now)
+		}
+	}
+}
+
+// cancelHandover runs the cancel's writes, each behind cutHere: handover.json
+// says cancelling, the secret is renewed (relay.json), master.json takes the gen
+// of the cancelled change, handover.json goes; then the boxes forget N. On an
+// error before the renewal, handover.json says committed again.
+func (f *Fleet) cancelHandover(h handoverOut) error {
+	f.relayMu.Lock()
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			f.relayMu.Unlock()
+		}
+	}()
+	back := func(err error) error {
+		h.Step = "committed"
+		if serr := f.hsave(f.handoverPath(), h); serr != nil {
+			f.Log("fleet: cannot record that the cancel stopped", serr)
+		}
+		return err
+	}
+	if err := f.hsave(f.handoverPath(), h); err != nil {
+		return err
+	}
+	rs, ok := f.loadRelay()
+	if !ok {
+		return back(errRelayLost)
+	}
+	err := f.renewSecret(rs)
+	switch {
+	case err == nil:
+	case errors.Is(err, ErrRelayNoRotation) && h.NoRenewal:
+	case errors.Is(err, ErrRelayNoRotation):
+		return back(ErrCancelNoRenewal)
+	case errors.Is(err, ErrRelayAuth):
+		return back(errSecretDead)
+	default:
+		return back(fmt.Errorf("nothing was cancelled: %w", err))
+	}
+	f.mu.Lock()
+	st, on := f.master()
+	f.mu.Unlock()
+	if !on {
+		return back(ErrMasterOff)
+	}
+	st.Gen, st.SecretRotation = max(st.Gen, h.Gen), renewState(err)
+	if err := f.hsave(f.masterPath(), st); err != nil {
+		return err // handover.json still says cancelling: the next start finishes it
+	}
+	if err := f.hremove(f.handoverPath()); err != nil {
+		return err
+	}
+	f.relayMu.Unlock()
+	unlocked = true
+	f.handoverFailed(fmt.Errorf("the change of master to %s was cancelled: this box stays the master", h.ToName))
+	f.control(h.To, "abort", ctlAbort{Hid: h.Hid}) //nolint:errcheck // gone, most likely
+	f.clearNexts(h.To)
+	return nil
+}
+
 // finishHandover waits for N to have the role, then steps down: forward only.
 func (f *Fleet) finishHandover(ctx context.Context, h handoverOut) {
 	for {
 		if h.Step == "committed" {
 			switch err := f.probeNext(ctx, h); {
+			case ctx.Err() != nil:
+				return // stopped: a cancel takes over
 			case err == nil:
 				h.Step = "down"
 				if serr := f.hsave(f.handoverPath(), h); serr != nil {
@@ -577,6 +723,9 @@ func (f *Fleet) probeNext(ctx context.Context, h handoverOut) error {
 func (f *Fleet) stepDown(h handoverOut) error {
 	f.relayMu.Lock()
 	defer f.relayMu.Unlock()
+	if now, ok := f.loadOut(); !ok || now.Hid != h.Hid || now.Step != "down" {
+		return errNothingToCancel // cancelled, or never written as down: nothing to step down from
+	}
 	f.mu.Lock()
 	_, stillMaster := f.loadMaster()
 	f.mu.Unlock()
@@ -1059,11 +1208,23 @@ func (f *Fleet) takeAbort(st MemberState, c ctlAbort) {
 			f.Log("fleet: cannot remove handover-in.json", err)
 		}
 	}
-	if cur, ok := f.loadMember(); ok && cur.sameMaster(st) && cur.Next != nil {
+	cur, ok := f.loadMember()
+	if !ok || !cur.sameMaster(st) {
+		return
+	}
+	stale := cur.Next != nil
+	raise := c.Hid == "" && c.Gen > cur.Gen && c.Gen <= maxGen
+	if !stale && !raise {
+		return
+	}
+	if stale {
 		cur.Next = nil
-		if err := f.hsave(f.memberPath(), cur); err != nil {
-			f.Log("fleet: cannot forget the next master", err)
-		}
+	}
+	if raise { // the master's gen: a change of master it cancelled is never followed
+		cur.Gen = c.Gen
+	}
+	if err := f.hsave(f.memberPath(), cur); err != nil {
+		f.Log("fleet: cannot forget the next master", err)
 	}
 }
 
@@ -1243,6 +1404,44 @@ func (f *Fleet) expireIn() {
 	}
 }
 
+// renewSecret has the relay switch the fleet's secret to one this box made and
+// wrote in relay.json first (next_secret), so that an answer lost after the relay
+// switched is finished by asking again. The caller holds relayMu.
+func (f *Fleet) renewSecret(rs RelayState) error {
+	if rs.NextSecret == "" {
+		next, _, err := NewKey()
+		if err != nil {
+			return err
+		}
+		rs.NextSecret = next
+		if err := f.hsave(f.relayPath(), rs); err != nil {
+			return err
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
+	defer cancel()
+	err := f.RelayAPI.RotateSecret(ctx, rs.Relay, rs.FleetID, rs.Secret, rs.NextSecret)
+	if errors.Is(err, ErrRelayAuth) && f.RelayAPI.RotateSecret(ctx, rs.Relay, rs.FleetID, rs.NextSecret, rs.NextSecret) == nil {
+		err = nil // asked before, its answer lost: the new one opens the fleet already
+	}
+	if err != nil {
+		return err
+	}
+	rs.Secret, rs.NextSecret = rs.NextSecret, ""
+	return f.hsave(f.relayPath(), rs)
+}
+
+// renewState is what a renewal's outcome records in master.json.
+func renewState(err error) string {
+	switch {
+	case err == nil:
+		return "done"
+	case errors.Is(err, ErrRelayNoRotation):
+		return "unsupported"
+	}
+	return "failed"
+}
+
 // rotateSecret asks the relay for a new fleet secret once this box took the
 // role: the old master, and its backups, then hold a secret worth nothing.
 func (f *Fleet) rotateSecret() {
@@ -1258,22 +1457,10 @@ func (f *Fleet) rotateSecret() {
 	if !ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
-	secret, err := f.RelayAPI.RotateSecret(ctx, rs.Relay, rs.FleetID, rs.Secret)
-	cancel()
-	state := "done"
-	switch {
-	case errors.Is(err, ErrRelayNoRotation):
-		state = "unsupported"
-	case err != nil:
-		state = "failed"
+	err := f.renewSecret(rs)
+	state := renewState(err)
+	if state == "failed" {
 		f.Log("fleet: the relay did not give the fleet a new secret; this box tries again", err)
-	default:
-		rs.Secret = secret
-		if err := f.saveRelay(rs); err != nil {
-			state = "failed"
-			f.Log("fleet: cannot write the fleet's new secret", err)
-		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()

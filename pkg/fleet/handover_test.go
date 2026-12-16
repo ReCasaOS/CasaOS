@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -36,6 +37,7 @@ type lab struct {
 	// the cut: the k-th handover write of any box fails, and that run of the box writes nothing more (a crash)
 	cutAt, writes int
 	hit           *labBox
+	gone          string // a box gone for good: settled does not wait for it
 }
 
 type labBox struct {
@@ -236,7 +238,9 @@ func (l *lab) settled() (string, bool) {
 	l.mu.Lock()
 	boxes := make([]*labBox, 0, len(l.boxes))
 	for _, b := range l.boxes {
-		boxes = append(boxes, b)
+		if b.name != l.gone {
+			boxes = append(boxes, b)
+		}
 	}
 	l.mu.Unlock()
 	for _, b := range boxes {
@@ -731,36 +735,255 @@ func TestABoxFollowsItsNextMasterWhenItsOwnIsSilent(t *testing.T) {
 }
 
 func TestRotateSecretRequest(t *testing.T) {
+	next := strings.Repeat("0123456789abcdef", 4)
 	for _, c := range []struct {
 		status int
 		body   string
 		want   error
 	}{
-		{http.StatusOK, `{"secret":"` + strings.Repeat("n", 40) + `"}`, nil},
+		{http.StatusNoContent, ``, nil},
 		{http.StatusBadRequest, ``, ErrRelayNoRotation},
 		{http.StatusNotFound, `404 page not found`, ErrRelayNoRotation},
+		{http.StatusMethodNotAllowed, ``, ErrRelayNoRotation},
+		{http.StatusNotFound, `{"error":"fleet not found"}`, ErrRelayFleetGone},
 		{http.StatusUnauthorized, ``, ErrRelayAuth},
-		{http.StatusOK, `{"secret":"short"}`, errors.New("not valid")},
+		{http.StatusConflict, `{"error":"secret changed meanwhile"}`, ErrRelayAuth},
 	} {
-		var got string
+		var got, body string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			got = r.Method + " " + r.URL.Path + " " + r.Header.Get("Authorization")
+			b, _ := io.ReadAll(r.Body)
+			body = string(b)
 			w.WriteHeader(c.status)
 			w.Write([]byte(c.body))
 		}))
 		rc := &RelayClient{HTTP: srv.Client()}
-		secret, err := rc.RotateSecret(context.Background(), srv.URL, "fl1", testSecret)
+		err := rc.RotateSecret(context.Background(), srv.URL, "fl1", testSecret, next)
 		srv.Close()
-		if got != "POST /v1/fleets/fl1/secret Bearer "+testSecret {
-			t.Fatalf("request %q", got)
+		if got != "POST /v1/fleets/fl1/secret Bearer "+testSecret || body != `{"secret":"`+next+`"}` {
+			t.Fatalf("request %q %q", got, body)
 		}
+		if (c.want == nil) != (err == nil) || (c.want != nil && !errors.Is(err, c.want)) {
+			t.Fatalf("%d %s: %v", c.status, c.body, err)
+		}
+	}
+}
+
+// ---------------------------------------------------------------- the owner's cancel
+
+// goneAfterCommit runs a change of master to N that N never finishes, N then
+// gone for good: O waits on it at step committed. keep says how far N got: its
+// handover-in.json at prepared (the commit never landed) or committing (the
+// commit landed, the role never taken). The relay renews secrets.
+func goneAfterCommit(t *testing.T, l *lab, o, n *labBox, committing bool) handoverOut {
+	t.Helper()
+	l.relay.set(func(r *fakeRelay) { r.rotates = true })
+	nID := boxID(o.f, "grenier")
+	waitAll(t, "N's caps", func() bool { return boxStatus(t, o.f, nID).Caps != nil })
+	n.f.cut = func(what string) error {
+		in, ok := n.f.loadIn()
 		switch {
-		case c.want == nil && (err != nil || secret != strings.Repeat("n", 40)):
-			t.Fatalf("%d: %q %v", c.status, secret, err)
-		case c.want != nil && c.want.Error() == "not valid" && (err == nil || !strings.Contains(err.Error(), "not valid")):
-			t.Fatalf("%d: %v", c.status, err)
-		case c.want != nil && c.want.Error() != "not valid" && !errors.Is(err, c.want):
-			t.Fatalf("%d: %v", c.status, err)
+		case !committing && what == "handover-in.json" && ok && in.Step == "prepared":
+			return errCut // the commit's write: N never takes it
+		case committing && what == "relay.json":
+			return errCut // N took the commit, never the role
 		}
+		return nil
+	}
+	if err := o.f.Handover(nID); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for h, ok := o.f.loadOut(); !ok || h.Step != "committed"; h, ok = o.f.loadOut() {
+		if time.Now().After(deadline) {
+			o.f.mu.Lock()
+			hs := o.f.handoverStatus()
+			o.f.mu.Unlock()
+			t.Fatalf("O never at committed: %+v", hs)
+		}
+		time.Sleep(100 * time.Millisecond) // on Windows, a file read while O renames it fails the rename
+	}
+	if committing {
+		waitAll(t, "N's commit kept", func() bool { in, ok := n.f.loadIn(); return ok && in.Step == "committing" })
+	}
+	n.stop()
+	l.mu.Lock()
+	l.gone = "grenier"
+	l.mu.Unlock()
+	h, _ := o.f.loadOut()
+	return h
+}
+
+// The owner cancels a change of master whose new master is gone: the secret is
+// renewed at the relay, O stays the master, its guards come off, and every box
+// online forgets N and takes the cancelled change's gen.
+func TestTheOwnerCancelsAChangeOfMasterWhoseNewMasterIsGone(t *testing.T) {
+	l, o, n, m := fleetOf(t)
+	h := goneAfterCommit(t, l, o, n, false)
+	waitAll(t, "M told of N", func() bool { st, _ := m.f.loadMember(); return st.Next != nil })
+	if err := o.f.RemoveBox(boxID(o.f, "cave")); !errors.Is(err, ErrHandoverPending) {
+		t.Fatalf("a removal during the change: %v", err)
+	}
+	if err := o.f.CancelHandover(false); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitSettled(t, l); got != "salon" {
+		t.Fatalf("master is %s", got)
+	}
+	st, _ := o.f.loadMaster()
+	rs, _ := o.f.loadRelay()
+	l.relay.mu.Lock()
+	cur, rotations := l.relay.secret, l.relay.rotations
+	l.relay.mu.Unlock()
+	if st.Gen != h.Gen || st.SecretRotation != "done" || rotations != 1 || rs.Secret != cur || rs.NextSecret != "" || cur == testSecret {
+		t.Fatalf("gen %d/%d, rotation %q, %d renewals, secret kept %v", st.Gen, h.Gen, st.SecretRotation, rotations, rs.Secret == cur)
+	}
+	waitAll(t, "M at the cancelled gen", func() bool { ms, _ := m.f.loadMember(); return ms.Gen == h.Gen && ms.Next == nil })
+	if hs := o.f.handoverStatus(); hs == nil || !strings.Contains(hs.Error, "cancelled") {
+		t.Fatalf("status %+v", hs)
+	}
+	if _, err := o.f.RotateCode(boxID(o.f, "grenier")); err != nil {
+		t.Fatalf("the guards are still on: %v", err)
+	}
+	// nothing left to cancel; the next change of master takes the gen after
+	if err := o.f.CancelHandover(false); !errors.Is(err, errNothingToCancel) {
+		t.Fatalf("a second cancel: %v", err)
+	}
+}
+
+// A relay that cannot renew the secret: the cancel says so and changes nothing,
+// until the owner asks again knowing it.
+func TestACancelSaysWhenTheRelayCannotRenewTheSecret(t *testing.T) {
+	l, o, n, _ := fleetOf(t)
+	h := goneAfterCommit(t, l, o, n, false)
+	l.relay.set(func(r *fakeRelay) { r.rotates = false })
+	if err := o.f.CancelHandover(false); !errors.Is(err, ErrCancelNoRenewal) {
+		t.Fatalf("got %v", err)
+	}
+	if now, ok := o.f.loadOut(); !ok || now.Step != "committed" || now.Hid != h.Hid {
+		t.Fatalf("the change of master is %+v", now)
+	}
+	if err := o.f.CancelHandover(true); err != nil {
+		t.Fatal(err)
+	}
+	waitSettled(t, l)
+	if st, _ := o.f.loadMaster(); st.SecretRotation != "unsupported" || st.Gen != h.Gen {
+		t.Fatalf("%+v", st)
+	}
+}
+
+// Nothing to cancel before commit, nor with no change of master at all.
+func TestACancelNeedsAChangeOfMasterAtCommitted(t *testing.T) {
+	_, o, _, _ := fleetOf(t)
+	if err := o.f.CancelHandover(false); !errors.Is(err, errNothingToCancel) {
+		t.Fatalf("got %v", err)
+	}
+	if err := saveJSON(o.f.handoverPath(), handoverOut{Hid: "h1", Gen: 1, To: "x", Step: "prepared", Relay: "https://relay.example"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.f.CancelHandover(false); !errors.Is(err, errNothingToCancel) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// N comes back after the cancel, its commit kept: it makes itself a master, but
+// alone: the relay refuses its secret, O stays the master with its guards off,
+// and no box follows N, not even one that was away during the cancel.
+func TestANewMasterBackAfterACancelIsRefused(t *testing.T) {
+	l, o, n, m := fleetOf(t)
+	h := goneAfterCommit(t, l, o, n, true)
+	waitAll(t, "M told of N", func() bool { st, _ := m.f.loadMember(); return st.Next != nil })
+	m.stop() // away during the cancel: it still keeps N as its next master
+	if err := o.f.CancelHandover(false); err != nil {
+		t.Fatal(err)
+	}
+	if ms, _ := m.f.loadMember(); ms.Next == nil {
+		t.Fatal("M forgot N while away")
+	}
+	silentMaster.Store(int64(300 * time.Millisecond))
+	t.Cleanup(func() { silentMaster.Store(int64(time.Hour)) })
+	n = l.box("grenier", n.ip)
+	waitAll(t, "N a master again", func() bool { _, on := n.f.MasterStatus(); return on })
+	waitAll(t, "the relay to refuse N's secret", func() bool { st, _ := n.f.loadMaster(); return st.SecretRotation == "failed" })
+	m = l.box("cave", m.ip)
+	waitAll(t, "M back on O, N forgotten", func() bool {
+		ms, _ := m.f.loadMember()
+		return ms.MasterURL == "https://"+o.ip && ms.Next == nil && ms.Gen == h.Gen && online(o.f, ms.BoxID)()
+	})
+	time.Sleep(time.Second) // longer than silentMaster: M still never goes to N
+	if ms, _ := m.f.loadMember(); ms.MasterURL != "https://"+o.ip {
+		t.Fatalf("M follows %s", ms.MasterURL)
+	}
+	if _, on := o.f.MasterStatus(); !on || o.f.handoverPending() {
+		t.Fatal("O is no longer a plain master")
+	}
+	// the prepare N kept is never committed by O again
+	if rs, _ := n.f.loadRelay(); rs.Secret == "" {
+		t.Fatal("N has no secret at all")
+	}
+}
+
+// A cut after any write of the cancel, then the box started again: O finishes
+// the cancel, or waits on N as before it and the owner cancels again; either
+// way one master, every box on it, the relay holding O's secret.
+func TestACutDuringACancelLeavesOneMaster(t *testing.T) {
+	count := func() int {
+		l, o, n, _ := fleetOf(t)
+		goneAfterCommit(t, l, o, n, false)
+		l.mu.Lock()
+		before := l.writes
+		l.mu.Unlock()
+		if err := o.f.CancelHandover(false); err != nil {
+			t.Fatal(err)
+		}
+		waitSettled(t, l)
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return l.writes - before
+	}
+	total := count()
+	if total < 5 {
+		t.Fatalf("only %d writes", total)
+	}
+	for k := 1; k <= total; k++ {
+		t.Run(fmt.Sprint("cut ", k), func(t *testing.T) {
+			l, o, n, _ := fleetOf(t)
+			goneAfterCommit(t, l, o, n, false)
+			l.mu.Lock()
+			l.cutAt = l.writes + k
+			l.mu.Unlock()
+			o.f.CancelHandover(false) //nolint:errcheck // cut, or not
+			var hit *labBox
+			waitAll(t, "the cut", func() bool { l.mu.Lock(); defer l.mu.Unlock(); hit = l.hit; return hit != nil })
+			time.Sleep(100 * time.Millisecond)
+			hit = l.restart(hit)
+			if hit.name == "salon" {
+				o = hit
+			}
+			// the owner asks again while O still waits on N
+			deadline := time.Now().Add(10 * time.Second)
+			for time.Now().Before(deadline) {
+				h, ok := o.f.loadOut()
+				if !ok {
+					break
+				}
+				if h.Step == "committed" {
+					if err := o.f.CancelHandover(false); err != nil && !errors.Is(err, errHandoverBusy) && !errors.Is(err, errNothingToCancel) {
+						t.Fatal(err)
+					}
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			if got := waitSettled(t, l); got != "salon" {
+				t.Fatalf("master is %s", got)
+			}
+			rs, _ := o.f.loadRelay()
+			l.relay.mu.Lock()
+			cur := l.relay.secret
+			l.relay.mu.Unlock()
+			if rs.Secret != cur {
+				t.Fatal("O's secret is not the relay's")
+			}
+		})
 	}
 }

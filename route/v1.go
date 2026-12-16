@@ -319,6 +319,7 @@ func InitV1Router() http.Handler {
 			v1FleetGroup.DELETE("/boxes/:id", v1.DeleteFleetBox, headerTokenOnly)
 			v1FleetGroup.POST("/boxes/:id/code", v1.PostFleetBoxCode, headerTokenOnly)
 			v1FleetGroup.POST("/boxes/:id/handover", v1.PostFleetBoxHandover, headerTokenOnly)
+			v1FleetGroup.POST("/handover/cancel", v1.PostFleetHandoverCancel, headerTokenOnly)
 			v1FleetGroup.GET("/backups", v1.GetFleetBackups)
 			v1FleetGroup.GET("/journal", v1.GetFleetJournal)
 			v1FleetGroup.GET("/queue", v1.GetFleetQueue)

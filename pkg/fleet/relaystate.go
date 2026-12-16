@@ -54,8 +54,11 @@ type RelayState struct {
 	Relay   string `json:"relay"`
 	FleetID string `json:"fleet_id"`
 	Secret  string `json:"secret"`
-	Remote  bool   `json:"remote,omitempty"`
-	NetAddr string `json:"net_addr,omitempty"`
+	// NextSecret is the secret this box asked the relay to switch to, kept before it asks:
+	// a lost answer is finished by asking again with it.
+	NextSecret string `json:"next_secret,omitempty"`
+	Remote     bool   `json:"remote,omitempty"`
+	NetAddr    string `json:"net_addr,omitempty"`
 }
 
 func (f *Fleet) relayPath() string { return filepath.Join(f.Root, StateDir, "relay.json") }

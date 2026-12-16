@@ -261,7 +261,7 @@ func (f *Fleet) attach(t *tunnel, hello frame) bool {
 		go f.sendUnpost()
 	}
 	if clearNext { // no change of master under way: a next master the box still keeps is stale
-		go f.control(t.boxID, "abort", ctlAbort{}) //nolint:errcheck // best-effort; the pointer expires anyway
+		go f.control(t.boxID, "abort", ctlAbort{Gen: st.Gen}) //nolint:errcheck // best-effort; the pointer expires anyway
 	}
 	return true
 }

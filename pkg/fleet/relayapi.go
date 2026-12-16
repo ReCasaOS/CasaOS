@@ -317,35 +317,37 @@ func (c *RelayClient) DeleteFleet(ctx context.Context, relay, fleetID, secret st
 	return r.statusError()
 }
 
-// RotateSecret gives the fleet a new secret: POST /v1/fleets/{id}/secret with the current one,
-// answered 200 {"secret": "<new>"}; the current one is worth nothing after. Errors: ErrRelayNoRotation
-// (a relay without the route answers an unknown path 400, or 404/405), ErrRelayAuth, ErrRelayBusy,
-// ErrRelayUnreachable.
-//
-// shortcut: the relay makes the new secret, so a reply lost after the relay switched leaves this box
-// with a secret worth nothing; a client-proposed secret would let a retry finish it.
-func (c *RelayClient) RotateSecret(ctx context.Context, relay, fleetID, secret string) (string, error) {
-	if fleetID == "" || secret == "" {
-		return "", errNoFleet
+// RotateSecret replaces the fleet's secret with next, which the caller made and
+// kept first: POST /v1/fleets/{id}/secret {"secret": next} with the current one,
+// answered 204; the current one opens nothing after. Asked again with next as the
+// current one, it answers 204 too, so a caller whose answer was lost learns where
+// it stands. Errors: ErrRelayNoRotation (a relay without the route answers an
+// unknown path 400, or a plain 404/405), ErrRelayFleetGone, ErrRelayAuth (the
+// current one no longer opens the fleet; a 409 says another renewal won),
+// ErrRelayBusy, ErrRelayUnreachable.
+func (c *RelayClient) RotateSecret(ctx context.Context, relay, fleetID, secret, next string) error {
+	if fleetID == "" || secret == "" || next == "" {
+		return errNoFleet
 	}
-	r, err := c.do(ctx, http.MethodPost, relay, fleetPath(fleetID)+"/secret", bearer(secret), nil)
+	body, _ := json.Marshal(map[string]string{"secret": next})
+	r, err := c.do(ctx, http.MethodPost, relay, fleetPath(fleetID)+"/secret", bearer(secret), body)
 	if err != nil {
-		return "", err
+		return err
 	}
 	switch r.status {
-	case http.StatusOK, http.StatusCreated:
-	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed:
-		return "", ErrRelayNoRotation
-	default:
-		return "", r.statusError()
+	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
+		return nil
+	case http.StatusNotFound:
+		if r.errorText() == "fleet not found" {
+			return ErrRelayFleetGone
+		}
+		return ErrRelayNoRotation
+	case http.StatusBadRequest, http.StatusMethodNotAllowed:
+		return ErrRelayNoRotation
+	case http.StatusConflict:
+		return ErrRelayAuth
 	}
-	var v struct {
-		Secret string `json:"secret"`
-	}
-	if json.Unmarshal(r.body, &v) != nil || !validSecret(v.Secret) {
-		return "", errors.New("the relay's answer to a new secret is not valid")
-	}
-	return v.Secret, nil
+	return r.statusError()
 }
 
 // DeviceCode is a one-time code a phone or PC types to join the fleet's network.

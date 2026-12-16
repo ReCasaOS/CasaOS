@@ -95,7 +95,10 @@ type fakeRelay struct {
 	codes, listings        int      // device-code requests, fleet-status and device list requests
 	seen                   []string // "METHOD path" of every request, in order
 	boxKeys                []boxKeyPut
-	keyConflict            bool // a box-key PUT answers 409
+	keyConflict            bool   // a box-key PUT answers 409
+	rotates                bool   // the fleet's secret can be renewed (POST /v1/fleets/fl1/secret)
+	secret                 string // the fleet's secret now, testSecret when empty
+	rotations              int    // the renewals done
 }
 
 // boxKeyPut is one PUT .../nodes/{node}/box-key the fake relay received.
@@ -132,7 +135,11 @@ func newFakeRelay(t *testing.T) *fakeRelay {
 	r.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		authed := req.Header.Get("Authorization") == "Bearer "+testSecret
+		cur := r.secret
+		if cur == "" {
+			cur = testSecret
+		}
+		authed := req.Header.Get("Authorization") == "Bearer "+cur
 		r.seen = append(r.seen, req.Method+" "+req.URL.Path)
 		switch {
 		case req.Method == http.MethodPut && strings.HasPrefix(req.URL.Path, "/v1/fleets/fl1/nodes/") && strings.HasSuffix(req.URL.Path, "/box-key") && authed:
@@ -183,6 +190,19 @@ func newFakeRelay(t *testing.T) *fakeRelay {
 		case req.Method == http.MethodGet && req.URL.Path == "/v1/fleets/fl1" && authed:
 			r.listings++
 			jsonReply(w, http.StatusOK, map[string]any{"nodes": r.nodes})
+		case req.Method == http.MethodPost && req.URL.Path == "/v1/fleets/fl1/secret" && authed && r.rotates:
+			var body struct {
+				Secret string `json:"secret"`
+			}
+			if json.NewDecoder(req.Body).Decode(&body) != nil || !isHex(body.Secret, 32) {
+				jsonReply(w, http.StatusBadRequest, map[string]any{"error": "secret: 64 lowercase hex digits"})
+				return
+			}
+			if body.Secret != cur {
+				r.secret = body.Secret
+				r.rotations++
+			}
+			w.WriteHeader(http.StatusNoContent)
 		case req.Method == http.MethodPost && req.URL.Path == "/v1/fleets/fl1/secret" && authed:
 			w.WriteHeader(http.StatusNotFound) // a relay that does not renew a fleet's secret
 		default:
