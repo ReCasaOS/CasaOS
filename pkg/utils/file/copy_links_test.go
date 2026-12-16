@@ -73,3 +73,19 @@ func TestCopyDirOfEachSetGoesPastALinkToNothing(t *testing.T) {
 	}
 	checkCopiedSets(t, root+"/to")
 }
+
+// "skip" leaves what is already at the destination: a link to nothing there was never to be
+// copied, and is not an error.
+func TestCopyDirSkipsALinkToNothingAlreadyAtTheDestination(t *testing.T) {
+	root, sets := backupsWithABrokenLink(t)
+	if err := os.MkdirAll(root+"/to/02", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(root+"/to/02/latest", []byte("kept"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := CopyDirContext(context.Background(), sets[1], root+"/to", "skip"); err != nil {
+		t.Errorf("CopyDirContext() = %v, want nil", err)
+	}
+}

@@ -232,6 +232,10 @@ func copyFile(ctx context.Context, src, dst, style string) error {
 	}
 	// a FIFO, a device or a socket would hold the copy at its open, or never end: only regular files are copied (a link, to one)
 	if info, err := os.Stat(src); err != nil {
+		// a link to nothing has nothing to copy: left out, not "not found" for the whole copy (CasaOS#353)
+		if _, lerr := os.Lstat(src); lerr == nil && errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%s: %w", src, ErrLinkBroken)
+		}
 		return err
 	} else if !info.Mode().IsRegular() {
 		return fmt.Errorf("%s: %w", src, ErrNotRegular)
@@ -393,11 +397,6 @@ func copyDir(ctx context.Context, src, dst, style string, made map[[2]uint64]boo
 		if fd.Mode()&os.ModeSymlink != 0 {
 			if _, err := fileroots.Default.Check(srcfp); err != nil {
 				skipped = fmt.Errorf("%s: %w", srcfp, ErrLinkOutside)
-				continue
-			}
-			// a link to nothing has nothing to copy: left out like one outside, not "not found" for the whole copy (CasaOS#353)
-			if _, err := os.Stat(srcfp); errors.Is(err, fs.ErrNotExist) {
-				skipped = fmt.Errorf("%s: %w", srcfp, ErrLinkBroken)
 				continue
 			}
 		}
