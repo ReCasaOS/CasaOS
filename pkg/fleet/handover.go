@@ -13,10 +13,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode"
 )
@@ -246,8 +248,7 @@ func (f *Fleet) hsave(path string, v any) error {
 	if err := saveJSON(path, v); err != nil {
 		return err
 	}
-	syncDir(filepath.Dir(path))
-	return nil
+	return f.syncOf(filepath.Dir(path))
 }
 
 func (f *Fleet) hremove(path string) error {
@@ -257,20 +258,33 @@ func (f *Fleet) hremove(path string) error {
 	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	syncDir(filepath.Dir(path))
-	return nil
+	return f.syncOf(filepath.Dir(path))
+}
+
+func (f *Fleet) syncOf(dir string) error {
+	if f.syncDir != nil {
+		return f.syncDir(dir)
+	}
+	return syncDir(dir)
 }
 
 // syncDir makes a rename or a removal in dir last through a power cut before the
-// next step relies on it (the order frames sent once a step is written).
-// Best-effort: Windows cannot sync a folder.
-func syncDir(dir string) {
+// next step relies on it (the order frames sent once a step is written): a
+// failure fails the write. A system or filesystem that cannot sync a folder
+// (Windows, some network filesystems) is not a failure.
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
 	d, err := os.Open(dir)
 	if err != nil {
-		return
+		return fmt.Errorf("cannot sync %s: %w", dir, err)
 	}
-	d.Sync() //nolint:errcheck // see above
-	d.Close()
+	defer d.Close()
+	if err := d.Sync(); err != nil && !errors.Is(err, errors.ErrUnsupported) && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOTSUP) {
+		return fmt.Errorf("cannot sync %s: %w", dir, err)
+	}
+	return nil
 }
 
 func (f *Fleet) loadOut() (handoverOut, bool) {

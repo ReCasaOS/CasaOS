@@ -69,6 +69,8 @@ type Fleet struct {
 	dialNet func(ctx context.Context, network, addr string) (net.Conn, error)
 	// cut, when a test sets it, is asked before each write of a handover: an error stops there, as a crash would
 	cut func(what string) error
+	// syncDir, when a test sets it, syncs a folder after a handover write, in place of the system's
+	syncDir func(dir string) error
 }
 
 // New makes a Fleet rooted at root, with the box's defaults.

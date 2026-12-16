@@ -15,9 +15,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1617,5 +1619,51 @@ func TestABackupPollOfAnEarlierTenureIsDropped(t *testing.T) {
 	o.f.backupMu.Unlock()
 	if !got.PolledAt.Equal(marker) {
 		t.Fatal("an answer of O's present time was dropped")
+	}
+}
+
+// A handover write whose folder cannot be synced fails: the commit that would
+// follow O's "committed" never leaves, the change of master stops with nothing
+// changed, and N never takes the role.
+func TestAFolderThatCannotBeSyncedStopsTheHandover(t *testing.T) {
+	_, o, n, _ := fleetOf(t)
+	var commits atomic.Int32
+	o.f.syncDir = func(dir string) error {
+		if h, ok := o.f.loadOut(); ok && h.Step == "committed" {
+			commits.Add(1)
+			return errors.New("injected sync failure")
+		}
+		return nil
+	}
+	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
+		t.Fatal(err)
+	}
+	waitAll(t, "the change of master to stop", func() bool {
+		time.Sleep(100 * time.Millisecond)
+		_, out := o.f.loadOut()
+		return commits.Load() > 0 && !out
+	})
+	if _, on := o.f.MasterStatus(); !on {
+		t.Fatal("O let the role go")
+	}
+	time.Sleep(300 * time.Millisecond)
+	if _, on := n.f.MasterStatus(); on {
+		t.Fatal("N took the role though O's commit was never synced")
+	}
+	if in, ok := n.f.loadIn(); ok && in.Step == "committing" {
+		t.Fatal("N got the commit")
+	}
+}
+
+// syncDir fails on a folder it cannot open: a write never goes on past it.
+func TestSyncDirFailsOnAMissingFolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot sync a folder")
+	}
+	if err := syncDir(filepath.Join(t.TempDir(), "gone")); err == nil {
+		t.Fatal("a folder that cannot be opened synced")
+	}
+	if err := syncDir(t.TempDir()); err != nil {
+		t.Fatal(err)
 	}
 }
