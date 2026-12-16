@@ -335,6 +335,41 @@ func TestHandoverMovesTheRoleAndEveryBoxFollows(t *testing.T) {
 	waitAll(t, "the post to end", func() bool { _, ok := o.f.loadPost(); return !ok })
 }
 
+// A commit finished twice (the order's own run and the minute's retry) never
+// puts back the secret the relay renewed in between.
+func TestAFinishedCommitKeepsTheRenewedSecret(t *testing.T) {
+	l, o, n, _ := fleetOf(t)
+	nID := boxID(o.f, "grenier")
+	waitAll(t, "N's caps", func() bool { return boxStatus(t, o.f, nID).Caps != nil })
+	var in handoverIn
+	n.f.cut = func(what string) error { // N's handover-in.json as its commit wrote it
+		if got, ok := n.f.loadIn(); ok && got.Step == "committing" {
+			in = got
+		}
+		return nil
+	}
+	if err := o.f.Handover(nID); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitSettled(t, l); got != "grenier" {
+		t.Fatalf("master is %s", got)
+	}
+	if in.Hid == "" {
+		t.Fatal("no commit seen")
+	}
+	rs, _ := n.f.loadRelay()
+	rs.Secret = "renewed-secret-0123456789"
+	if err := n.f.saveRelay(rs); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.f.finishCommit(in); err != nil {
+		t.Fatal(err)
+	}
+	if now, _ := n.f.loadRelay(); now.Secret != rs.Secret {
+		t.Fatal("the old secret came back")
+	}
+}
+
 // A second change of master, N to M: N's entry in M's list carries the name N
 // has on the relay's network (b-<id>, as it joined it as a member), so that M
 // removing N takes the right node off it.

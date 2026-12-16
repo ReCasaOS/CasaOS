@@ -972,6 +972,15 @@ func (f *Fleet) finishCommit(in handoverIn) error {
 	}
 	f.relayMu.Lock()
 	defer f.relayMu.Unlock()
+	// read again under the lock: another caller may have finished it, and the
+	// secret renewed since must not be put back
+	f.mu.Lock()
+	now, ok := f.loadIn()
+	f.mu.Unlock()
+	if !ok || now.Hid != in.Hid || now.Step != "committing" {
+		return nil
+	}
+	in = now
 	if err := f.hsave(f.relayPath(), RelayState{Relay: in.Relay, FleetID: in.FleetID, Secret: in.Secret}); err != nil {
 		return err
 	}
@@ -1196,7 +1205,11 @@ func (f *Fleet) resumeIn() {
 
 // expireIn drops a prepare never committed, after inKeep.
 func (f *Fleet) expireIn() {
-	f.relayMu.Lock() // a commit (under relayMu too) never loses its file to the expiry
+	// a commit (under relayMu too) never loses its file to the expiry; a Join that
+	// holds the lock is not waited for: the next minute tries again
+	if !f.relayMu.TryLock() {
+		return
+	}
 	defer f.relayMu.Unlock()
 	f.mu.Lock()
 	in, ok := f.loadIn()
