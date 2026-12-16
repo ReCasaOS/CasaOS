@@ -18,6 +18,7 @@ type frame struct {
 	BoxKey    string            `json:"box_key,omitempty"`    // hello: the box's public key, base64url raw ed25519; only over a relay
 	NodeID    string            `json:"node_id,omitempty"`    // hello: the box's node id on the relay's private network
 	Caps      []string          `json:"caps,omitempty"`       // hello: what the box's core can do (CapHandover)
+	Probe     bool              `json:"probe,omitempty"`      // hello: a box checking a next master took its key, not following it yet
 	Op        string            `json:"op,omitempty"`         // ctl: prepare | next | commit | abort | unpost; its fields travel in Body
 	Method    string            `json:"method,omitempty"`     // req
 	Path      string            `json:"path,omitempty"`       // req

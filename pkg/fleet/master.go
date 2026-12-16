@@ -240,7 +240,8 @@ func (f *Fleet) attach(t *tunnel, hello frame) bool {
 	st.Boxes[i].LastSeen, st.Boxes[i].Hostname, st.Boxes[i].Version = f.Now(), cut(hello.Hostname), cut(hello.Version)
 	st.Boxes[i].WebScheme, st.Boxes[i].WebPort = validWeb(hello.WebScheme, hello.WebPort)
 	st.Boxes[i].Caps = knownCaps(hello.Caps)
-	unpost := f.followed(&st, t.boxID)
+	// a probe is not a box that followed: it may still fail to record the move
+	unpost := !hello.Probe && f.followed(&st, t.boxID)
 	err := f.saveMaster(st)
 	clearNext := !st.Boxes[i].Self && slices.Contains(st.Boxes[i].Caps, CapHandover) && !f.handoverPending()
 	f.mu.Unlock()

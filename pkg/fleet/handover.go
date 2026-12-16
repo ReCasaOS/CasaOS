@@ -372,7 +372,7 @@ func (f *Fleet) Handover(id string) error {
 	f.ho.mu.Lock()
 	f.ho.err = ""
 	f.ho.mu.Unlock()
-	go f.runHandover(h)
+	f.goRun(h)
 	return nil
 }
 
@@ -395,7 +395,20 @@ func (f *Fleet) releaseHandover() {
 
 // runHandover drives O's side to its end; the caller claimed the run.
 func (f *Fleet) runHandover(h handoverOut) {
+	ctx, stop, done := f.registerRun()
+	f.runWith(ctx, stop, done, h)
+}
+
+// goRun is runHandover in a goroutine, registered first: a cancel that comes
+// at once finds a run it can stop.
+func (f *Fleet) goRun(h handoverOut) {
+	ctx, stop, done := f.registerRun()
+	go f.runWith(ctx, stop, done, h)
+}
+
+func (f *Fleet) registerRun() (context.Context, context.CancelFunc, chan struct{}) {
 	f.ho.mu.Lock()
+	defer f.ho.mu.Unlock()
 	parent := f.ho.ctx
 	if parent == nil {
 		parent = context.Background()
@@ -403,7 +416,10 @@ func (f *Fleet) runHandover(h handoverOut) {
 	ctx, stop := context.WithCancel(parent)
 	done := make(chan struct{})
 	f.ho.stop, f.ho.done = stop, done
-	f.ho.mu.Unlock()
+	return ctx, stop, done
+}
+
+func (f *Fleet) runWith(ctx context.Context, stop context.CancelFunc, done chan struct{}, h handoverOut) {
 	defer func() {
 		stop()
 		f.ho.mu.Lock()
@@ -567,7 +583,7 @@ func (f *Fleet) CancelHandover(withoutRenewal bool) error {
 	h, ok = f.loadOut()
 	if !ok || (h.Step != "committed" && h.Step != "cancelling") {
 		if ok {
-			go f.runHandover(h) // it moved on meanwhile: it goes on
+			f.goRun(h) // it moved on meanwhile: it goes on
 			return errNewMasterTook
 		}
 		f.releaseHandover()
@@ -575,7 +591,7 @@ func (f *Fleet) CancelHandover(withoutRenewal bool) error {
 	}
 	if f.newMasterUp(h) {
 		h.Step = "committed"
-		go f.runHandover(h)
+		f.goRun(h)
 		return errNewMasterTook
 	}
 	h.Step, h.NoRenewal = "cancelling", h.NoRenewal || withoutRenewal
@@ -585,7 +601,7 @@ func (f *Fleet) CancelHandover(withoutRenewal bool) error {
 		return nil
 	}
 	if now, ok := f.loadOut(); ok {
-		go f.runHandover(now) // committed: waiting on N, as before; cancelling: tried again every minute
+		f.goRun(now) // committed: waiting on N, as before; cancelling: tried again every minute
 	} else {
 		f.releaseHandover()
 	}
@@ -1371,7 +1387,7 @@ func (f *Fleet) follow(ctx context.Context, st MemberState, next NextMaster) boo
 	}
 	hostname, _ := f.Hostname()
 	conn.SetWriteDeadline(time.Now().Add(writeWait))
-	err = conn.WriteJSON(frame{T: "hello", Hostname: cut(hostname), Version: cut(f.Version()), Caps: []string{CapHandover}})
+	err = conn.WriteJSON(frame{T: "hello", Hostname: cut(hostname), Version: cut(f.Version()), Caps: []string{CapHandover}, Probe: true})
 	conn.Close()
 	if err != nil {
 		return false
@@ -1405,7 +1421,7 @@ func (f *Fleet) resumeHandover(ctx context.Context) {
 			f.handoverFailed(errors.New("nothing changed: this box restarted before the switch; try again"))
 			f.dropStaleOut()
 		} else if f.claimHandover() {
-			go f.runHandover(h)
+			f.goRun(h)
 		}
 	}
 	if in, ok := f.loadIn(); ok && in.Step == "committing" {

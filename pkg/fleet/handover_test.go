@@ -908,7 +908,12 @@ func TestANewMasterBackAfterACancelIsRefused(t *testing.T) {
 	t.Cleanup(func() { silentMaster.Store(int64(time.Hour)) })
 	n = l.box("grenier", n.ip)
 	waitAll(t, "N a master again", func() bool { _, on := n.f.MasterStatus(); return on })
-	waitAll(t, "the relay to refuse N's secret", func() bool { st, _ := n.f.loadMaster(); return st.SecretRotation == "failed" })
+	// polled slowly: on Windows, a file read while N renames it fails the rename, and the rotation is not tried again soon
+	waitAll(t, "the relay to refuse N's secret", func() bool {
+		time.Sleep(100 * time.Millisecond)
+		st, _ := n.f.loadMaster()
+		return st.SecretRotation == "failed"
+	})
 	m = l.box("cave", m.ip)
 	waitAll(t, "M back on O, N forgotten", func() bool {
 		ms, _ := m.f.loadMember()
