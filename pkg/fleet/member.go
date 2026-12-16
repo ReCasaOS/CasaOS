@@ -485,7 +485,7 @@ func (f *Fleet) Run(ctx context.Context) {
 		default:
 			d = wait
 			wait = min(wait*2, maxWait)
-			if f.Now().Sub(heard) >= silentMaster {
+			if f.Now().Sub(heard) >= time.Duration(silentMaster.Load()) {
 				next = f.nextOf(st)
 			}
 		}

@@ -48,14 +48,21 @@ type labBox struct {
 	key            any
 }
 
-var errCut = errors.New("cut")
+var (
+	errCut   = errors.New("cut")
+	labWaits sync.Once
+)
 
 func newLab(t *testing.T) *lab {
 	t.Helper()
 	shortWaits(t)
-	cw, hr, sm, we := ctlWait, handoverRetry, silentMaster, watchEvery
-	t.Cleanup(func() { ctlWait, handoverRetry, silentMaster, watchEvery = cw, hr, sm, we })
-	ctlWait, handoverRetry, silentMaster, watchEvery = 3*time.Second, 100*time.Millisecond, time.Hour, 200*time.Millisecond
+	// set once for the whole run, never put back: a ctl frame a master sent in a
+	// goroutine of its own may still read them as a test ends
+	labWaits.Do(func() { ctlWait, handoverRetry = 3*time.Second, 100*time.Millisecond })
+	silentMaster.Store(int64(time.Hour))
+	we := watchEvery
+	t.Cleanup(func() { watchEvery = we })
+	watchEvery = 200 * time.Millisecond
 	return &lab{t: t, relay: newFakeRelay(t), ports: map[string]string{}, boxes: map[string]*labBox{}}
 }
 
@@ -714,9 +721,8 @@ func TestABoxFollowsItsNextMasterWhenItsOwnIsSilent(t *testing.T) {
 	if err := saveJSON(m.f.memberPath(), mst); err != nil {
 		t.Fatal(err)
 	}
-	was := silentMaster
-	silentMaster = 300 * time.Millisecond
-	t.Cleanup(func() { silentMaster = was })
+	silentMaster.Store(int64(300 * time.Millisecond))
+	t.Cleanup(func() { silentMaster.Store(int64(15 * time.Minute)) })
 	m = l.box("cave", m.ip)
 	waitAll(t, "M on N", func() bool { st, _ := m.f.loadMember(); return st.MasterURL == "https://"+n.ip && st.Gen == 1 })
 	waitAll(t, "M connected to N", online(n.f, mst.BoxID))

@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -59,7 +60,6 @@ var (
 	nextKeep      = 7 * 24 * time.Hour  // a box keeps the next master it was told of this long
 	postKeep      = 90 * 24 * time.Hour // O keeps its post this long
 	inKeep        = 24 * time.Hour      // N drops a handover that was never committed after this
-	silentMaster  = 15 * time.Minute    // a box tries its next master once its own is silent this long
 	maxHandBoxes  = 1000                // a prepare's list is refused beyond this
 	movedHeader   = "X-Fleet-Moved"     // the post's answer: where the master went
 	handoverSteps = []string{"preparing", "prepared", "committed", "down"}
@@ -168,6 +168,14 @@ type MovedStatus struct {
 	Total   int       `json:"total"`
 	Until   time.Time `json:"until"`
 }
+
+// silentMaster is how long a box waits on a silent master before it tries the
+// next one it was told of; atomic, as a test shortens it while boxes run.
+var silentMaster = func() *atomic.Int64 {
+	var d atomic.Int64
+	d.Store(int64(15 * time.Minute))
+	return &d
+}()
 
 // handoverRun is the change of master this box runs: one at a time.
 type handoverRun struct {
@@ -735,6 +743,20 @@ func (f *Fleet) sendUnpost() {
 	}
 }
 
+// lockRelaySoon takes relayMu if it frees within a few seconds (a minute's tick
+// holds it a moment), false when something long holds it (a Join, a Leave): an
+// order is then refused rather than left waiting past its master's patience.
+func (f *Fleet) lockRelaySoon() bool {
+	for deadline := time.Now().Add(ctlWait / 3); ; time.Sleep(20 * time.Millisecond) {
+		if f.relayMu.TryLock() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+	}
+}
+
 // ctlRefused is a box's refusal of a ctl frame.
 type ctlRefused struct {
 	Status  int
@@ -821,8 +843,8 @@ func (f *Fleet) obey(st MemberState, req frame) (frame, func()) {
 // takePrepare checks a prepare and keeps it in handover-in.json: this box stays
 // a member. It answers where the boxes will find it, as a code would.
 func (f *Fleet) takePrepare(st MemberState, c ctlPrepare) (ctlPrepared, error) {
-	// not while a Join or a Leave changes this box's fleet; never waiting on one either
-	if !f.relayMu.TryLock() {
+	// not while a Join or a Leave changes this box's fleet, and not waiting on one
+	if !f.lockRelaySoon() {
 		return ctlPrepared{}, errHandoverBusy
 	}
 	defer f.relayMu.Unlock()
@@ -932,7 +954,7 @@ func (f *Fleet) takeNext(st MemberState, n NextMaster) error {
 // takeCommit checks a commit against the prepare kept, and records the secret
 // before anything else: from here on, the switch only goes forward.
 func (f *Fleet) takeCommit(st MemberState, c ctlCommit) (handoverIn, error) {
-	if !f.relayMu.TryLock() {
+	if !f.lockRelaySoon() {
 		return handoverIn{}, errHandoverBusy
 	}
 	defer f.relayMu.Unlock()
