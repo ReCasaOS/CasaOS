@@ -384,24 +384,39 @@ func TestAFinishedCommitKeepsTheRenewedSecret(t *testing.T) {
 	nID := boxID(o.f, "grenier")
 	waitAll(t, "N's caps", func() bool { return boxStatus(t, o.f, nID).Caps != nil })
 	var in handoverIn
-	n.f.cut = func(what string) error { // N's handover-in.json as its commit wrote it
-		if got, ok := n.f.loadIn(); ok && got.Step == "committing" {
+	first := n
+	l.setHook(func(box, what string) error { // N's handover-in.json as its commit wrote it; under l.mu
+		if got, ok := first.f.loadIn(); box == "grenier" && ok && got.Step == "committing" {
 			in = got
 		}
 		return nil
-	}
+	})
 	if err := o.f.Handover(nID); err != nil {
 		t.Fatal(err)
 	}
 	if got := waitSettled(t, l); got != "grenier" {
 		t.Fatalf("master is %s", got)
 	}
+	l.mu.Lock()
+	l.hook = nil
+	seen := in
+	l.mu.Unlock()
+	in = seen
 	if in.Hid == "" {
 		t.Fatal("no commit seen")
 	}
+	// N's own renewal first, then the test's, under the lock N renews under
+	waitAll(t, "N's renewal", func() bool {
+		time.Sleep(100 * time.Millisecond) // on Windows, a read while N renames the file fails the rename
+		st, _ := n.f.loadMaster()
+		return st.SecretRotation != "" && st.SecretRotation != "pending"
+	})
+	n.f.relayMu.Lock()
 	rs, _ := n.f.loadRelay()
 	rs.Secret = "renewed-secret-0123456789"
-	if err := n.f.saveRelay(rs); err != nil {
+	err := n.f.saveRelay(rs)
+	n.f.relayMu.Unlock()
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := n.f.finishCommit(in); err != nil {
