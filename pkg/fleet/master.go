@@ -158,6 +158,11 @@ func (f *Fleet) HandleTunnel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	if !absent(f.handoverInPath()) {
+		// the master role is taken, not finished: no box, the old master's check included, is served yet
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return // Upgrade answered
