@@ -15,19 +15,19 @@ A personal cloud for the home, on your own hardware: a dashboard, an app store, 
 
 <p align="center">
     <img alt="The new dashboard: live figures for the processor, memory, storage, network and backups, what needs attention, then the system and the apps" src="https://raw.githubusercontent.com/ReCasaOS/CasaOS-Install/main/docs/screenshots/dashboard-new.jpg" width="860" />
-    <br/><sub><b>The new dashboard</b>, the default: live figures, what needs attention, then the system and the apps, which can be sorted and filtered.</sub>
+    <br/><sub><b>The new dashboard</b>, the default (still labelled Beta on screen): live figures, what needs attention, then the system and the apps, which can be sorted and filtered.</sub>
 </p>
 
 <table>
   <tr>
     <td width="33%"><img alt="The classic dashboard: clock, system status, storage and network on the left, apps in a grid" src="https://raw.githubusercontent.com/ReCasaOS/CasaOS-Install/main/docs/screenshots/dashboard-classic.jpg" /></td>
     <td width="33%"><img alt="Desktop mode: app icons on the left, clock and widgets on the right, a taskbar at the bottom" src="https://raw.githubusercontent.com/ReCasaOS/CasaOS-Install/main/docs/screenshots/dashboard-desktop.jpg" /></td>
-    <td width="33%"><img alt="Desktop mode with Task Manager and Files open side by side" src="https://raw.githubusercontent.com/ReCasaOS/CasaOS-Install/main/docs/screenshots/dashboard-desktop-windows.jpg" /></td>
+    <td width="33%"><img alt="Desktop mode with Task Manager and Virtual Machines open side by side" src="https://raw.githubusercontent.com/ReCasaOS/CasaOS-Install/main/docs/screenshots/dashboard-desktop-windows.jpg" /></td>
   </tr>
   <tr>
     <td><sub><b>The classic dashboard</b>, one click away for those who prefer it.</sub></td>
     <td><sub><b>Desktop mode</b>: icons, widgets, a taskbar and a Start menu.</sub></td>
-    <td><sub><b>Desktop mode with windows</b>: Task Manager and Files, snapped side by side.</sub></td>
+    <td><sub><b>Desktop mode with windows</b>: Task Manager and Virtual Machines, snapped side by side.</sub></td>
   </tr>
 </table>
 
@@ -79,7 +79,7 @@ sudo casaos-uninstall
 - **Optional modules.** Installed, updated and removed from the *Modules* page or with `casaos module`; a box that does not ask for one downloads none of it. Three are offered: `virt` (virtual machines), `vuln-scan` (a nightly scan of the apps' images for known vulnerabilities, with a badge only where an update of the app fixes a critical one, from [ReCasaOS-VulnScan](https://github.com/ReCasaOS/ReCasaOS-VulnScan)) and `mcp` (an AI assistant you choose reads and manages the box with a token you create, from [ReCasaOS-MCP](https://github.com/ReCasaOS/ReCasaOS-MCP)).
 - **System.** The update button and the *System packages* update follow this distribution, and Docker is left out of the latter until you confirm. The dashboard says until when your Debian or Ubuntu release is supported, and a guided upgrade moves Debian 11 to 12, Debian 12 to 13, Ubuntu 22.04 to 24.04 and Ubuntu 24.04 to 26.04 (some of these still in beta). The HTTPS port can be changed or turned off without a restart, and every service also answers to its `recasaos…` name.
 - **Security.** Passwords stored with argon2id and two-factor authentication. Nothing on the message bus without signing in, a refresh token that opens no route, and no trust in the loopback address as an identity. HTTPS on 443 out of the box. Moving files can no longer delete them, and a leaked download link no longer gives write access. The dashboard no longer sends a machine fingerprint to a third party, and the installer no longer asks one where you are.
-- **The dashboard.** Vue 3, a dark theme, complete French and Brazilian Portuguese translations, and a grouped settings panel. Three styles to choose from under Settings: the new dashboard (the default since v0.5.318), with what needs attention at the top, apps that can be sorted and filtered, and its own navigation on a phone; the classic dashboard; and Desktop mode, with a taskbar, a Start menu and apps in windows. Files, Terminal, Virtual Machines, Statistics, Logs, Fleet and the App Store open on a tab of their own when asked, and the footer can show the headlines of your own RSS feeds.
+- **The dashboard.** Vue 3, a dark theme, complete French and Brazilian Portuguese translations, and a grouped settings panel. Three styles to choose from under Settings: the new dashboard (the default since v0.5.318, still labelled Beta), with what needs attention at the top, apps that can be sorted and filtered, and its own navigation on a phone; the classic dashboard; and Desktop mode, with a taskbar, a Start menu and apps in windows. Files, Terminal, Virtual Machines, Statistics, Logs, Fleet and the App Store open on a tab of their own when asked, and the footer can show the headlines of your own RSS feeds.
 
 The long form is in the [installer's README](https://github.com/ReCasaOS/CasaOS-Install#what-recasaos-adds-to-casaos), and every change, release by release, in its [changelog](https://github.com/ReCasaOS/CasaOS-Install/blob/main/CHANGELOG.md).
 
