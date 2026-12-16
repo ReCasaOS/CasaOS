@@ -52,6 +52,8 @@ var (
 	ErrNodeUnknown = errors.New("the relay does not know this box's node")
 	// ErrBoxKeyLinked: 409 on SetBoxKey.
 	ErrBoxKeyLinked = errors.New("a different key is already linked to this box at the relay")
+	// ErrRelayNoRotation: 400, 404 or 405 on RotateSecret: a relay older than the route.
+	ErrRelayNoRotation = errors.New("this relay cannot give a fleet a new secret yet: its operator must update it")
 )
 
 // RelayBusyError is the ErrRelayBusy a client gets, with how long the relay asked to wait
@@ -313,6 +315,37 @@ func (c *RelayClient) DeleteFleet(ctx context.Context, relay, fleetID, secret st
 		return nil
 	}
 	return r.statusError()
+}
+
+// RotateSecret gives the fleet a new secret: POST /v1/fleets/{id}/secret with the current one,
+// answered 200 {"secret": "<new>"}; the current one is worth nothing after. Errors: ErrRelayNoRotation
+// (a relay without the route answers an unknown path 400, or 404/405), ErrRelayAuth, ErrRelayBusy,
+// ErrRelayUnreachable.
+//
+// shortcut: the relay makes the new secret, so a reply lost after the relay switched leaves this box
+// with a secret worth nothing; a client-proposed secret would let a retry finish it.
+func (c *RelayClient) RotateSecret(ctx context.Context, relay, fleetID, secret string) (string, error) {
+	if fleetID == "" || secret == "" {
+		return "", errNoFleet
+	}
+	r, err := c.do(ctx, http.MethodPost, relay, fleetPath(fleetID)+"/secret", bearer(secret), nil)
+	if err != nil {
+		return "", err
+	}
+	switch r.status {
+	case http.StatusOK, http.StatusCreated:
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed:
+		return "", ErrRelayNoRotation
+	default:
+		return "", r.statusError()
+	}
+	var v struct {
+		Secret string `json:"secret"`
+	}
+	if json.Unmarshal(r.body, &v) != nil || !validSecret(v.Secret) {
+		return "", errors.New("the relay's answer to a new secret is not valid")
+	}
+	return v.Secret, nil
 }
 
 // DeviceCode is a one-time code a phone or PC types to join the fleet's network.

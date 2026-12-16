@@ -1,15 +1,179 @@
 package fleet
 
 import (
+	"context"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
 )
 
-// A change of master (handover) keeps its state in handover.json on the master
-// that gives the role and in handover-in.json on the box that takes it.
+// A change of master (handover) moves the master role from this box, O, to
+// another box of the fleet, N, already on the relay's private network. Nothing
+// is asked of the relay and nothing changes on the network: the list of boxes
+// (key hashes only) and the fleet's relay file move to N, and each box keeps its
+// key and only changes the address and the certificate it follows.
+//
+// Orders travel as ctl frames, from a master to one of its boxes, in the tunnel
+// that box dialed to the certificate it pins: never a route, never from a box.
+//
+//   - prepare -> N: the list, the relay and the fleet, the next gen. N keeps them
+//     in handover-in.json and answers its address and certificate.
+//   - next -> every other box online: N's address, certificate and gen, kept in
+//     member.json (Next), nothing else.
+//   - commit -> N, with the fleet's secret: N writes relay.json, master.json, then
+//     its own member.json, and becomes the master. From the moment O sends it, O
+//     only goes forward: it checks that N took the role by dialing N with its own
+//     box's key (101: done; 401: not yet, commit is sent again).
+//   - O steps down: a post (moved.json) first, relay.json removed, member.json
+//     names N, master.json removed. O never deletes the fleet at the relay.
+//   - abort -> N: before commit only.
+//
+// A box moves to N only once N took its key in a tunnel (follow): when O answers
+// 409 with X-Fleet-Moved (the post), when O refuses its key with a Next known,
+// or when O has been silent for silentMaster with a Next known.
+//
+// Each write is one file, written atomically, and a crash after any of them
+// leaves every box on a master that works: before commit, O; after, N or O (both
+// accept the keys until O steps down); after O stepped down, N, the boxes that
+// were away sent on by the post.
+
+// The handover's waits, replaced by tests.
+var (
+	ctlWait       = 30 * time.Second    // how long a master waits for a box's answer to a ctl frame
+	handoverRetry = time.Minute         // O: between two checks that N took the role
+	nextKeep      = 7 * 24 * time.Hour  // a box keeps the next master it was told of this long
+	postKeep      = 90 * 24 * time.Hour // O keeps its post this long
+	inKeep        = 24 * time.Hour      // N drops a handover that was never committed after this
+	silentMaster  = 15 * time.Minute    // a box tries its next master once its own is silent this long
+	maxHandBoxes  = 1000                // a prepare's list is refused beyond this
+	movedHeader   = "X-Fleet-Moved"     // the post's answer: where the master went
+	handoverSteps = []string{"preparing", "prepared", "committed", "down"}
+)
+
+var (
+	errHandoverNoRelay = errors.New("the master does not run over a relay: a change of master needs one")
+	errHandoverSelf    = errors.New("this box is the master already")
+	errHandoverOffline = errors.New("the box is offline: it must be online to take the role")
+	errHandoverOld     = errors.New("the box's ReCasaOS is too old to take the role: update it first")
+	errNotYet          = errors.New("the new master has not taken the role yet")
+)
+
+// handoverOut is handover.json, on O.
+type handoverOut struct {
+	Hid        string            `json:"hid"`
+	Gen        int               `json:"gen"`
+	To         string            `json:"to"`
+	ToName     string            `json:"to_name"`
+	Step       string            `json:"step"` // preparing | prepared | committed | down
+	SelfID     string            `json:"self_id"`
+	SelfKey    string            `json:"self_key"`
+	SelfName   string            `json:"self_name"`
+	SelfNode   string            `json:"self_node"`
+	URL        string            `json:"url,omitempty"`
+	CertSHA256 string            `json:"cert_sha256,omitempty"`
+	Relay      string            `json:"relay"`
+	FleetID    string            `json:"fleet_id"`
+	Keys       map[string]string `json:"keys"` // the boxes that follow N, by id: their key hash, for the post
+	Started    time.Time         `json:"started"`
+}
+
+// handoverIn is handover-in.json, on N. The secret is there only from commit on.
+type handoverIn struct {
+	Hid        string    `json:"hid"`
+	Gen        int       `json:"gen"`
+	From       string    `json:"from"`
+	FromName   string    `json:"from_name"`
+	Boxes      []Box     `json:"boxes"`
+	Relay      string    `json:"relay"`
+	FleetID    string    `json:"fleet_id"`
+	Secret     string    `json:"secret,omitempty"`
+	SelfKey    string    `json:"self_key"`
+	URL        string    `json:"url"`
+	CertSHA256 string    `json:"cert_sha256"`
+	NetAddr    string    `json:"net_addr"`
+	Step       string    `json:"step"` // prepared | committing
+	At         time.Time `json:"at"`
+}
+
+// post is moved.json, on O once it stepped down: where the master went, for the
+// boxes that were away.
+type post struct {
+	NextMaster
+	Keys  map[string]string `json:"keys"`
+	Total int               `json:"total"`
+}
+
+// The bodies of the ctl frames.
+type (
+	ctlPrepare struct {
+		Hid      string `json:"hid"`
+		Gen      int    `json:"gen"`
+		From     string `json:"from"`
+		FromName string `json:"from_name"`
+		Relay    string `json:"relay"`
+		FleetID  string `json:"fleet_id"`
+		Boxes    []Box  `json:"boxes"`
+	}
+	ctlPrepared struct {
+		URL        string `json:"url"`
+		CertSHA256 string `json:"cert_sha256"`
+	}
+	ctlCommit struct {
+		Hid    string `json:"hid"`
+		Gen    int    `json:"gen"`
+		Secret string `json:"secret"`
+	}
+	ctlAbort struct {
+		Hid string `json:"hid"`
+	}
+	ctlUnpost struct {
+		Keep []string `json:"keep"`
+	}
+)
+
+// HandoverStatus is O's change of master, in GET /v1/fleet.
+type HandoverStatus struct {
+	To      string    `json:"to"`
+	ToName  string    `json:"to_name"`
+	Step    string    `json:"step"`
+	URL     string    `json:"url,omitempty"`
+	Error   string    `json:"error,omitempty"`
+	Started time.Time `json:"started"`
+}
+
+// MovedStatus is O after it stepped down: where the master went, and how many
+// boxes the post still waits for.
+type MovedStatus struct {
+	To      string    `json:"to"`
+	URL     string    `json:"url"`
+	Waiting int       `json:"waiting"`
+	Total   int       `json:"total"`
+	Until   time.Time `json:"until"`
+}
+
+// handoverRun is the change of master this box runs: one at a time.
+type handoverRun struct {
+	mu      sync.Mutex
+	running bool
+	err     string // why the last one stopped, for the status
+	ctx     context.Context
+}
+
 func (f *Fleet) handoverPath() string   { return filepath.Join(f.Root, StateDir, "handover.json") }
 func (f *Fleet) handoverInPath() string { return filepath.Join(f.Root, StateDir, "handover-in.json") }
+func (f *Fleet) postPath() string       { return filepath.Join(f.Root, StateDir, "moved.json") }
 
 // ErrHandoverPending: a change of master is under way on this box, and what was
 // asked would end the fleet at its relay, or change what is being handed over.
@@ -24,4 +188,968 @@ func (f *Fleet) handoverPending() bool {
 		}
 	}
 	return false
+}
+
+// cutHere asks the test's cut before a handover write.
+func (f *Fleet) cutHere(what string) error {
+	if f.cut != nil {
+		return f.cut(what)
+	}
+	return nil
+}
+
+// hsave and hremove are the handover's writes, each behind cutHere.
+func (f *Fleet) hsave(path string, v any) error {
+	if err := f.cutHere(filepath.Base(path)); err != nil {
+		return err
+	}
+	return saveJSON(path, v)
+}
+
+func (f *Fleet) hremove(path string) error {
+	if err := f.cutHere("rm " + filepath.Base(path)); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func (f *Fleet) loadOut() (handoverOut, bool) {
+	var h handoverOut
+	if !f.loadJSON(f.handoverPath(), &h) || !slices.Contains(handoverSteps, h.Step) || ValidMasterURL(h.Relay) != nil {
+		return handoverOut{}, false
+	}
+	return h, true
+}
+
+func (f *Fleet) loadIn() (handoverIn, bool) {
+	var h handoverIn
+	if !f.loadJSON(f.handoverInPath(), &h) || h.Hid == "" {
+		return handoverIn{}, false
+	}
+	return h, true
+}
+
+// loadPost reads moved.json; an expired one is removed.
+func (f *Fleet) loadPost() (post, bool) {
+	var p post
+	if !f.loadJSON(f.postPath(), &p) || ValidMasterURL(p.URL) != nil {
+		return post{}, false
+	}
+	if !p.Until.IsZero() && !f.Now().Before(p.Until) {
+		f.hremove(f.postPath())
+		return post{}, false
+	}
+	return p, true
+}
+
+// ---------------------------------------------------------------- O, the master that gives the role
+
+// Handover starts giving the master role to box id: checked here, run in the
+// background (HandoverStatus says how it goes). The box must be online, over the
+// same relay, with a core that knows how.
+func (f *Fleet) Handover(id string) error {
+	f.relayMu.Lock()
+	defer f.relayMu.Unlock()
+	if f.handoverPending() {
+		return ErrHandoverPending
+	}
+	f.mu.Lock()
+	st, on := f.master()
+	online := f.tunnels[id] != nil
+	m, member := f.loadMember()
+	f.mu.Unlock()
+	if !on {
+		return ErrMasterOff
+	}
+	if st.Relay == "" {
+		return errHandoverNoRelay
+	}
+	i := indexOf(st.Boxes, id)
+	switch {
+	case i < 0:
+		return ErrNoBox
+	case st.Boxes[i].Self:
+		return errHandoverSelf
+	case !online:
+		return errHandoverOffline
+	case !slices.Contains(st.Boxes[i].Caps, CapHandover):
+		return errHandoverOld
+	}
+	rs, err := f.relayFor(context.Background(), st)
+	if err != nil {
+		return err
+	}
+	hostname, err := f.Hostname()
+	if err != nil {
+		return err
+	}
+	// This box's own entry in N's list, with the key it will dial N with: its
+	// self-enrolled one when it has it, else a new one made now.
+	selfID, selfKey, selfName := "", "", hostname
+	for _, b := range st.Boxes {
+		if b.Self && member && f.namesSelf(m) && m.BoxID == b.ID {
+			selfID, selfKey, selfName = b.ID, m.Key, b.Name
+		}
+	}
+	if selfID == "" {
+		if selfKey, _, err = NewKey(); err != nil {
+			return err
+		}
+		selfID = newID()
+	}
+	keys := map[string]string{}
+	for _, b := range st.Boxes {
+		if b.ID != id && !b.Self {
+			keys[b.ID] = b.KeyHash
+		}
+	}
+	h := handoverOut{
+		Hid: newID(), Gen: st.Gen + 1, To: id, ToName: st.Boxes[i].Name, Step: "preparing",
+		SelfID: selfID, SelfKey: selfKey, SelfName: selfName, SelfNode: netHostname(hostname),
+		Relay: rs.Relay, FleetID: rs.FleetID, Keys: keys, Started: f.Now(),
+	}
+	if !f.claimHandover() {
+		return ErrHandoverPending
+	}
+	if err := f.hsave(f.handoverPath(), h); err != nil {
+		f.releaseHandover()
+		return err
+	}
+	f.ho.mu.Lock()
+	f.ho.err = ""
+	f.ho.mu.Unlock()
+	go f.runHandover(h)
+	return nil
+}
+
+// claimHandover makes this box's run the only one; false when one runs.
+func (f *Fleet) claimHandover() bool {
+	f.ho.mu.Lock()
+	defer f.ho.mu.Unlock()
+	if f.ho.running {
+		return false
+	}
+	f.ho.running = true
+	return true
+}
+
+func (f *Fleet) releaseHandover() {
+	f.ho.mu.Lock()
+	f.ho.running = false
+	f.ho.mu.Unlock()
+}
+
+// runHandover drives O's side to its end; the caller claimed the run.
+func (f *Fleet) runHandover(h handoverOut) {
+	f.ho.mu.Lock()
+	ctx := f.ho.ctx
+	f.ho.mu.Unlock()
+	defer func() {
+		f.ho.mu.Lock()
+		f.ho.running = false
+		f.ho.mu.Unlock()
+	}()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if h.Step == "preparing" || h.Step == "prepared" {
+		if err := f.prepareAndCommit(&h); err != nil {
+			f.abortHandover(h, err)
+			return
+		}
+	}
+	f.finishHandover(ctx, h)
+}
+
+// handoverFailed keeps why the change of master stopped, for the status.
+func (f *Fleet) handoverFailed(err error) {
+	f.ho.mu.Lock()
+	f.ho.err = err.Error()
+	f.ho.mu.Unlock()
+}
+
+// prepareAndCommit runs the steps that can still be undone, then sends commit.
+func (f *Fleet) prepareAndCommit(h *handoverOut) error {
+	f.mu.Lock()
+	st, on := f.master()
+	f.mu.Unlock()
+	if !on || indexOf(st.Boxes, h.To) < 0 {
+		return ErrNoBox
+	}
+	list := make([]Box, 0, len(st.Boxes)+1)
+	for _, b := range st.Boxes {
+		if b.Self {
+			continue // this box's entry is the one below
+		}
+		b.Self = b.ID == h.To
+		list = append(list, b)
+	}
+	list = append(list, Box{ID: h.SelfID, Name: h.SelfName, KeyHash: KeyHash(h.SelfKey), CreatedAt: f.Now(), LastSeen: f.Now(), NodeName: h.SelfNode, Caps: []string{CapHandover}, Hostname: h.SelfName})
+	rs, ok := f.loadRelay()
+	if !ok {
+		return errRelayLost
+	}
+	res, err := f.control(h.To, "prepare", ctlPrepare{Hid: h.Hid, Gen: h.Gen, From: h.SelfID, FromName: h.SelfName, Relay: rs.Relay, FleetID: rs.FleetID, Boxes: list})
+	if err != nil {
+		return fmt.Errorf("%s could not get ready: %w", h.ToName, err)
+	}
+	var ready ctlPrepared
+	if json.Unmarshal(res, &ready) != nil || ValidMasterURL(ready.URL) != nil || loopbackHost(hostOf(ready.URL)) || !isHex(ready.CertSHA256, 32) {
+		return fmt.Errorf("%s gave no address and certificate the boxes could follow", h.ToName)
+	}
+	h.Step, h.URL, h.CertSHA256 = "prepared", ready.URL, ready.CertSHA256
+	if err := f.hsave(f.handoverPath(), *h); err != nil {
+		return err
+	}
+	f.tellNext(*h, st)
+	// from the moment commit leaves, only forward: written before it does
+	h.Step = "committed"
+	if err := f.hsave(f.handoverPath(), *h); err != nil {
+		return err
+	}
+	f.note(JournalEntry{Kind: KindHandoverOut, Box: h.To, Name: h.ToName})
+	f.sendCommit(*h)
+	return nil
+}
+
+// tellNext tells every other box online that knows how where the master goes.
+func (f *Fleet) tellNext(h handoverOut, st MasterState) {
+	next := NextMaster{URL: h.URL, CertSHA256: h.CertSHA256, Gen: h.Gen, Name: h.ToName}
+	var wg sync.WaitGroup
+	for _, b := range st.Boxes {
+		if b.Self || b.ID == h.To || !slices.Contains(b.Caps, CapHandover) {
+			continue
+		}
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			if _, err := f.control(id, "next", next); err != nil && !errors.Is(err, ErrOffline) {
+				f.Log("fleet: a box was not told of the new master; the post will send it on", err)
+			}
+		}(b.ID)
+	}
+	wg.Wait()
+}
+
+// sendCommit hands N the secret; what N answers does not matter: finishHandover checks.
+func (f *Fleet) sendCommit(h handoverOut) {
+	rs, ok := f.loadRelay()
+	if !ok {
+		return // stepped down already, or the file was lost: N is checked all the same
+	}
+	if _, err := f.control(h.To, "commit", ctlCommit{Hid: h.Hid, Gen: h.Gen, Secret: rs.Secret}); err != nil {
+		f.Log("fleet: the new master did not confirm the switch yet; this box checks again", err)
+	}
+}
+
+// abortHandover ends a change of master before commit: N is told, the file goes.
+func (f *Fleet) abortHandover(h handoverOut, cause error) {
+	f.control(h.To, "abort", ctlAbort{Hid: h.Hid}) //nolint:errcheck // N drops its file after inKeep anyway
+	if err := f.hremove(f.handoverPath()); err != nil {
+		f.Log("fleet: cannot remove handover.json", err)
+	}
+	f.handoverFailed(fmt.Errorf("nothing changed: %w", cause))
+}
+
+// finishHandover waits for N to have the role, then steps down: forward only.
+func (f *Fleet) finishHandover(ctx context.Context, h handoverOut) {
+	for {
+		if h.Step == "committed" {
+			switch err := f.probeNext(ctx, h); {
+			case err == nil:
+				h.Step = "down"
+				if serr := f.hsave(f.handoverPath(), h); serr != nil {
+					f.handoverFailed(serr)
+					return
+				}
+			case errors.Is(err, errNotYet):
+				f.handoverFailed(fmt.Errorf("%s has not confirmed yet: this box stays the master and tries again", h.ToName))
+				f.sendCommit(h)
+			default:
+				f.handoverFailed(fmt.Errorf("%s has not confirmed yet: this box stays the master and tries again: %w", h.ToName, err))
+			}
+		}
+		if h.Step == "down" {
+			if err := f.stepDown(h); err != nil {
+				f.handoverFailed(err)
+			} else {
+				f.ho.mu.Lock()
+				f.ho.err = ""
+				f.ho.mu.Unlock()
+				return
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(handoverRetry):
+		}
+	}
+}
+
+// probeNext dials N as this box's own entry: a tunnel means N is the master and
+// took the list; 401 means it is not yet.
+func (f *Fleet) probeNext(ctx context.Context, h handoverOut) error {
+	conn, resp, err := f.dial(ctx, MemberState{MasterURL: h.URL, BoxID: h.SelfID, Key: h.SelfKey, MasterCertSHA256: h.CertSHA256})
+	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
+			return errNotYet
+		}
+		return err
+	}
+	conn.Close()
+	return nil
+}
+
+// stepDown makes O a member of N; each write is idempotent, so a crash in the
+// middle is finished at the next start.
+func (f *Fleet) stepDown(h handoverOut) error {
+	f.relayMu.Lock()
+	defer f.relayMu.Unlock()
+	if _, ok := f.loadPost(); !ok && len(h.Keys) > 0 {
+		p := post{NextMaster: NextMaster{URL: h.URL, CertSHA256: h.CertSHA256, Gen: h.Gen, Name: h.ToName, Until: f.Now().Add(postKeep)}, Keys: h.Keys, Total: len(h.Keys)}
+		if err := f.hsave(f.postPath(), p); err != nil {
+			return err
+		}
+	}
+	// the secret first: relay.json alone would read as remote access of a box alone
+	if err := f.cutHere("rm relay.json"); err != nil {
+		return err
+	}
+	if err := f.clearRelay(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	m, _ := f.loadMember()
+	f.mu.Unlock()
+	movedAt := f.Now()
+	if m.MasterURL == h.URL && !m.MovedAt.IsZero() {
+		movedAt = m.MovedAt
+	}
+	if err := f.hsave(f.memberPath(), MemberState{MasterURL: h.URL, BoxID: h.SelfID, Key: h.SelfKey, MasterCertSHA256: h.CertSHA256, Relay: h.Relay, FleetID: h.FleetID, Gen: h.Gen, MasterName: h.ToName, MovedAt: movedAt}); err != nil {
+		return err
+	}
+	if err := f.cutHere("rm master.json"); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	st, _ := f.loadMaster()
+	err := os.Remove(f.masterPath())
+	if errors.Is(err, fs.ErrNotExist) {
+		err = nil
+	}
+	tunnels := f.tunnels
+	f.tunnels = map[string]*tunnel{}
+	f.offline = map[string]bool{}
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	for _, t := range tunnels {
+		t.close()
+	}
+	for _, b := range st.Boxes {
+		f.forgetBackups(b.ID)
+	}
+	f.purgeQueue("")
+	if err := f.hremove(f.handoverPath()); err != nil {
+		return err
+	}
+	f.m.drop()
+	f.pokeMember()
+	return nil
+}
+
+// ---------------------------------------------------------------- the master's side of ctl frames
+
+// control sends one ctl frame down box id's tunnel and waits for its answer: the
+// body of a 200, else an error with what the box said.
+func (f *Fleet) control(boxID, op string, body any) ([]byte, error) {
+	data, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	t := f.tunnels[boxID]
+	f.mu.Unlock()
+	if t == nil {
+		return nil, ErrOffline
+	}
+	id, ch, err := t.register()
+	if err != nil {
+		return nil, err
+	}
+	defer t.unregister(id)
+	if err := t.write(frame{T: "ctl", ID: id, Op: op, Body: data}); err != nil {
+		t.close()
+		return nil, ErrOffline
+	}
+	select {
+	case res := <-ch:
+		if res.Status != http.StatusOK {
+			var msg struct {
+				Message string `json:"message"`
+			}
+			json.Unmarshal(res.Body, &msg) //nolint:errcheck // an empty message says the status alone
+			return nil, fmt.Errorf("refused (%d): %s", res.Status, cut(msg.Message))
+		}
+		return res.Body, nil
+	case <-t.done:
+		return nil, ErrOffline
+	case <-time.After(ctlWait):
+		return nil, ErrTimeout
+	}
+}
+
+// movedFor is the post's answer to a tunnel dial the master role no longer
+// serves: the header value when the dial carries the key of a box that has not
+// followed yet; "" otherwise, and the dial gets the 401 any unknown key gets.
+func (f *Fleet) movedFor(header string) string {
+	rest, ok := strings.CutPrefix(header, "Fleet ")
+	if !ok {
+		return ""
+	}
+	id, key, ok := strings.Cut(rest, ":")
+	if !ok || id == "" || key == "" {
+		return ""
+	}
+	p, ok := f.loadPost()
+	if !ok {
+		return ""
+	}
+	want, ok := p.Keys[id]
+	if !ok || subtle.ConstantTimeCompare([]byte(KeyHash(key)), []byte(want)) != 1 {
+		return ""
+	}
+	next := p.NextMaster
+	next.Until = time.Time{}
+	data, _ := json.Marshal(next)
+	return base64.RawURLEncoding.EncodeToString(data)
+}
+
+// followed runs on N when a box attaches: a box seen since the handover leaves
+// the pending list, and O is told who it still has to send on. The caller
+// holds f.mu and saves st after.
+func (f *Fleet) followed(st *MasterState, boxID string) (unpost bool) {
+	if st.PostTo == "" {
+		return false
+	}
+	if i := slices.Index(st.Pending, boxID); i >= 0 {
+		st.Pending = slices.Delete(st.Pending, i, i+1)
+		return true
+	}
+	return boxID == st.PostTo
+}
+
+// sendUnpost tells O which boxes its post still waits for; an empty list ends
+// it, and N then stops telling.
+func (f *Fleet) sendUnpost() {
+	f.mu.Lock()
+	st, on := f.master()
+	f.mu.Unlock()
+	if !on || st.PostTo == "" {
+		return
+	}
+	keep := []string{}
+	for _, id := range st.Pending {
+		if id != st.PostTo && indexOf(st.Boxes, id) >= 0 {
+			keep = append(keep, id)
+		}
+	}
+	if _, err := f.control(st.PostTo, "unpost", ctlUnpost{Keep: keep}); err != nil || len(keep) > 0 {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if st, on := f.master(); on {
+		st.PostTo = ""
+		if err := f.saveMaster(st); err != nil {
+			f.Log("fleet: cannot record that the post ended", err)
+		}
+	}
+}
+
+// ---------------------------------------------------------------- a box's side of ctl frames
+
+// obey runs one ctl frame of the master this box dialed (st): the answer, and
+// what to do once it is sent. Only over a relay, never on a master's own
+// self-enrolled tunnel.
+func (f *Fleet) obey(st MemberState, req frame) (frame, func()) {
+	refuse := func(status int, msg string) (frame, func()) { return problem(status, msg), nil }
+	if st.Relay == "" || f.namesSelf(st) {
+		return refuse(http.StatusForbidden, "this box follows no master over a relay")
+	}
+	okBody := func(v any) (frame, func()) {
+		data, _ := json.Marshal(v)
+		return frame{Status: http.StatusOK, Headers: map[string]string{"Content-Type": "application/json"}, Body: data}, nil
+	}
+	switch req.Op {
+	case "prepare":
+		var c ctlPrepare
+		if json.Unmarshal(req.Body, &c) != nil {
+			return refuse(http.StatusBadRequest, "malformed")
+		}
+		ready, err := f.takePrepare(st, c)
+		if err != nil {
+			return refuse(http.StatusConflict, err.Error())
+		}
+		return okBody(ready)
+	case "next":
+		var n NextMaster
+		if json.Unmarshal(req.Body, &n) != nil {
+			return refuse(http.StatusBadRequest, "malformed")
+		}
+		if err := f.takeNext(st, n); err != nil {
+			return refuse(http.StatusConflict, err.Error())
+		}
+		return okBody(struct{}{})
+	case "commit":
+		var c ctlCommit
+		if json.Unmarshal(req.Body, &c) != nil {
+			return refuse(http.StatusBadRequest, "malformed")
+		}
+		in, err := f.takeCommit(st, c)
+		if err != nil {
+			return refuse(http.StatusConflict, err.Error())
+		}
+		res, _ := okBody(struct{}{})
+		return res, func() {
+			if err := f.finishCommit(in); err != nil {
+				f.Log("fleet: taking the master role stopped; it goes on at the next start", err)
+			}
+		}
+	case "abort":
+		var c ctlAbort
+		if json.Unmarshal(req.Body, &c) != nil {
+			return refuse(http.StatusBadRequest, "malformed")
+		}
+		f.takeAbort(st, c)
+		return okBody(struct{}{})
+	case "unpost":
+		var c ctlUnpost
+		if json.Unmarshal(req.Body, &c) != nil || len(c.Keep) > maxHandBoxes {
+			return refuse(http.StatusBadRequest, "malformed")
+		}
+		f.takeUnpost(st, c)
+		return okBody(struct{}{})
+	}
+	return refuse(http.StatusBadRequest, "unknown order")
+}
+
+// takePrepare checks a prepare and keeps it in handover-in.json: this box stays
+// a member. It answers where the boxes will find it, as a code would.
+func (f *Fleet) takePrepare(st MemberState, c ctlPrepare) (ctlPrepared, error) {
+	if c.Hid == "" || len(c.Hid) > 64 || c.Gen <= st.Gen || !sameURL(c.Relay, st.Relay) || st.FleetID == "" || c.FleetID != st.FleetID {
+		return ctlPrepared{}, errors.New("this order is not for the fleet this box is in")
+	}
+	if err := validHandBoxes(c.Boxes, st); err != nil {
+		return ctlPrepared{}, err
+	}
+	if !validBoxID(c.From) || indexOf(c.Boxes, c.From) < 0 {
+		return ctlPrepared{}, errors.New("the master is not in its own list")
+	}
+	f.mu.Lock()
+	_, on := f.master()
+	in, pending := f.loadIn()
+	f.mu.Unlock()
+	if on {
+		return ctlPrepared{}, errIsMaster
+	}
+	if pending && in.Step == "committing" {
+		return ctlPrepared{}, ErrHandoverPending
+	}
+	n, err := f.PrivateNet()
+	if err != nil {
+		return ctlPrepared{}, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
+	ns, err := n.State(ctx)
+	cancel()
+	if err != nil || !ns.Connected || ns.Addr == "" || !sameURL(ns.LoginServer, st.Relay) {
+		return ctlPrepared{}, errors.New("this box is not on the relay's private network now")
+	}
+	info, err := f.Gateway()
+	if err != nil {
+		return ctlPrepared{}, err
+	}
+	port, err := httpsPort(info)
+	if err != nil {
+		return ctlPrepared{}, err
+	}
+	fp, err := CertFingerprint(info.CertFile)
+	if err != nil || fp == "" {
+		return ctlPrepared{}, errors.New("this box's gateway has no certificate the boxes could pin")
+	}
+	ready := ctlPrepared{URL: relayAddress(ns.Addr, port), CertSHA256: fp}
+	from := c.Boxes[indexOf(c.Boxes, c.From)]
+	in = handoverIn{Hid: c.Hid, Gen: c.Gen, From: c.From, FromName: cut(from.Name), Boxes: c.Boxes, Relay: st.Relay, FleetID: st.FleetID, SelfKey: st.Key,
+		URL: ready.URL, CertSHA256: ready.CertSHA256, NetAddr: ns.Addr, Step: "prepared", At: f.Now()}
+	if err := f.hsave(f.handoverInPath(), in); err != nil {
+		return ctlPrepared{}, err
+	}
+	return ready, nil
+}
+
+// validHandBoxes checks the list a prepare carries: well formed, and naming this
+// box, with its own key, as the one that takes the role.
+func validHandBoxes(boxes []Box, st MemberState) error {
+	if len(boxes) == 0 || len(boxes) > maxHandBoxes {
+		return errors.New("the list of boxes is empty or too long")
+	}
+	seen := map[string]bool{}
+	selves := 0
+	for i := range boxes {
+		b := &boxes[i]
+		if !validBoxID(b.ID) || seen[b.ID] || !isHex(b.KeyHash, 32) || validLink(b.URL) != nil ||
+			(b.NodeName != "" && netHostname(b.NodeName) != b.NodeName) {
+			return errors.New("the list of boxes is malformed")
+		}
+		seen[b.ID] = true
+		b.Name, b.Hostname, b.Version = cut(b.Name), cut(b.Hostname), cut(b.Version)
+		b.WebScheme, b.WebPort = validWeb(b.WebScheme, b.WebPort)
+		b.Caps = knownCaps(b.Caps)
+		if b.Self {
+			selves++
+			if b.ID != st.BoxID || subtle.ConstantTimeCompare([]byte(b.KeyHash), []byte(KeyHash(st.Key))) != 1 {
+				return errors.New("the list does not name this box as the new master")
+			}
+		}
+	}
+	if selves != 1 {
+		return errors.New("the list does not name one new master")
+	}
+	return nil
+}
+
+// takeNext keeps the master this box will follow once it took its key. Not a
+// restart of the tunnel: only Next changes.
+func (f *Fleet) takeNext(st MemberState, n NextMaster) error {
+	if n.Gen <= st.Gen || ValidMasterURL(n.URL) != nil || loopbackHost(hostOf(n.URL)) || !isHex(n.CertSHA256, 32) {
+		return errors.New("this is not a master this box could follow")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cur, ok := f.loadMember()
+	if !ok || !cur.sameMaster(st) {
+		return errors.New("this box follows another master now")
+	}
+	n.Name, n.Until = cut(n.Name), f.Now().Add(nextKeep)
+	cur.Next = &n
+	return f.hsave(f.memberPath(), cur)
+}
+
+// takeCommit checks a commit against the prepare kept, and records the secret
+// before anything else: from here on, the switch only goes forward.
+func (f *Fleet) takeCommit(st MemberState, c ctlCommit) (handoverIn, error) {
+	f.mu.Lock()
+	ms, on := f.master()
+	in, pending := f.loadIn()
+	f.mu.Unlock()
+	if on && !pending && ms.Gen >= c.Gen {
+		return handoverIn{}, nil // done already: the commit came again
+	}
+	if !pending || in.Hid != c.Hid || in.Gen != c.Gen || in.Relay != st.Relay {
+		return handoverIn{}, errors.New("no change of master is prepared for this order")
+	}
+	if !validSecret(c.Secret) {
+		return handoverIn{}, errors.New("the fleet's secret is malformed")
+	}
+	if in.Step != "committing" {
+		in.Step, in.Secret = "committing", c.Secret
+		if err := f.hsave(f.handoverInPath(), in); err != nil {
+			return handoverIn{}, err
+		}
+	}
+	return in, nil
+}
+
+// validSecret: a secret as the relay makes it, bounded, printable.
+func validSecret(s string) bool {
+	return len(s) >= 16 && len(s) <= 512 && strings.IndexFunc(s, func(r rune) bool { return r <= ' ' || r > '~' || unicode.IsControl(r) }) < 0
+}
+
+// finishCommit makes this box the master, from handover-in.json: relay.json,
+// master.json, then its own member.json; each idempotent, so a crash is finished
+// at the next start. An empty in (the commit came again) does nothing.
+func (f *Fleet) finishCommit(in handoverIn) error {
+	if in.Hid == "" {
+		return nil
+	}
+	f.relayMu.Lock()
+	defer f.relayMu.Unlock()
+	if err := f.hsave(f.relayPath(), RelayState{Relay: in.Relay, FleetID: in.FleetID, Secret: in.Secret}); err != nil {
+		return err
+	}
+	self := in.Boxes[slices.IndexFunc(in.Boxes, func(b Box) bool { return b.Self })]
+	pending := []string{}
+	for _, b := range in.Boxes {
+		if !b.Self {
+			pending = append(pending, b.ID)
+		}
+	}
+	f.mu.Lock()
+	cur, on := f.master()
+	f.mu.Unlock()
+	st := MasterState{Enabled: true, Address: in.URL, Boxes: in.Boxes, Relay: in.Relay, FleetID: in.FleetID, NetAddr: in.NetAddr, Gen: in.Gen,
+		Received: &Received{From: in.FromName, At: in.At}, Pending: pending, PostTo: in.From}
+	if on && cur.Gen == in.Gen { // written already, before a crash: what changed since stays
+		st = cur
+	}
+	if err := f.hsave(f.masterPath(), st); err != nil {
+		return err
+	}
+	code, err := f.code(st, self, in.SelfKey, "")
+	if err != nil {
+		return err
+	}
+	if err := f.hsave(f.memberPath(), MemberState{MasterURL: code.MasterURL, BoxID: self.ID, Key: in.SelfKey, MasterCertSHA256: code.CertSHA256, Gen: in.Gen}); err != nil {
+		return err
+	}
+	if err := f.hremove(f.handoverInPath()); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.started, f.offline = time.Time{}, map[string]bool{} // the boxes come over: the offline alert's grace starts again
+	f.mu.Unlock()
+	f.note(JournalEntry{Kind: KindHandoverIn, Name: in.FromName})
+	f.m.drop()
+	f.pokeMember()
+	go f.rotateSecret()
+	return nil
+}
+
+// takeAbort drops a prepared change of master; with no hid, it only forgets the
+// next master this box was told of (a master clearing a pointer gone stale).
+func (f *Fleet) takeAbort(st MemberState, c ctlAbort) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if in, ok := f.loadIn(); ok && c.Hid != "" && in.Hid == c.Hid && in.Step == "prepared" {
+		if err := f.hremove(f.handoverInPath()); err != nil {
+			f.Log("fleet: cannot remove handover-in.json", err)
+		}
+	}
+	if cur, ok := f.loadMember(); ok && cur.sameMaster(st) && cur.Next != nil {
+		cur.Next = nil
+		if err := f.hsave(f.memberPath(), cur); err != nil {
+			f.Log("fleet: cannot forget the next master", err)
+		}
+	}
+}
+
+// takeUnpost keeps on the post only the boxes the new master (the one this box
+// follows) still waits for; none left, the post goes.
+func (f *Fleet) takeUnpost(st MemberState, c ctlUnpost) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.loadPost()
+	if !ok || p.URL != st.MasterURL || p.Gen != st.Gen {
+		return
+	}
+	kept := map[string]string{}
+	for _, id := range c.Keep {
+		if h, ok := p.Keys[id]; ok {
+			kept[id] = h
+		}
+	}
+	var err error
+	if len(kept) == 0 {
+		err = f.hremove(f.postPath())
+	} else {
+		p.Keys = kept
+		err = f.hsave(f.postPath(), p)
+	}
+	if err != nil {
+		f.Log("fleet: cannot update the post", err)
+	}
+}
+
+// ---------------------------------------------------------------- a box moving to the next master
+
+// nextOf is the next master of st, when it is one to follow: of a higher gen, not expired.
+func (f *Fleet) nextOf(st MemberState) *NextMaster {
+	if st.Next == nil || st.Next.Gen <= st.Gen || (!st.Next.Until.IsZero() && !f.Now().Before(st.Next.Until)) {
+		return nil
+	}
+	return st.Next
+}
+
+// movedTo reads a post's answer: a master to follow, of a higher gen than st's.
+func movedTo(st MemberState, resp *http.Response) *NextMaster {
+	if resp == nil || resp.StatusCode != http.StatusConflict {
+		return nil
+	}
+	data, err := base64.RawURLEncoding.Strict().DecodeString(resp.Header.Get(movedHeader))
+	if err != nil || len(data) > 4096 {
+		return nil
+	}
+	var n NextMaster
+	if json.Unmarshal(data, &n) != nil || n.Gen <= st.Gen || ValidMasterURL(n.URL) != nil || loopbackHost(hostOf(n.URL)) || !isHex(n.CertSHA256, 32) {
+		return nil
+	}
+	n.Name = cut(n.Name)
+	return &n
+}
+
+// follow moves this box to next once next took its key: a tunnel opened there
+// and a hello said, then member.json names next. Anything else leaves the box on
+// its master. It says whether member.json changed.
+func (f *Fleet) follow(ctx context.Context, st MemberState, next NextMaster) bool {
+	probe := st
+	probe.MasterURL, probe.MasterCertSHA256 = next.URL, next.CertSHA256
+	conn, _, err := f.dial(ctx, probe)
+	if err != nil {
+		f.Log("fleet: the next master did not take this box's key; it stays where it is", err)
+		return false
+	}
+	hostname, _ := f.Hostname()
+	conn.SetWriteDeadline(time.Now().Add(writeWait))
+	err = conn.WriteJSON(frame{T: "hello", Hostname: cut(hostname), Version: cut(f.Version()), Caps: []string{CapHandover}})
+	conn.Close()
+	if err != nil {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cur, ok := f.loadMember()
+	if !ok || !cur.sameMaster(st) {
+		return false
+	}
+	cur.MasterURL, cur.MasterCertSHA256, cur.Gen, cur.MasterName, cur.MovedAt, cur.Next = next.URL, next.CertSHA256, next.Gen, next.Name, f.Now(), nil
+	if err := f.hsave(f.memberPath(), cur); err != nil {
+		f.Log("fleet: cannot record the new master", err)
+		return false
+	}
+	f.note(JournalEntry{Kind: KindHandoverFollowed, Name: next.Name})
+	return true
+}
+
+// ---------------------------------------------------------------- start-up, expiry, secret
+
+// resumeHandover finishes at start-up what a stop cut: O before commit gives up
+// (nothing changed), O after commit goes forward; N finishes a commit; a prepare
+// never committed is dropped after inKeep.
+func (f *Fleet) resumeHandover(ctx context.Context) {
+	f.ho.mu.Lock()
+	f.ho.ctx = ctx
+	f.ho.mu.Unlock()
+	if h, ok := f.loadOut(); ok {
+		if h.Step == "preparing" || h.Step == "prepared" {
+			f.handoverFailed(errors.New("nothing changed: this box restarted before the switch; try again"))
+			f.dropStaleOut()
+		} else if f.claimHandover() {
+			go f.runHandover(h)
+		}
+	}
+	if in, ok := f.loadIn(); ok && in.Step == "committing" {
+		if err := f.finishCommit(in); err != nil {
+			f.Log("fleet: taking the master role stopped; it goes on at the next start", err)
+		}
+	}
+	f.expireIn()
+	f.mu.Lock()
+	st, on := f.master()
+	f.mu.Unlock()
+	if on && st.SecretRotation == "failed" {
+		go f.rotateSecret()
+	}
+}
+
+// dropStaleOut removes the handover.json of a change of master that stopped
+// before commit and that no run drives: nothing changed, and its file must not
+// keep the guards on. Asked at start-up and every minute.
+func (f *Fleet) dropStaleOut() {
+	if !f.claimHandover() {
+		return
+	}
+	defer f.releaseHandover()
+	if h, ok := f.loadOut(); ok && (h.Step == "preparing" || h.Step == "prepared") {
+		if err := f.hremove(f.handoverPath()); err != nil {
+			f.Log("fleet: cannot remove handover.json", err)
+		}
+	}
+}
+
+// expireIn drops a prepare never committed, after inKeep.
+func (f *Fleet) expireIn() {
+	f.mu.Lock()
+	in, ok := f.loadIn()
+	f.mu.Unlock()
+	if ok && in.Step == "prepared" && f.Now().Sub(in.At) >= inKeep {
+		if err := f.hremove(f.handoverInPath()); err != nil {
+			f.Log("fleet: cannot remove handover-in.json", err)
+		}
+	}
+}
+
+// rotateSecret asks the relay for a new fleet secret once this box took the
+// role: the old master, and its backups, then hold a secret worth nothing.
+func (f *Fleet) rotateSecret() {
+	f.relayMu.Lock()
+	defer f.relayMu.Unlock()
+	rs, ok := f.loadRelay()
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
+	secret, err := f.RelayAPI.RotateSecret(ctx, rs.Relay, rs.FleetID, rs.Secret)
+	cancel()
+	state := "done"
+	switch {
+	case errors.Is(err, ErrRelayNoRotation):
+		state = "unsupported"
+	case err != nil:
+		state = "failed"
+		f.Log("fleet: the relay did not give the fleet a new secret; this box tries again at its next start", err)
+	default:
+		rs.Secret = secret
+		if err := f.saveRelay(rs); err != nil {
+			state = "failed"
+			f.Log("fleet: cannot write the fleet's new secret", err)
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if st, on := f.master(); on {
+		st.SecretRotation = state
+		if err := f.saveMaster(st); err != nil {
+			f.Log("fleet: cannot record the secret's rotation", err)
+		}
+	}
+}
+
+// handoverStatus is O's change of master for the status, nil when there is none.
+// The caller holds f.mu.
+func (f *Fleet) handoverStatus() *HandoverStatus {
+	f.ho.mu.Lock()
+	msg := f.ho.err
+	f.ho.mu.Unlock()
+	h, ok := f.loadOut()
+	if !ok {
+		if msg == "" {
+			return nil
+		}
+		return &HandoverStatus{Step: "failed", Error: msg}
+	}
+	return &HandoverStatus{To: h.To, ToName: h.ToName, Step: h.Step, URL: h.URL, Error: msg, Started: h.Started}
+}
+
+// movedStatus is O's post, for a member's status.
+func (f *Fleet) movedStatus() *MovedStatus {
+	p, ok := f.loadPost()
+	if !ok {
+		return nil
+	}
+	return &MovedStatus{To: p.Name, URL: p.URL, Waiting: len(p.Keys), Total: p.Total, Until: p.Until}
+}
+
+// hostOf is the host of an address, "" when it does not parse.
+func hostOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
 }

@@ -42,6 +42,11 @@ type MemberStatus struct {
 	NetConnected bool   `json:"net_connected,omitempty"`
 	NetError     string `json:"net_error,omitempty"`
 	NetState     string `json:"net_state,omitempty"` // NetNeedsLogin when the node key expired
+	// MasterName and MovedAt: after a change of master, the master this box follows now, and since when.
+	MasterName string    `json:"master_name,omitempty"`
+	MovedAt    time.Time `json:"moved_at,omitzero"`
+	// Moved: this box gave the master role away; its post still sends on the boxes that were away.
+	Moved *MovedStatus `json:"moved,omitempty"`
 }
 
 // memberState is what the loop reports, under its own mutex, and what the
@@ -52,6 +57,8 @@ type memberState struct {
 	since   time.Time
 	lastErr string
 	lastTry time.Time
+
+	moved *NextMaster // what the post said, the last session that ended moved
 
 	netMu    sync.Mutex
 	netAt    time.Time
@@ -119,6 +126,9 @@ func (f *Fleet) Join(code string) error {
 	c, err := ParseCode(code)
 	if err != nil {
 		return err
+	}
+	if f.handoverPending() {
+		return ErrHandoverPending
 	}
 	st := MemberState{MasterURL: c.MasterURL, BoxID: c.BoxID, Key: c.Key, MasterCertSHA256: c.CertSHA256, Relay: c.Relay, FleetID: c.Fleet}
 	if c.Relay == "" {
@@ -275,6 +285,9 @@ func (f *Fleet) netDown(n Net, relay string) {
 func (f *Fleet) Leave() error {
 	f.relayMu.Lock()
 	defer f.relayMu.Unlock()
+	if f.handoverPending() { // this box is taking the role, or giving it
+		return ErrHandoverPending
+	}
 	f.mu.Lock()
 	st, member := f.loadMember()
 	f.mu.Unlock()
@@ -408,7 +421,7 @@ func (f *Fleet) MemberStatus() (MemberStatus, bool) {
 	if !ok {
 		return MemberStatus{}, false
 	}
-	out := MemberStatus{MasterURL: st.MasterURL, Relay: st.Relay}
+	out := MemberStatus{MasterURL: st.MasterURL, Relay: st.Relay, MasterName: st.MasterName, MovedAt: st.MovedAt, Moved: f.movedStatus()}
 	if st.Relay != "" {
 		f.m.netMu.Lock() // not f.m.mu: the loop reports under it, and State may be slow
 		out.NetConnected, out.NetError, out.NetState = f.netStatus(st.Relay, "this box is off the relay's private network: join again with a new code from the master. "+leaveCost,
@@ -427,9 +440,12 @@ func (f *Fleet) MemberStatus() (MemberStatus, bool) {
 // Run is the member loop, started once by main: while member.json exists, keep
 // a tunnel to the master and serve what it relays; otherwise wait for a code.
 func (f *Fleet) Run(ctx context.Context) {
+	f.resumeHandover(ctx)
 	go f.watchOffline(ctx)
 	go f.watchBackups(ctx)
 	wait := firstWait
+	heard := f.Now() // when this box last served its master, or started following it
+	var was MemberState
 	for {
 		f.mu.Lock()
 		st, ok := f.loadMember()
@@ -443,18 +459,36 @@ func (f *Fleet) Run(ctx context.Context) {
 			wait = firstWait
 			continue
 		}
+		if !st.sameMaster(was) {
+			was, heard = st, f.Now()
+		}
 		var d time.Duration
+		var next *NextMaster // a master to try, per the rules of follow
 		switch f.session(ctx, st) {
 		case restarted:
 			wait = firstWait
 			continue
 		case refused:
-			d = refusedWait
+			d, next = refusedWait, f.nextOf(st)
+		case moved:
+			f.m.mu.Lock()
+			next, f.m.moved = f.m.moved, nil
+			f.m.mu.Unlock()
+			d = wait
+			wait = min(wait*2, maxWait)
 		case served:
 			wait, d = firstWait, firstWait
+			heard = f.Now()
 		default:
 			d = wait
 			wait = min(wait*2, maxWait)
+			if f.Now().Sub(heard) >= silentMaster {
+				next = f.nextOf(st)
+			}
+		}
+		if next != nil && f.follow(ctx, st, *next) {
+			wait = firstWait
+			continue
 		}
 		if ctx.Err() != nil {
 			return
@@ -480,6 +514,7 @@ const (
 	refused                  // the master said 401: the key is worth nothing now
 	served                   // connected, then the connection went
 	restarted                // member.json changed under it: dial again at once
+	moved                    // the master's post said where the master went (f.m.moved)
 )
 
 // session dials the master, says hello and serves its requests until the
@@ -491,6 +526,13 @@ func (f *Fleet) session(ctx context.Context, st MemberState) outcome {
 		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
 			f.m.failed(refusedByMaster)
 			return refused
+		}
+		if next := movedTo(st, resp); next != nil {
+			f.m.failed("the master moved to " + next.Name)
+			f.m.mu.Lock()
+			f.m.moved = next
+			f.m.mu.Unlock()
+			return moved
 		}
 		f.m.failed(err.Error())
 		return failed
@@ -504,7 +546,7 @@ func (f *Fleet) session(ctx context.Context, st MemberState) outcome {
 	if gw, err := f.Gateway(); err == nil {
 		scheme, port = webAddr(gw.Public)
 	}
-	if err := conn.WriteJSON(frame{T: "hello", Hostname: cut(hostname), Version: cut(f.Version()), WebScheme: scheme, WebPort: port, BoxKey: boxKey, NodeID: nodeID}); err != nil {
+	if err := conn.WriteJSON(frame{T: "hello", Hostname: cut(hostname), Version: cut(f.Version()), WebScheme: scheme, WebPort: port, BoxKey: boxKey, NodeID: nodeID, Caps: []string{CapHandover}}); err != nil {
 		f.m.failed(err.Error())
 		return failed
 	}
@@ -536,7 +578,7 @@ func (f *Fleet) session(ctx context.Context, st MemberState) outcome {
 				// own enrolment) names the same master, and tearing the fresh
 				// tunnel down for it is the self-enrol flake. A Join or a Leave
 				// names something else, and must restart at once.
-				if now, ok := f.loadMember(); !ok || now != st {
+				if now, ok := f.loadMember(); !ok || !now.sameMaster(st) {
 					out = restarted
 					conn.Close()
 					return
@@ -558,6 +600,15 @@ func (f *Fleet) session(ctx context.Context, st MemberState) outcome {
 		var req frame
 		if err := conn.ReadJSON(&req); err != nil {
 			break
+		}
+		if req.T == "ctl" {
+			// in order, one at a time: each is a step of a change of master
+			res, after := f.obey(st, req)
+			writeFrame(conn, &writeMu, answer(req, res))
+			if after != nil {
+				after()
+			}
+			continue
 		}
 		if req.T != "req" {
 			continue
@@ -606,7 +657,7 @@ func (f *Fleet) dial(ctx context.Context, st MemberState) (*websocket.Conn, *htt
 			serverName = mu.Hostname()
 		}
 	}
-	d := websocket.Dialer{Proxy: http.ProxyFromEnvironment, HandshakeTimeout: 15 * time.Second, TLSClientConfig: tlsConfig(serverName, st.MasterCertSHA256)}
+	d := websocket.Dialer{Proxy: http.ProxyFromEnvironment, HandshakeTimeout: 15 * time.Second, TLSClientConfig: tlsConfig(serverName, st.MasterCertSHA256), NetDialContext: f.dialNet}
 	h := http.Header{"Authorization": {"Fleet " + st.BoxID + ":" + st.Key}}
 	return d.DialContext(ctx, u.String(), h)
 }

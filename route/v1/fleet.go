@@ -222,6 +222,21 @@ func PostFleetBoxCode(ctx echo.Context) error {
 	return ok(ctx, map[string]any{"code": code.String()})
 }
 
+// PostFleetBoxHandover starts giving the master role to a box of the fleet; the
+// status (master.handover) says how it goes.
+//
+// @Summary fleet: make a box the master
+// @Produce application/json
+// @Tags fleet
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Failure 404 {object} model.Result "no such box"
+// @Failure 409 {object} model.Result "this box is not a master, or a change of master is under way"
+// @Router /fleet/boxes/{id}/handover [post]
+func PostFleetBoxHandover(ctx echo.Context) error {
+	return boxResult(ctx, fleet.Default.Handover(ctx.Param("id")))
+}
+
 // GetFleetBackups answers the state of every box's backups, from the snapshots
 // the master's poller keeps (it asks no box), with whether a Fleet alert would
 // be sent anywhere and how often the boxes are read.

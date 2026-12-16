@@ -1,0 +1,622 @@
+package fleet
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+// A lab of boxes over one fake relay. Each box serves its tunnel over TLS with
+// its own certificate, on a loopback port the lab maps its private-network
+// address to (100.64.0.x:443), and its own gateway (127.0.0.1:443) to: no
+// address a box follows is a loopback one, as on a real fleet.
+type lab struct {
+	t     *testing.T
+	relay *fakeRelay
+	mu    sync.Mutex
+	ports map[string]string // "ip:443" -> the listener of the box at ip
+	boxes map[string]*labBox
+	// the cut: the k-th handover write of any box fails, and that run of the box writes nothing more (a crash)
+	cutAt, writes int
+	hit           *labBox
+}
+
+type labBox struct {
+	name, ip, root string
+	f              *Fleet
+	srv            *httptest.Server
+	cancel         context.CancelFunc
+	done           chan struct{}
+	cert           *x509.Certificate
+	key            any
+}
+
+var errCut = errors.New("cut")
+
+func newLab(t *testing.T) *lab {
+	t.Helper()
+	shortWaits(t)
+	cw, hr, sm, we := ctlWait, handoverRetry, silentMaster, watchEvery
+	t.Cleanup(func() { ctlWait, handoverRetry, silentMaster, watchEvery = cw, hr, sm, we })
+	ctlWait, handoverRetry, silentMaster, watchEvery = 3*time.Second, 100*time.Millisecond, time.Hour, 200*time.Millisecond
+	return &lab{t: t, relay: newFakeRelay(t), ports: map[string]string{}, boxes: map[string]*labBox{}}
+}
+
+// box starts (or starts again, on the same disk) the box name at ip.
+func (l *lab) box(name, ip string) *labBox {
+	t := l.t
+	t.Helper()
+	l.mu.Lock()
+	b := l.boxes[name]
+	l.mu.Unlock()
+	if b == nil {
+		cert, key := makeCert(t, name, false, nil, nil)
+		b = &labBox{name: name, ip: ip, root: t.TempDir(), cert: cert, key: key}
+		certFile := filepath.Join(b.root, "gateway.crt")
+		if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		l.mu.Lock()
+		l.boxes[name] = b
+		l.mu.Unlock()
+	}
+	f := New(b.root)
+	f.Gateway = func() (GatewayInfo, error) {
+		return GatewayInfo{Public: mustURL(t, "http://127.0.0.1:80"), HTTPS: mustURL(t, "https://127.0.0.1:443"), CertFile: filepath.Join(b.root, "gateway.crt")}, nil
+	}
+	f.Hostname = func() (string, error) { return name, nil }
+	f.Log = func(msg string, err error) { t.Logf("%s: %s %v", name, msg, err) }
+	// on the relay's network once it joined (a master's Up, a member's enrol), and on it again at a restart
+	on := exists(t, filepath.Join(b.root, StateDir, "master.json")) || exists(t, filepath.Join(b.root, StateDir, "member.json"))
+	f.Net = &fakeNet{after: NetState{Connected: true, Addr: ip, LoginServer: l.relay.URL}, up: on}
+	f.RelayAPI.HTTP = l.relay.Client()
+	f.backupFirst, f.backupEvery, f.backupSettle = time.Hour, time.Hour, time.Hour
+	f.dialNet = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		l.mu.Lock()
+		to, ok := l.ports[addr]
+		if addr == "127.0.0.1:443" {
+			to, ok = l.ports[ip+":443"]
+		}
+		l.mu.Unlock()
+		if !ok {
+			return nil, fmt.Errorf("no route to %s", addr)
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, to)
+	}
+	dead := false // this run of the box crashed: it writes nothing more
+	f.cut = func(what string) error {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if dead {
+			return errCut
+		}
+		l.writes++
+		if l.writes == l.cutAt {
+			dead, l.hit = true, b
+			l.t.Logf("cut %d: %s, before %s", l.cutAt, name, what)
+			return errCut
+		}
+		return nil
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/fleet/tunnel", func(w http.ResponseWriter, r *http.Request) { f.HandleTunnel(w, r) })
+	srv := httptest.NewUnstartedServer(mux)
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{b.cert.Raw}, PrivateKey: b.key}}}
+	srv.StartTLS()
+	ctx, cancel := context.WithCancel(context.Background())
+	b.f, b.srv, b.cancel, b.done = f, srv, cancel, make(chan struct{})
+	l.mu.Lock()
+	l.ports[ip+":443"] = srv.Listener.Addr().String()
+	l.mu.Unlock()
+	go func() { defer close(b.done); f.Run(ctx) }()
+	t.Cleanup(b.stop)
+	return b
+}
+
+// stop is the box going down: its loop, its server, its tunnels.
+func (b *labBox) stop() {
+	b.cancel()
+	b.srv.CloseClientConnections()
+	b.srv.Close()
+	b.f.dropTunnels()
+	<-b.done
+}
+
+// restart is the crash of a box and its next start, on the same disk.
+func (l *lab) restart(b *labBox) *labBox {
+	b.stop()
+	return l.box(b.name, b.ip)
+}
+
+// fp is a box's certificate fingerprint, what its boxes pin.
+func (b *labBox) fp() string { return Fingerprint(b.cert) }
+
+// enrol makes b a member of master m with a code of m, as Join over a relay would leave it.
+func (l *lab) enrol(m, b *labBox, name string) {
+	l.t.Helper()
+	box, code, err := m.f.AddBox(name, "", false)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	b.f.Net.(*fakeNet).up = true
+	if err := b.f.enrol(MemberState{MasterURL: code.MasterURL, BoxID: box.ID, Key: code.Key, MasterCertSHA256: code.CertSHA256, Relay: code.Relay, FleetID: code.Fleet}); err != nil {
+		l.t.Fatal(err)
+	}
+}
+
+// fleetOf sets up master O (self-enrolled) and members N, M over the relay.
+func fleetOf(t *testing.T) (*lab, *labBox, *labBox, *labBox) {
+	l := newLab(t)
+	o := l.box("salon", "100.64.0.7")
+	if err := o.f.EnableMasterRelay(context.Background(), l.relay.URL); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := o.f.AddBox("salon", "", true); err != nil {
+		t.Fatal(err)
+	}
+	n, m := l.box("grenier", "100.64.0.8"), l.box("cave", "100.64.0.9")
+	l.enrol(o, n, "grenier")
+	l.enrol(o, m, "cave")
+	waitAll(t, "every box on O", func() bool { return allOnline(o.f) })
+	return l, o, n, m
+}
+
+func allOnline(f *Fleet) bool {
+	st, on := f.MasterStatus()
+	if !on {
+		return false
+	}
+	for _, b := range st.Boxes {
+		if !b.Online {
+			return false
+		}
+	}
+	return true
+}
+
+func boxID(f *Fleet, name string) string {
+	st, _ := f.MasterStatus()
+	for _, b := range st.Boxes {
+		if b.Name == name {
+			return b.ID
+		}
+	}
+	return ""
+}
+
+func waitAll(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// settled says the lab has one master, holding the only secret, every other box
+// following it with its key in the master's list and its tunnel up.
+func (l *lab) settled() (string, bool) {
+	var master *labBox
+	l.mu.Lock()
+	boxes := make([]*labBox, 0, len(l.boxes))
+	for _, b := range l.boxes {
+		boxes = append(boxes, b)
+	}
+	l.mu.Unlock()
+	for _, b := range boxes {
+		if _, on := b.f.MasterStatus(); on {
+			if master != nil {
+				return "two masters", false
+			}
+			master = b
+		}
+	}
+	if master == nil {
+		return "no master", false
+	}
+	for _, b := range boxes {
+		if _, ok := b.f.loadRelay(); ok != (b == master) {
+			return "the secret is on " + b.name, false
+		}
+		if b.f.handoverPending() {
+			if in, ok := b.f.loadIn(); !ok || in.Step != "prepared" || in.Secret != "" {
+				return "a handover file left on " + b.name, false
+			}
+		}
+	}
+	st, _ := master.f.loadMaster()
+	for _, b := range boxes {
+		m, ok := b.f.loadMember()
+		if !ok {
+			return b.name + " follows nobody", false
+		}
+		i := indexOf(st.Boxes, m.BoxID)
+		if i < 0 || st.Boxes[i].KeyHash != KeyHash(m.Key) {
+			return b.name + "'s key is not in the master's list", false
+		}
+		if b != master && (m.MasterURL != "https://"+master.ip || m.MasterCertSHA256 != master.fp()) {
+			return b.name + " follows another address", false
+		}
+		if !online(master.f, m.BoxID)() {
+			return b.name + " is not connected", false
+		}
+	}
+	return master.name, true
+}
+
+func waitSettled(t *testing.T, l *lab) string {
+	t.Helper()
+	var why string
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		name, ok := l.settled()
+		if ok {
+			return name
+		}
+		why = name
+		if time.Now().After(deadline) {
+			t.Fatalf("the fleet did not settle: %s", why)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+// The role moves to N; every box online follows it, O becomes a box of N, the
+// secret moves and the fleet is never deleted at the relay.
+func TestHandoverMovesTheRoleAndEveryBoxFollows(t *testing.T) {
+	l, o, n, m := fleetOf(t)
+	nID := boxID(o.f, "grenier")
+	waitAll(t, "N's caps", func() bool { return boxStatus(t, o.f, nID).Caps != nil })
+	if err := o.f.Handover(nID); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitSettled(t, l); got != "grenier" {
+		t.Fatalf("master is %s", got)
+	}
+	st, _ := n.f.MasterStatus()
+	if st.Gen != 1 || st.Received == nil || st.Received.From != "salon" || st.Address != "https://100.64.0.8" {
+		t.Fatalf("%+v", st)
+	}
+	om, _ := o.f.MemberStatus()
+	if om.MasterName != "grenier" || om.MovedAt.IsZero() {
+		t.Fatalf("O: %+v", om)
+	}
+	mm, _ := m.f.loadMember()
+	if mm.Gen != 1 || mm.MasterName != "grenier" || mm.Next != nil {
+		t.Fatalf("M: %+v", mm)
+	}
+	if l.relay.count(&l.relay.deletes) != 0 || l.relay.count(&l.relay.creates) != 1 {
+		t.Fatal("the relay was asked to delete or create a fleet")
+	}
+	// the master-only calls work on N with the secret it got
+	if _, _, err := n.f.AddBox("garage", "", false); err != nil {
+		t.Fatal(err)
+	}
+	// and the old master refuses them now
+	if _, _, err := o.f.AddBox("x", "", false); !errors.Is(err, ErrMasterOff) {
+		t.Fatalf("O: %v", err)
+	}
+	// every box followed: no post left on O
+	waitAll(t, "the post to end", func() bool { _, ok := o.f.loadPost(); return !ok })
+}
+
+// A box away during the handover comes back to O, is sent on by the post, and
+// follows N; once no box is left to send on, the post goes.
+func TestABoxAwayFollowsThroughThePost(t *testing.T) {
+	l, o, n, m := fleetOf(t)
+	away := l.box("bureau", "100.64.0.10")
+	l.enrol(o, away, "bureau")
+	waitAll(t, "every box on O", func() bool { return allOnline(o.f) })
+	away.stop()
+	waitAll(t, "the box gone", func() bool { return !online(o.f, boxID(o.f, "bureau"))() })
+	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
+		t.Fatal(err)
+	}
+	waitAll(t, "O down", func() bool { _, on := o.f.MasterStatus(); return !on && !o.f.handoverPending() })
+	waitAll(t, "M on N", func() bool { st, _ := m.f.loadMember(); return st.Gen == 1 })
+	waitAll(t, "the post to wait for the box away only", func() bool {
+		mv, _ := o.f.MemberStatus()
+		return mv.Moved != nil && mv.Moved.Waiting == 1 && mv.Moved.Total == 2 && mv.Moved.To == "grenier"
+	})
+	if st, _ := n.f.MasterStatus(); !boxStatus(t, n.f, boxID(n.f, "bureau")).NotFollowed || st.Gen != 1 {
+		t.Fatal("the box away is not listed as not followed")
+	}
+	l.restart(away)
+	if got := waitSettled(t, l); got != "grenier" {
+		t.Fatalf("master is %s", got)
+	}
+	waitAll(t, "the post to end", func() bool { _, ok := o.f.loadPost(); return !ok })
+	if boxStatus(t, n.f, boxID(n.f, "bureau")).NotFollowed {
+		t.Fatal("still not followed")
+	}
+}
+
+// The post answers only the keys of the boxes it waits for: any other key gets
+// the 401 it always got, and a box that has followed no longer gets the 409.
+func TestThePostAnswersOnlyItsBoxes(t *testing.T) {
+	l, o, _, _ := fleetOf(t)
+	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
+		t.Fatal(err)
+	}
+	waitSettled(t, l)
+	if err := saveJSON(o.f.postPath(), post{NextMaster: NextMaster{URL: "https://100.64.0.8", CertSHA256: strings.Repeat("ab", 32), Gen: 1, Until: time.Now().Add(postKeep)}, Keys: map[string]string{"b1": KeyHash("k1")}, Total: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		auth string
+		want int
+	}{{"Fleet b1:k1", http.StatusConflict}, {"Fleet b1:k2", http.StatusUnauthorized}, {"Fleet b2:k1", http.StatusUnauthorized}, {"", http.StatusUnauthorized}} {
+		r := httptest.NewRequest(http.MethodGet, "/v1/fleet/tunnel", nil)
+		r.Header.Set("Authorization", c.auth)
+		w := httptest.NewRecorder()
+		o.f.HandleTunnel(w, r)
+		if w.Code != c.want || (c.want == http.StatusUnauthorized) != (w.Header().Get(movedHeader) == "") {
+			t.Fatalf("%q: %d %q", c.auth, w.Code, w.Header().Get(movedHeader))
+		}
+	}
+	// expired: gone
+	o.f.Now = func() time.Time { return time.Now().Add(postKeep + time.Hour) }
+	if o.f.movedFor("Fleet b1:k1") != "" || exists(t, o.f.postPath()) {
+		t.Fatal("an expired post still answers")
+	}
+}
+
+// Orders that are not the master's own, in the order it gave them, change nothing.
+func TestForgedAndReplayedOrdersAreRefused(t *testing.T) {
+	l, o, n, m := fleetOf(t)
+	nst, _ := n.f.loadMember()
+	mst, _ := m.f.loadMember()
+	// a commit with no prepare: no secret written, no role taken
+	res, _ := n.f.obey(nst, frame{T: "ctl", Op: "commit", Body: mustJSON(t, ctlCommit{Hid: "h1", Gen: 1, Secret: testSecret})})
+	if res.Status == http.StatusOK || exists(t, n.f.handoverInPath()) || exists(t, n.f.relayPath()) {
+		t.Fatalf("a commit without prepare: %d", res.Status)
+	}
+	// a prepare that does not name this box as the new master, or names another fleet
+	boxes := []Box{{ID: mst.BoxID, KeyHash: KeyHash(mst.Key), Self: true}, {ID: "0123456789abcdef", KeyHash: KeyHash("x")}}
+	for _, c := range []ctlPrepare{
+		{Hid: "h1", Gen: 1, From: "0123456789abcdef", Relay: nst.Relay, FleetID: nst.FleetID, Boxes: boxes},               // another box as Self
+		{Hid: "h1", Gen: 1, From: "0123456789abcdef", Relay: nst.Relay, FleetID: "other", Boxes: boxes},                   // another fleet
+		{Hid: "h1", Gen: 0, From: "0123456789abcdef", Relay: nst.Relay, FleetID: nst.FleetID, Boxes: boxes},               // not a higher gen
+		{Hid: "h1", Gen: 1, From: "0123456789abcdef", Relay: "https://relay.example", FleetID: nst.FleetID, Boxes: boxes}, // another relay
+	} {
+		if res, _ := n.f.obey(nst, frame{T: "ctl", Op: "prepare", Body: mustJSON(t, c)}); res.Status == http.StatusOK || exists(t, n.f.handoverInPath()) {
+			t.Fatalf("%+v: %d", c, res.Status)
+		}
+	}
+	// a master never runs a ctl frame a box sends it
+	conn, _, err := dialTLS(o, mst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.WriteJSON(frame{T: "hello"})
+	conn.WriteJSON(frame{T: "ctl", ID: "1", Op: "commit", Body: mustJSON(t, ctlCommit{Hid: "h1", Gen: 1, Secret: testSecret})})
+	conn.Close()
+	// the real change of master
+	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
+		t.Fatal(err)
+	}
+	waitSettled(t, l)
+	mst, _ = m.f.loadMember()
+	// replayed: the same next, a lower gen, a post's answer of an old gen
+	if err := m.f.takeNext(mst, NextMaster{URL: "https://100.64.0.66", CertSHA256: strings.Repeat("cd", 32), Gen: 1}); err == nil {
+		t.Fatal("a next of the gen this box follows was taken")
+	}
+	old := base64.RawURLEncoding.EncodeToString(mustJSON(t, NextMaster{URL: "https://100.64.0.66", CertSHA256: strings.Repeat("cd", 32), Gen: 1}))
+	if movedTo(mst, &http.Response{StatusCode: http.StatusConflict, Header: http.Header{movedHeader: {old}}}) != nil {
+		t.Fatal("a post's answer of an old gen was taken")
+	}
+	// a next to a loopback address, or with no pin, is refused at once
+	for _, bad := range []NextMaster{{URL: "https://127.0.0.1", CertSHA256: strings.Repeat("cd", 32), Gen: 9}, {URL: "https://100.64.0.66", Gen: 9}} {
+		if err := m.f.takeNext(mst, bad); err == nil {
+			t.Fatalf("%+v taken", bad)
+		}
+	}
+	// the old prepare and commit again, on the new master: refused, nothing changes
+	nst, _ = n.f.loadMember()
+	if res, _ := n.f.obey(nst, frame{T: "ctl", Op: "prepare"}); res.Status == http.StatusOK {
+		t.Fatal("a master took a prepare")
+	}
+	if l.relay.count(&l.relay.deletes) != 0 {
+		t.Fatal("the fleet was deleted")
+	}
+}
+
+// A next master that never took the box's key is never followed, whatever the
+// rule that sends the box there.
+func TestABoxNeverFollowsAMasterThatRefusesItsKey(t *testing.T) {
+	l, o, _, m := fleetOf(t)
+	mst, _ := m.f.loadMember()
+	stranger := l.box("voisin", "100.64.0.66")
+	if err := stranger.f.EnableMasterRelay(context.Background(), l.relay.URL); err != nil {
+		t.Fatal(err)
+	}
+	next := NextMaster{URL: "https://100.64.0.66", CertSHA256: stranger.fp(), Gen: 1}
+	if m.f.follow(context.Background(), mst, next) {
+		t.Fatal("followed a master that does not know the box")
+	}
+	// the right address with another certificate: the dial fails before any key matters
+	o.f.dropTunnels()
+	next = NextMaster{URL: "https://100.64.0.7", CertSHA256: strings.Repeat("ee", 32), Gen: 1}
+	if m.f.follow(context.Background(), mst, next) {
+		t.Fatal("followed a master whose certificate is not the one given")
+	}
+	if cur, _ := m.f.loadMember(); !cur.sameMaster(mst) {
+		t.Fatal("member.json changed")
+	}
+}
+
+// Before commit, a failure undoes everything: N drops what it kept, nothing changes.
+func TestAHandoverThatFailsBeforeCommitChangesNothing(t *testing.T) {
+	l, o, n, _ := fleetOf(t)
+	// N cannot pin a certificate: it refuses to prepare
+	os.Remove(filepath.Join(n.root, "gateway.crt"))
+	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
+		t.Fatal(err)
+	}
+	waitAll(t, "the handover to stop", func() bool {
+		st, _ := o.f.MasterStatus()
+		return st.Handover != nil && st.Handover.Step == "failed"
+	})
+	if st, _ := o.f.MasterStatus(); !strings.Contains(st.Handover.Error, "nothing changed") {
+		t.Fatalf("%+v", st.Handover)
+	}
+	if got := waitSettled(t, l); got != "salon" || n.f.handoverPending() {
+		t.Fatalf("master %s", got)
+	}
+}
+
+// What the handover refuses to start.
+func TestHandoverRefusals(t *testing.T) {
+	l, o, n, _ := fleetOf(t)
+	nID := boxID(o.f, "grenier")
+	if err := o.f.Handover("nope"); !errors.Is(err, ErrNoBox) {
+		t.Fatal(err)
+	}
+	if err := o.f.Handover(boxID(o.f, "salon")); !errors.Is(err, errHandoverSelf) {
+		t.Fatal(err)
+	}
+	f, _ := o.f.loadMaster()
+	f.Boxes[indexOf(f.Boxes, nID)].Caps = nil
+	o.f.saveMaster(f)
+	if err := o.f.Handover(nID); !errors.Is(err, errHandoverOld) {
+		t.Fatal(err)
+	}
+	n.stop()
+	waitAll(t, "N gone", func() bool { return !online(o.f, nID)() })
+	if err := o.f.Handover(nID); !errors.Is(err, errHandoverOffline) {
+		t.Fatal(err)
+	}
+	_ = l
+}
+
+// A cut after any single write of the handover, on any box, followed by that
+// box's next start, leaves every box on a master that works: O, or N.
+func TestACutAfterAnyWriteLeavesNoBoxOrphaned(t *testing.T) {
+	// first, how many writes a whole handover makes
+	l, o, _, _ := fleetOf(t)
+	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
+		t.Fatal(err)
+	}
+	waitSettled(t, l)
+	waitAll(t, "the post to end", func() bool { _, ok := o.f.loadPost(); return !ok })
+	l.mu.Lock()
+	total := l.writes
+	l.mu.Unlock()
+	if total < 10 {
+		t.Fatalf("only %d writes", total)
+	}
+	for k := 1; k <= total; k++ {
+		t.Run(fmt.Sprint("cut ", k), func(t *testing.T) {
+			l, o, _, _ := fleetOf(t)
+			l.mu.Lock()
+			l.writes, l.cutAt = 0, k
+			l.mu.Unlock()
+			if err := o.f.Handover(boxID(o.f, "grenier")); err != nil && !errors.Is(err, errCut) {
+				t.Fatal(err)
+			}
+			// wait for the cut, then start the box it hit again
+			var hit *labBox
+			waitAll(t, "the cut", func() bool {
+				l.mu.Lock()
+				defer l.mu.Unlock()
+				hit = l.hit
+				return hit != nil
+			})
+			time.Sleep(100 * time.Millisecond) // what the other boxes do meanwhile
+			l.restart(hit)
+			master := waitSettled(t, l)
+			t.Logf("settled on %s", master)
+		})
+	}
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// dialTLS dials box b's tunnel with member st's key, pinning b's certificate.
+func dialTLS(b *labBox, st MemberState) (*websocket.Conn, *http.Response, error) {
+	st.MasterURL, st.MasterCertSHA256 = "https://"+b.ip, b.fp()
+	return b.f.dial(context.Background(), st)
+}
+
+// A box told of the next master follows it once its own master has been silent
+// for silentMaster, here a master gone without a post.
+func TestABoxFollowsItsNextMasterWhenItsOwnIsSilent(t *testing.T) {
+	l, o, n, m := fleetOf(t)
+	mst, _ := m.f.loadMember()
+	m.stop()
+	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
+		t.Fatal(err)
+	}
+	waitAll(t, "O down", func() bool { _, on := o.f.MasterStatus(); return !on && !o.f.handoverPending() })
+	o.stop() // gone for good: no post answers
+	mst.Next = &NextMaster{URL: "https://" + n.ip, CertSHA256: n.fp(), Gen: 1, Name: "grenier", Until: time.Now().Add(time.Hour)}
+	if err := saveJSON(m.f.memberPath(), mst); err != nil {
+		t.Fatal(err)
+	}
+	was := silentMaster
+	silentMaster = 300 * time.Millisecond
+	t.Cleanup(func() { silentMaster = was })
+	m = l.box("cave", m.ip)
+	waitAll(t, "M on N", func() bool { st, _ := m.f.loadMember(); return st.MasterURL == "https://"+n.ip && st.Gen == 1 })
+	waitAll(t, "M connected to N", online(n.f, mst.BoxID))
+}
+
+func TestRotateSecretRequest(t *testing.T) {
+	for _, c := range []struct {
+		status int
+		body   string
+		want   error
+	}{
+		{http.StatusOK, `{"secret":"` + strings.Repeat("n", 40) + `"}`, nil},
+		{http.StatusBadRequest, ``, ErrRelayNoRotation},
+		{http.StatusNotFound, `404 page not found`, ErrRelayNoRotation},
+		{http.StatusUnauthorized, ``, ErrRelayAuth},
+		{http.StatusOK, `{"secret":"short"}`, errors.New("not valid")},
+	} {
+		var got string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got = r.Method + " " + r.URL.Path + " " + r.Header.Get("Authorization")
+			w.WriteHeader(c.status)
+			w.Write([]byte(c.body))
+		}))
+		rc := &RelayClient{HTTP: srv.Client()}
+		secret, err := rc.RotateSecret(context.Background(), srv.URL, "fl1", testSecret)
+		srv.Close()
+		if got != "POST /v1/fleets/fl1/secret Bearer "+testSecret {
+			t.Fatalf("request %q", got)
+		}
+		switch {
+		case c.want == nil && (err != nil || secret != strings.Repeat("n", 40)):
+			t.Fatalf("%d: %q %v", c.status, secret, err)
+		case c.want != nil && c.want.Error() == "not valid" && (err == nil || !strings.Contains(err.Error(), "not valid")):
+			t.Fatalf("%d: %v", c.status, err)
+		case c.want != nil && c.want.Error() != "not valid" && !errors.Is(err, c.want):
+			t.Fatalf("%d: %v", c.status, err)
+		}
+	}
+}

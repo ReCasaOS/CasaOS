@@ -41,24 +41,27 @@ const maxJournalText = 1024
 // The kinds of a journal line. The dashboard words each; a kind it does not
 // know gets a sentence of its own.
 const (
-	KindBoxOffline     = "box_offline"     // the offline alert's rule: no tunnel for offlineAfter; Since when the master saw it leave
-	KindBoxOnline      = "box_online"      // its tunnel back after a box_offline; Since as that line said it
-	KindBoxAdded       = "box_added"       //
-	KindBoxRenamed     = "box_renamed"     // Old is the name it had
-	KindBoxRemoved     = "box_removed"     //
-	KindBoxCode        = "box_code"        // a new code: the old one is worth nothing
-	KindMasterOn       = "master_on"       // Relay when over one
-	KindMasterOff      = "master_off"      //
-	KindRelayChanged   = "relay_changed"   // Relay is the new one
-	KindAction         = "action"          // a relayed write: Route, Target, then Status or Result
-	KindBackupProblem  = "backup_problem"  // Text as the alert has it
-	KindBackupResolved = "backup_resolved" //
-	KindBackupMore     = "backup_more"     // Count more backup lines of one pass, not written one by one
-	KindQueueAdded     = "queue_added"     // an action that waits for its box: Route
-	KindQueueSent      = "queue_sent"      // it left when the box came back (its own action line says what the box answered); Since when it was asked
-	KindQueueCancelled = "queue_cancelled" // Since when it was asked
-	KindQueueExpired   = "queue_expired"   // it waited too long and was dropped unsent; Since when it was asked
-	KindQueueFailed    = "queue_failed"    // given up: the box was back and did not take it, try after try (their action lines say why); Since when it was asked
+	KindBoxOffline       = "box_offline"       // the offline alert's rule: no tunnel for offlineAfter; Since when the master saw it leave
+	KindBoxOnline        = "box_online"        // its tunnel back after a box_offline; Since as that line said it
+	KindBoxAdded         = "box_added"         //
+	KindBoxRenamed       = "box_renamed"       // Old is the name it had
+	KindBoxRemoved       = "box_removed"       //
+	KindBoxCode          = "box_code"          // a new code: the old one is worth nothing
+	KindMasterOn         = "master_on"         // Relay when over one
+	KindMasterOff        = "master_off"        //
+	KindRelayChanged     = "relay_changed"     // Relay is the new one
+	KindAction           = "action"            // a relayed write: Route, Target, then Status or Result
+	KindBackupProblem    = "backup_problem"    // Text as the alert has it
+	KindBackupResolved   = "backup_resolved"   //
+	KindBackupMore       = "backup_more"       // Count more backup lines of one pass, not written one by one
+	KindQueueAdded       = "queue_added"       // an action that waits for its box: Route
+	KindQueueSent        = "queue_sent"        // it left when the box came back (its own action line says what the box answered); Since when it was asked
+	KindQueueCancelled   = "queue_cancelled"   // Since when it was asked
+	KindQueueExpired     = "queue_expired"     // it waited too long and was dropped unsent; Since when it was asked
+	KindHandoverOut      = "handover_out"      // the master role is being given to Box (Name), past the point of no return
+	KindHandoverIn       = "handover_in"       // this box took the master role from Name
+	KindHandoverFollowed = "handover_followed" // this box follows a new master, Name
+	KindQueueFailed      = "queue_failed"      // given up: the box was back and did not take it, try after try (their action lines say why); Since when it was asked
 )
 
 // JournalEntry is one line. Never a body, a query or a key; of what a box sent,

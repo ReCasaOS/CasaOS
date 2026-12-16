@@ -251,6 +251,9 @@ func (f *Fleet) ChangeRelay(ctx context.Context, relayURL string) error {
 	}
 	f.relayMu.Lock()
 	defer f.relayMu.Unlock()
+	if f.handoverPending() {
+		return ErrHandoverPending
+	}
 	st, on := f.snapshot()
 	if !on || st.Relay == "" {
 		return errors.New("the master does not run over a relay: enable it over one first")
