@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -174,6 +175,14 @@ func fleetOf(t *testing.T) (*lab, *labBox, *labBox, *labBox) {
 	l.enrol(o, n, "grenier")
 	l.enrol(o, m, "cave")
 	waitAll(t, "every box on O", func() bool { return allOnline(o.f) })
+	// the relay's network: the master under its hostname, the members under b-<id>
+	l.relay.set(func(r *fakeRelay) {
+		r.nodes = []map[string]any{
+			{"hostname": "salon", "ip": "100.64.0.7", "online": true},
+			{"hostname": "b-" + boxID(o.f, "grenier"), "ip": "100.64.0.8", "online": true},
+			{"hostname": "b-" + boxID(o.f, "cave"), "ip": "100.64.0.9", "online": true},
+		}
+	})
 	return l, o, n, m
 }
 
@@ -258,6 +267,9 @@ func (l *lab) settled() (string, bool) {
 		if !online(master.f, m.BoxID)() {
 			return b.name + " is not connected", false
 		}
+		if b != master && m.Next != nil {
+			return b.name + " still keeps a next master", false
+		}
 	}
 	return master.name, true
 }
@@ -307,8 +319,13 @@ func TestHandoverMovesTheRoleAndEveryBoxFollows(t *testing.T) {
 		t.Fatal("the relay was asked to delete or create a fleet")
 	}
 	// the master-only calls work on N with the secret it got
-	if _, _, err := n.f.AddBox("garage", "", false); err != nil {
+	// its codes carry the fleet's gen, which a box that joins with one keeps
+	_, code, err := n.f.AddBox("garage", "", false)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if back, err := ParseCode(code.String()); err != nil || back.Gen != 1 {
+		t.Fatalf("code gen: %+v %v", back, err)
 	}
 	// and the old master refuses them now
 	if _, _, err := o.f.AddBox("x", "", false); !errors.Is(err, ErrMasterOff) {
@@ -316,6 +333,90 @@ func TestHandoverMovesTheRoleAndEveryBoxFollows(t *testing.T) {
 	}
 	// every box followed: no post left on O
 	waitAll(t, "the post to end", func() bool { _, ok := o.f.loadPost(); return !ok })
+}
+
+// A second change of master, N to M: N's entry in M's list carries the name N
+// has on the relay's network (b-<id>, as it joined it as a member), so that M
+// removing N takes the right node off it.
+func TestASecondHandoverKeepsTheRelayNodeNames(t *testing.T) {
+	l, o, n, m := fleetOf(t)
+	nID, mID := boxID(o.f, "grenier"), boxID(o.f, "cave")
+	waitAll(t, "N's caps", func() bool { return boxStatus(t, o.f, nID).Caps != nil })
+	if err := o.f.Handover(nID); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitSettled(t, l); got != "grenier" {
+		t.Fatalf("master is %s", got)
+	}
+	waitAll(t, "M's caps on N", func() bool { return boxStatus(t, n.f, mID).Caps != nil })
+	if err := n.f.Handover(mID); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitSettled(t, l); got != "cave" {
+		t.Fatalf("master is %s", got)
+	}
+	st, _ := m.f.loadMaster()
+	if i := indexOf(st.Boxes, nID); i < 0 || st.Boxes[i].NodeName != "b-"+nID {
+		t.Fatalf("N's entry on M: %+v", st.Boxes)
+	}
+	if err := m.f.RemoveBox(nID); err != nil {
+		t.Fatal(err)
+	}
+	var removed []string
+	l.relay.set(func(r *fakeRelay) { removed = slices.Clone(r.removed) })
+	if !slices.Contains(removed, "b-"+nID) || slices.Contains(removed, "salon") {
+		t.Fatalf("removed %v", removed)
+	}
+}
+
+// A change of master this box cannot place on the relay's network is refused:
+// its entry in the new master's list would name no node to remove later.
+func TestAHandoverNeedsTheMastersNodeAtTheRelay(t *testing.T) {
+	l, o, _, _ := fleetOf(t)
+	nID := boxID(o.f, "grenier")
+	waitAll(t, "N's caps", func() bool { return boxStatus(t, o.f, nID).Caps != nil })
+	l.relay.set(func(r *fakeRelay) { r.nodes = r.nodes[1:] })
+	if err := o.f.Handover(nID); !errors.Is(err, errHandoverNoNode) {
+		t.Fatalf("got %v", err)
+	}
+	if o.f.handoverPending() {
+		t.Fatal("a handover file was left")
+	}
+}
+
+// O committed, then stayed down long enough for N to drop the prepare: N answers
+// the commit that nothing is prepared and never kept the secret, so O stays the
+// master, ends the change, has the boxes forget the next master, and renews the
+// secret the commit carried.
+func TestACommitNNoLongerHoldsIsGivenUp(t *testing.T) {
+	l, o, n, m := fleetOf(t)
+	nID, mID := boxID(o.f, "grenier"), boxID(o.f, "cave")
+	om, _ := o.f.loadMember()
+	rs, _ := o.f.loadRelay()
+	mst, _ := o.f.loadMaster()
+	h := handoverOut{Hid: "lost", Gen: 1, To: nID, ToName: "grenier", Step: "committed", SelfID: om.BoxID, SelfKey: om.Key, SelfName: "salon", SelfNode: "salon",
+		URL: "https://100.64.0.8", CertSHA256: n.fp(), Relay: rs.Relay, FleetID: rs.FleetID, Keys: map[string]string{mID: mst.Boxes[indexOf(mst.Boxes, mID)].KeyHash}, Started: time.Now()}
+	if err := o.f.hsave(o.f.handoverPath(), h); err != nil {
+		t.Fatal(err)
+	}
+	// M was told of N before O went down
+	mm, _ := m.f.loadMember()
+	mm.Next = &NextMaster{URL: h.URL, CertSHA256: h.CertSHA256, Gen: 1, Name: "grenier", Until: time.Now().Add(nextKeep)}
+	if err := m.f.hsave(m.f.memberPath(), mm); err != nil {
+		t.Fatal(err)
+	}
+	o = l.restart(o)
+	waitAll(t, "O to give the change up", func() bool { return !o.f.handoverPending() })
+	if got := waitSettled(t, l); got != "salon" {
+		t.Fatalf("master is %s", got)
+	}
+	if hs := o.f.handoverStatus(); hs == nil || !strings.Contains(hs.Error, "no longer had the change prepared") {
+		t.Fatalf("status: %+v", hs)
+	}
+	waitAll(t, "the secret's renewal to be asked", func() bool { st, _ := o.f.loadMaster(); return st.SecretRotation != "" })
+	if _, on := n.f.MasterStatus(); on {
+		t.Fatal("N took the role")
+	}
 }
 
 // A box away during the handover comes back to O, is sent on by the post, and

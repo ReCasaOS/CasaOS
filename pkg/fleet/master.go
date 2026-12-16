@@ -955,7 +955,7 @@ func (f *Fleet) code(st MasterState, box Box, key, joinKey string) (Code, error)
 	}
 	c := Code{MasterURL: master, BoxID: box.ID, Key: key, CertSHA256: fp}
 	if st.Relay != "" && !box.Self {
-		c.Relay, c.JoinKey, c.Fleet = st.Relay, joinKey, st.FleetID
+		c.Relay, c.JoinKey, c.Fleet, c.Gen = st.Relay, joinKey, st.FleetID, st.Gen
 	}
 	return c, nil
 }

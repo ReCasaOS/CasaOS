@@ -127,14 +127,14 @@ func (f *Fleet) Join(code string) error {
 	if err != nil {
 		return err
 	}
-	if f.handoverPending() {
-		return ErrHandoverPending
-	}
-	st := MemberState{MasterURL: c.MasterURL, BoxID: c.BoxID, Key: c.Key, MasterCertSHA256: c.CertSHA256, Relay: c.Relay, FleetID: c.Fleet}
+	st := MemberState{MasterURL: c.MasterURL, BoxID: c.BoxID, Key: c.Key, MasterCertSHA256: c.CertSHA256, Relay: c.Relay, FleetID: c.Fleet, Gen: c.Gen}
 	if c.Relay == "" {
 		// A member over a relay moving to a master with none leaves that relay's network.
 		f.relayMu.Lock()
 		defer f.relayMu.Unlock()
+		if f.handoverPending() {
+			return ErrHandoverPending
+		}
 		f.mu.Lock()
 		old, member := f.loadMember()
 		_, on := f.master()
@@ -162,6 +162,9 @@ func (f *Fleet) Join(code string) error {
 	}
 	f.relayMu.Lock()
 	defer f.relayMu.Unlock()
+	if f.handoverPending() {
+		return ErrHandoverPending
+	}
 	f.mu.Lock()
 	_, on := f.master()
 	old, member := f.loadMember()

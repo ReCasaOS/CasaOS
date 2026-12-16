@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -53,6 +54,8 @@ import (
 var (
 	ctlWait       = 30 * time.Second    // how long a master waits for a box's answer to a ctl frame
 	handoverRetry = time.Minute         // O: between two checks that N took the role
+	rotateRetry   = 15 * time.Minute    // a failed renewal of the secret is asked again after
+	maxGen        = 1 << 30             // no fleet changes master that often: a bigger gen is forged
 	nextKeep      = 7 * 24 * time.Hour  // a box keeps the next master it was told of this long
 	postKeep      = 90 * 24 * time.Hour // O keeps its post this long
 	inKeep        = 24 * time.Hour      // N drops a handover that was never committed after this
@@ -68,6 +71,9 @@ var (
 	errHandoverOffline = errors.New("the box is offline: it must be online to take the role")
 	errHandoverOld     = errors.New("the box's ReCasaOS is too old to take the role: update it first")
 	errNotYet          = errors.New("the new master has not taken the role yet")
+	errHandoverNoNode  = errors.New("this box is not found on the relay's private network: try again once it is")
+	errNothingPrepared = errors.New("no change of master is prepared for this order")
+	errHandoverBusy    = errors.New("this box is busy with its fleet settings: try again")
 )
 
 // handoverOut is handover.json, on O.
@@ -167,7 +173,8 @@ type MovedStatus struct {
 type handoverRun struct {
 	mu      sync.Mutex
 	running bool
-	err     string // why the last one stopped, for the status
+	rotAt   time.Time // the last renewal of the secret asked again
+	err     string    // why the last one stopped, for the status
 	ctx     context.Context
 }
 
@@ -286,6 +293,23 @@ func (f *Fleet) Handover(id string) error {
 	if err != nil {
 		return err
 	}
+	// The name this box has on the relay's network, as the relay says: a box that
+	// became the master by a change of master joined it under b-<id>, not its hostname.
+	ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
+	nodes, err := f.RelayAPI.FleetNodes(ctx, rs.Relay, rs.FleetID, rs.Secret)
+	cancel()
+	if err != nil {
+		return err
+	}
+	selfNode := ""
+	for _, n := range nodes {
+		if st.NetAddr != "" && n.IP == st.NetAddr {
+			selfNode = n.Hostname
+		}
+	}
+	if selfNode == "" || netHostname(selfNode) != selfNode {
+		return errHandoverNoNode
+	}
 	// This box's own entry in N's list, with the key it will dial N with: its
 	// self-enrolled one when it has it, else a new one made now.
 	selfID, selfKey, selfName := "", "", hostname
@@ -308,7 +332,7 @@ func (f *Fleet) Handover(id string) error {
 	}
 	h := handoverOut{
 		Hid: newID(), Gen: st.Gen + 1, To: id, ToName: st.Boxes[i].Name, Step: "preparing",
-		SelfID: selfID, SelfKey: selfKey, SelfName: selfName, SelfNode: netHostname(hostname),
+		SelfID: selfID, SelfKey: selfKey, SelfName: selfName, SelfNode: selfNode,
 		Relay: rs.Relay, FleetID: rs.FleetID, Keys: keys, Started: f.Now(),
 	}
 	if !f.claimHandover() {
@@ -397,7 +421,7 @@ func (f *Fleet) prepareAndCommit(h *handoverOut) error {
 		return fmt.Errorf("%s could not get ready: %w", h.ToName, err)
 	}
 	var ready ctlPrepared
-	if json.Unmarshal(res, &ready) != nil || ValidMasterURL(ready.URL) != nil || loopbackHost(hostOf(ready.URL)) || !isHex(ready.CertSHA256, 32) {
+	if json.Unmarshal(res, &ready) != nil || !followable(ready.URL, ready.CertSHA256) {
 		return fmt.Errorf("%s gave no address and certificate the boxes could follow", h.ToName)
 	}
 	h.Step, h.URL, h.CertSHA256 = "prepared", ready.URL, ready.CertSHA256
@@ -411,7 +435,7 @@ func (f *Fleet) prepareAndCommit(h *handoverOut) error {
 		return err
 	}
 	f.note(JournalEntry{Kind: KindHandoverOut, Box: h.To, Name: h.ToName})
-	f.sendCommit(*h)
+	f.sendCommit(*h) //nolint:errcheck // finishHandover checks N
 	return nil
 }
 
@@ -435,23 +459,55 @@ func (f *Fleet) tellNext(h handoverOut, st MasterState) {
 }
 
 // sendCommit hands N the secret; what N answers does not matter: finishHandover checks.
-func (f *Fleet) sendCommit(h handoverOut) {
+func (f *Fleet) sendCommit(h handoverOut) error {
 	rs, ok := f.loadRelay()
 	if !ok {
-		return // stepped down already, or the file was lost: N is checked all the same
+		return nil // stepped down already, or the file was lost: N is checked all the same
 	}
-	if _, err := f.control(h.To, "commit", ctlCommit{Hid: h.Hid, Gen: h.Gen, Secret: rs.Secret}); err != nil {
+	_, err := f.control(h.To, "commit", ctlCommit{Hid: h.Hid, Gen: h.Gen, Secret: rs.Secret})
+	if err != nil {
 		f.Log("fleet: the new master did not confirm the switch yet; this box checks again", err)
 	}
+	return err
 }
 
 // abortHandover ends a change of master before commit: N is told, the file goes.
 func (f *Fleet) abortHandover(h handoverOut, cause error) {
 	f.control(h.To, "abort", ctlAbort{Hid: h.Hid}) //nolint:errcheck // N drops its file after inKeep anyway
+	f.clearNexts(h.To)
 	if err := f.hremove(f.handoverPath()); err != nil {
 		f.Log("fleet: cannot remove handover.json", err)
 	}
 	f.handoverFailed(fmt.Errorf("nothing changed: %w", cause))
+}
+
+// clearNexts tells every box online but N to forget the next master it was told
+// of; a box offline now is told when it comes back (attach).
+func (f *Fleet) clearNexts(to string) {
+	f.mu.Lock()
+	st, _ := f.master()
+	f.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, b := range st.Boxes {
+		if b.Self || b.ID == to || !slices.Contains(b.Caps, CapHandover) {
+			continue
+		}
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			f.control(id, "abort", ctlAbort{}) //nolint:errcheck // offline: told at its next attach
+		}(b.ID)
+	}
+	wg.Wait()
+}
+
+// giveUpCommitted ends a change of master N refused to finish because it no
+// longer had it prepared (it dropped the prepare, or never kept it): N never
+// took the role, so this box stays the master; the secret the commit carried is
+// renewed at the relay.
+func (f *Fleet) giveUpCommitted(h handoverOut) {
+	f.abortHandover(h, fmt.Errorf("%s no longer had the change prepared", h.ToName))
+	go f.rotateSecret()
 }
 
 // finishHandover waits for N to have the role, then steps down: forward only.
@@ -463,11 +519,15 @@ func (f *Fleet) finishHandover(ctx context.Context, h handoverOut) {
 				h.Step = "down"
 				if serr := f.hsave(f.handoverPath(), h); serr != nil {
 					f.handoverFailed(serr)
-					return
+					h.Step = "committed" // N has the role: the next round finds it so again
 				}
 			case errors.Is(err, errNotYet):
 				f.handoverFailed(fmt.Errorf("%s has not confirmed yet: this box stays the master and tries again", h.ToName))
-				f.sendCommit(h)
+				var refused *ctlRefused
+				if cerr := f.sendCommit(h); errors.As(cerr, &refused) && refused.Status == http.StatusGone {
+					f.giveUpCommitted(h)
+					return
+				}
 			default:
 				f.handoverFailed(fmt.Errorf("%s has not confirmed yet: this box stays the master and tries again: %w", h.ToName, err))
 			}
@@ -509,7 +569,10 @@ func (f *Fleet) probeNext(ctx context.Context, h handoverOut) error {
 func (f *Fleet) stepDown(h handoverOut) error {
 	f.relayMu.Lock()
 	defer f.relayMu.Unlock()
-	if _, ok := f.loadPost(); !ok && len(h.Keys) > 0 {
+	f.mu.Lock()
+	_, stillMaster := f.loadMaster()
+	f.mu.Unlock()
+	if _, ok := f.loadPost(); !ok && stillMaster && len(h.Keys) > 0 {
 		p := post{NextMaster: NextMaster{URL: h.URL, CertSHA256: h.CertSHA256, Gen: h.Gen, Name: h.ToName, Until: f.Now().Add(postKeep)}, Keys: h.Keys, Total: len(h.Keys)}
 		if err := f.hsave(f.postPath(), p); err != nil {
 			return err
@@ -594,7 +657,7 @@ func (f *Fleet) control(boxID, op string, body any) ([]byte, error) {
 				Message string `json:"message"`
 			}
 			json.Unmarshal(res.Body, &msg) //nolint:errcheck // an empty message says the status alone
-			return nil, fmt.Errorf("refused (%d): %s", res.Status, cut(msg.Message))
+			return nil, &ctlRefused{Status: res.Status, Message: cut(msg.Message)}
 		}
 		return res.Body, nil
 	case <-t.done:
@@ -672,6 +735,14 @@ func (f *Fleet) sendUnpost() {
 	}
 }
 
+// ctlRefused is a box's refusal of a ctl frame.
+type ctlRefused struct {
+	Status  int
+	Message string
+}
+
+func (e *ctlRefused) Error() string { return fmt.Sprintf("refused (%d): %s", e.Status, e.Message) }
+
 // ---------------------------------------------------------------- a box's side of ctl frames
 
 // obey runs one ctl frame of the master this box dialed (st): the answer, and
@@ -693,6 +764,9 @@ func (f *Fleet) obey(st MemberState, req frame) (frame, func()) {
 			return refuse(http.StatusBadRequest, "malformed")
 		}
 		ready, err := f.takePrepare(st, c)
+		if errors.Is(err, errHandoverBusy) {
+			return refuse(http.StatusServiceUnavailable, err.Error())
+		}
 		if err != nil {
 			return refuse(http.StatusConflict, err.Error())
 		}
@@ -712,7 +786,12 @@ func (f *Fleet) obey(st MemberState, req frame) (frame, func()) {
 			return refuse(http.StatusBadRequest, "malformed")
 		}
 		in, err := f.takeCommit(st, c)
-		if err != nil {
+		switch {
+		case errors.Is(err, errNothingPrepared):
+			return refuse(http.StatusGone, err.Error())
+		case errors.Is(err, errHandoverBusy):
+			return refuse(http.StatusServiceUnavailable, err.Error())
+		case err != nil:
 			return refuse(http.StatusConflict, err.Error())
 		}
 		res, _ := okBody(struct{}{})
@@ -742,7 +821,12 @@ func (f *Fleet) obey(st MemberState, req frame) (frame, func()) {
 // takePrepare checks a prepare and keeps it in handover-in.json: this box stays
 // a member. It answers where the boxes will find it, as a code would.
 func (f *Fleet) takePrepare(st MemberState, c ctlPrepare) (ctlPrepared, error) {
-	if c.Hid == "" || len(c.Hid) > 64 || c.Gen <= st.Gen || !sameURL(c.Relay, st.Relay) || st.FleetID == "" || c.FleetID != st.FleetID {
+	// not while a Join or a Leave changes this box's fleet; never waiting on one either
+	if !f.relayMu.TryLock() {
+		return ctlPrepared{}, errHandoverBusy
+	}
+	defer f.relayMu.Unlock()
+	if c.Hid == "" || len(c.Hid) > 64 || c.Gen <= st.Gen || c.Gen > maxGen || !sameURL(c.Relay, st.Relay) || st.FleetID == "" || c.FleetID != st.FleetID {
 		return ctlPrepared{}, errors.New("this order is not for the fleet this box is in")
 	}
 	if err := validHandBoxes(c.Boxes, st); err != nil {
@@ -754,9 +838,13 @@ func (f *Fleet) takePrepare(st MemberState, c ctlPrepare) (ctlPrepared, error) {
 	f.mu.Lock()
 	_, on := f.master()
 	in, pending := f.loadIn()
+	cur, member := f.loadMember()
 	f.mu.Unlock()
 	if on {
 		return ctlPrepared{}, errIsMaster
+	}
+	if !member || !cur.sameMaster(st) {
+		return ctlPrepared{}, errors.New("this box follows another master now")
 	}
 	if pending && in.Step == "committing" {
 		return ctlPrepared{}, ErrHandoverPending
@@ -827,7 +915,7 @@ func validHandBoxes(boxes []Box, st MemberState) error {
 // takeNext keeps the master this box will follow once it took its key. Not a
 // restart of the tunnel: only Next changes.
 func (f *Fleet) takeNext(st MemberState, n NextMaster) error {
-	if n.Gen <= st.Gen || ValidMasterURL(n.URL) != nil || loopbackHost(hostOf(n.URL)) || !isHex(n.CertSHA256, 32) {
+	if n.Gen <= st.Gen || n.Gen > maxGen || !followable(n.URL, n.CertSHA256) {
 		return errors.New("this is not a master this box could follow")
 	}
 	f.mu.Lock()
@@ -844,6 +932,10 @@ func (f *Fleet) takeNext(st MemberState, n NextMaster) error {
 // takeCommit checks a commit against the prepare kept, and records the secret
 // before anything else: from here on, the switch only goes forward.
 func (f *Fleet) takeCommit(st MemberState, c ctlCommit) (handoverIn, error) {
+	if !f.relayMu.TryLock() {
+		return handoverIn{}, errHandoverBusy
+	}
+	defer f.relayMu.Unlock()
 	f.mu.Lock()
 	ms, on := f.master()
 	in, pending := f.loadIn()
@@ -852,7 +944,7 @@ func (f *Fleet) takeCommit(st MemberState, c ctlCommit) (handoverIn, error) {
 		return handoverIn{}, nil // done already: the commit came again
 	}
 	if !pending || in.Hid != c.Hid || in.Gen != c.Gen || in.Relay != st.Relay {
-		return handoverIn{}, errors.New("no change of master is prepared for this order")
+		return handoverIn{}, errNothingPrepared
 	}
 	if !validSecret(c.Secret) {
 		return handoverIn{}, errors.New("the fleet's secret is malformed")
@@ -883,7 +975,12 @@ func (f *Fleet) finishCommit(in handoverIn) error {
 	if err := f.hsave(f.relayPath(), RelayState{Relay: in.Relay, FleetID: in.FleetID, Secret: in.Secret}); err != nil {
 		return err
 	}
-	self := in.Boxes[slices.IndexFunc(in.Boxes, func(b Box) bool { return b.Self })]
+	i := slices.IndexFunc(in.Boxes, func(b Box) bool { return b.Self })
+	if i < 0 { // not a file this box wrote: dropped, so that it is not read at every start
+		f.Log("fleet: handover-in.json names no new master; it is dropped", f.hremove(f.handoverInPath()))
+		return errors.New("handover-in.json names no new master")
+	}
+	self := in.Boxes[i]
 	pending := []string{}
 	for _, b := range in.Boxes {
 		if !b.Self {
@@ -986,7 +1083,7 @@ func movedTo(st MemberState, resp *http.Response) *NextMaster {
 		return nil
 	}
 	var n NextMaster
-	if json.Unmarshal(data, &n) != nil || n.Gen <= st.Gen || ValidMasterURL(n.URL) != nil || loopbackHost(hostOf(n.URL)) || !isHex(n.CertSHA256, 32) {
+	if json.Unmarshal(data, &n) != nil || n.Gen <= st.Gen || n.Gen > maxGen || !followable(n.URL, n.CertSHA256) {
 		return nil
 	}
 	n.Name = cut(n.Name)
@@ -1072,8 +1169,35 @@ func (f *Fleet) dropStaleOut() {
 	}
 }
 
+// resumeIn finishes a commit a failed step left half done, and asks the relay
+// again for a secret it failed to renew: every minute, from the watch.
+func (f *Fleet) resumeIn() {
+	f.mu.Lock()
+	in, ok := f.loadIn()
+	st, on := f.master()
+	f.mu.Unlock()
+	if ok && in.Step == "committing" {
+		if err := f.finishCommit(in); err != nil {
+			f.Log("fleet: taking the master role stopped; it goes on in a minute", err)
+		}
+	}
+	if on && st.SecretRotation == "failed" {
+		f.ho.mu.Lock()
+		due := f.Now().Sub(f.ho.rotAt) >= rotateRetry
+		if due {
+			f.ho.rotAt = f.Now()
+		}
+		f.ho.mu.Unlock()
+		if due {
+			go f.rotateSecret()
+		}
+	}
+}
+
 // expireIn drops a prepare never committed, after inKeep.
 func (f *Fleet) expireIn() {
+	f.relayMu.Lock() // a commit (under relayMu too) never loses its file to the expiry
+	defer f.relayMu.Unlock()
 	f.mu.Lock()
 	in, ok := f.loadIn()
 	f.mu.Unlock()
@@ -1102,7 +1226,7 @@ func (f *Fleet) rotateSecret() {
 		state = "unsupported"
 	case err != nil:
 		state = "failed"
-		f.Log("fleet: the relay did not give the fleet a new secret; this box tries again at its next start", err)
+		f.Log("fleet: the relay did not give the fleet a new secret; this box tries again", err)
 	default:
 		rs.Secret = secret
 		if err := f.saveRelay(rs); err != nil {
@@ -1152,4 +1276,14 @@ func hostOf(raw string) string {
 		return ""
 	}
 	return u.Hostname()
+}
+
+// followable is an address and fingerprint a box may follow: the master's address
+// on the relay's private network, an IP, and its certificate's sha256.
+func followable(rawURL, fp string) bool {
+	if len(rawURL) > 512 || ValidMasterURL(rawURL) != nil || fp != strings.ToLower(fp) || !isHex(fp, 32) {
+		return false
+	}
+	host := hostOf(rawURL)
+	return net.ParseIP(host) != nil && !loopbackHost(host)
 }

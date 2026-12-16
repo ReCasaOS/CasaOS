@@ -25,6 +25,7 @@ func (f *Fleet) watchOffline(ctx context.Context) {
 			f.checkOffline()
 			f.expireIn()
 			f.dropStaleOut()
+			f.resumeIn()
 			f.expireQueue()
 			f.kickQueue()
 		}
