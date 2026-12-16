@@ -923,9 +923,10 @@ func TestACancelNeedsAChangeOfMasterAtCommitted(t *testing.T) {
 	}
 }
 
-// N comes back after the cancel, its commit kept: it makes itself a master, but
-// alone: the relay refuses its secret, O stays the master with its guards off,
-// and no box follows N, not even one that was away during the cancel.
+// N comes back after the cancel, its commit kept: the relay refuses the secret
+// the commit carried, so N drops it and goes back to O as a box of its; O stays
+// the master with its guards off, and no box follows N, not even one that was
+// away during the cancel.
 func TestANewMasterBackAfterACancelIsRefused(t *testing.T) {
 	l, o, n, m := fleetOf(t)
 	h := goneAfterCommit(t, l, o, n, true)
@@ -940,12 +941,13 @@ func TestANewMasterBackAfterACancelIsRefused(t *testing.T) {
 	silentMaster.Store(int64(300 * time.Millisecond))
 	t.Cleanup(func() { silentMaster.Store(int64(time.Hour)) })
 	n = l.box("grenier", n.ip)
-	waitAll(t, "N a master again", func() bool { _, on := n.f.MasterStatus(); return on })
-	// polled slowly: on Windows, a file read while N renames it fails the rename, and the rotation is not tried again soon
-	waitAll(t, "the relay to refuse N's secret", func() bool {
-		time.Sleep(100 * time.Millisecond)
-		st, _ := n.f.loadMaster()
-		return st.SecretRotation == "failed"
+	nID := boxID(o.f, "grenier")
+	waitAll(t, "N back on O, its commit dropped", func() bool {
+		time.Sleep(100 * time.Millisecond) // on Windows, a read while N renames the file fails the rename
+		_, on := n.f.MasterStatus()
+		_, in := n.f.loadIn()
+		ns, _ := n.f.loadMember()
+		return !on && !in && ns.MasterURL == "https://"+o.ip && online(o.f, nID)()
 	})
 	m = l.box("cave", m.ip)
 	waitAll(t, "M back on O, N forgotten", func() bool {
@@ -959,9 +961,8 @@ func TestANewMasterBackAfterACancelIsRefused(t *testing.T) {
 	if _, on := o.f.MasterStatus(); !on || o.f.handoverPending() {
 		t.Fatal("O is no longer a plain master")
 	}
-	// the prepare N kept is never committed by O again
-	if rs, _ := n.f.loadRelay(); rs.Secret == "" {
-		t.Fatal("N has no secret at all")
+	if _, ok := n.f.loadRelay(); ok {
+		t.Fatal("N kept the secret of the cancelled change")
 	}
 }
 

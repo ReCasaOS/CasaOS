@@ -127,6 +127,9 @@ type handoverIn struct {
 	NetAddr    string    `json:"net_addr"`
 	Step       string    `json:"step"` // prepared | committing
 	At         time.Time `json:"at"`
+	// Prev is member.json as it was at the prepare: what this box goes back to
+	// when the old master cancelled the change while this box was away.
+	Prev *MemberState `json:"prev,omitempty"`
 }
 
 // post is moved.json, on O once it stepped down: where the master went, for the
@@ -1152,7 +1155,7 @@ func (f *Fleet) takePrepare(st MemberState, c ctlPrepare) (ctlPrepared, error) {
 	ready := ctlPrepared{URL: relayAddress(ns.Addr, port), CertSHA256: fp}
 	from := c.Boxes[indexOf(c.Boxes, c.From)]
 	in = handoverIn{Hid: c.Hid, Gen: c.Gen, From: c.From, FromName: cut(from.Name), Boxes: c.Boxes, Relay: st.Relay, FleetID: st.FleetID, SelfKey: st.Key,
-		URL: ready.URL, CertSHA256: ready.CertSHA256, NetAddr: ns.Addr, Step: "prepared", At: f.Now()}
+		URL: ready.URL, CertSHA256: ready.CertSHA256, NetAddr: ns.Addr, Step: "prepared", At: f.Now(), Prev: &cur}
 	if err := f.hsave(f.handoverInPath(), in); err != nil {
 		return ctlPrepared{}, err
 	}
@@ -1305,6 +1308,72 @@ func (f *Fleet) finishCommit(in handoverIn) error {
 	return nil
 }
 
+// resumeCommit finishes a commit kept by this box, at a start or a minute after a
+// failed step, once the relay says the secret it carried still opens the fleet:
+// a sure no means the old master went on without this box (it cancelled the
+// change), and the commit is dropped; a doubt waits for the next try.
+func (f *Fleet) resumeCommit(in handoverIn) error {
+	ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
+	_, err := f.RelayAPI.FleetNodes(ctx, in.Relay, in.FleetID, in.Secret)
+	cancel()
+	switch {
+	case err == nil:
+		return f.finishCommit(in)
+	case errors.Is(err, ErrRelayAuth), errors.Is(err, ErrRelayFleetGone):
+		f.relayMu.Lock()
+		defer f.relayMu.Unlock()
+		if now, ok := f.loadIn(); ok && now.Hid == in.Hid && now.Step == "committing" {
+			return f.dropCommit(now, err)
+		}
+		return nil
+	}
+	return fmt.Errorf("the relay did not say whether the commit still holds: %w", err)
+}
+
+// dropCommit undoes what finishCommit wrote of a commit the old master
+// cancelled: master.json and relay.json of this change go, member.json names the
+// old master again, the commit record last. Each step idempotent. The caller
+// holds relayMu.
+func (f *Fleet) dropCommit(in handoverIn, cause error) error {
+	f.Log("fleet: the old master cancelled this change of master; this box stays where it was", cause)
+	if in.Prev == nil {
+		return errors.New("handover-in.json keeps no master to go back to")
+	}
+	f.mu.Lock()
+	st, on := f.master()
+	var tunnels map[string]*tunnel
+	if on && st.Gen == in.Gen && st.PostTo == in.From {
+		if err := f.hremove(f.masterPath()); err != nil {
+			f.mu.Unlock()
+			return err
+		}
+		tunnels, f.tunnels, f.offline = f.tunnels, map[string]*tunnel{}, map[string]bool{}
+	}
+	f.mu.Unlock()
+	for _, t := range tunnels {
+		t.close()
+	}
+	if rs, ok := f.loadRelay(); ok && rs.Secret == in.Secret {
+		if err := f.hremove(f.relayPath()); err != nil {
+			return err
+		}
+	}
+	f.mu.Lock()
+	m, ok := f.loadMember()
+	f.mu.Unlock()
+	if !ok || m.MasterURL != in.Prev.MasterURL {
+		if err := f.hsave(f.memberPath(), *in.Prev); err != nil {
+			return err
+		}
+	}
+	if err := f.hremove(f.handoverInPath()); err != nil {
+		return err
+	}
+	f.m.drop()
+	f.pokeMember()
+	return nil
+}
+
 // takeAbort drops a prepared change of master; with no hid, it only forgets the
 // next master this box was told of (a master clearing a pointer gone stale).
 func (f *Fleet) takeAbort(st MemberState, c ctlAbort) {
@@ -1440,7 +1509,7 @@ func (f *Fleet) resumeHandover(ctx context.Context) {
 		}
 	}
 	if in, ok := f.loadIn(); ok && in.Step == "committing" {
-		if err := f.finishCommit(in); err != nil {
+		if err := f.resumeCommit(in); err != nil {
 			f.Log("fleet: taking the master role stopped; it goes on at the next start", err)
 		}
 	}
@@ -1476,7 +1545,7 @@ func (f *Fleet) resumeIn() {
 	st, on := f.master()
 	f.mu.Unlock()
 	if ok && in.Step == "committing" {
-		if err := f.finishCommit(in); err != nil {
+		if err := f.resumeCommit(in); err != nil {
 			f.Log("fleet: taking the master role stopped; it goes on in a minute", err)
 		}
 	}
