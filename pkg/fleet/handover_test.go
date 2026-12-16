@@ -97,7 +97,7 @@ func (l *lab) box(name, ip string) *labBox {
 	l.mu.Unlock()
 	if b == nil {
 		cert, key := makeCert(t, name, false, nil, nil)
-		b = &labBox{name: name, ip: ip, root: t.TempDir(), cert: cert, key: key}
+		b = &labBox{name: name, ip: ip, root: labRoot(t), cert: cert, key: key}
 		certFile := filepath.Join(b.root, "gateway.crt")
 		if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}), 0o600); err != nil {
 			t.Fatal(err)
@@ -179,6 +179,25 @@ func (b *labBox) stop() {
 	b.f.relayMu.Unlock() //nolint:staticcheck // an empty section: waiting is the point
 	b.f.mu.Lock()
 	b.f.mu.Unlock() //nolint:staticcheck // as above
+}
+
+// labRoot is a box's disk. A box stopped by the lab is a process that would be
+// dead: a goroutine of it may still write a moment, so the disk goes with a
+// few tries, and what stays is the system's temp folder's to clean.
+func labRoot(t *testing.T) string {
+	root, err := os.MkdirTemp("", "fleetlab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for range 20 {
+			if os.RemoveAll(root) == nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	})
+	return root
 }
 
 // restart is the crash of a box and its next start, on the same disk.
