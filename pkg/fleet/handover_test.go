@@ -1435,3 +1435,37 @@ func TestAPostThatCannotBeRemovedIsToldAgain(t *testing.T) {
 	}
 	l.setHook(nil)
 }
+
+// A commit taken up again after a failed step keeps master.json as it is now,
+// boxes' hellos included: it is not written again.
+func TestACommitTakenUpAgainDoesNotRewriteMasterJSON(t *testing.T) {
+	l, o, n, _ := fleetOf(t)
+	first := n
+	refused, rewrote := 0, false
+	l.setHook(func(box, what string) error {
+		if box != "grenier" {
+			return nil
+		}
+		if what == "member.json" {
+			if in, ok := first.f.loadIn(); ok && in.Step == "committing" && refused < 2 {
+				refused++
+				return errCut
+			}
+		}
+		if what == "master.json" && refused > 0 {
+			rewrote = true
+		}
+		return nil
+	})
+	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
+		t.Fatal(err)
+	}
+	waitSettled(t, l)
+	l.mu.Lock()
+	r, w := refused, rewrote
+	l.hook = nil
+	l.mu.Unlock()
+	if r < 2 || w {
+		t.Fatalf("%d refusals, master.json written again: %v", r, w)
+	}
+}

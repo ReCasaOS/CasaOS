@@ -1274,17 +1274,17 @@ func (f *Fleet) finishCommit(in handoverIn) error {
 			pending = append(pending, b.ID)
 		}
 	}
-	f.mu.Lock()
-	cur, on := f.master()
-	f.mu.Unlock()
 	st := MasterState{Enabled: true, Address: in.URL, Boxes: in.Boxes, Relay: in.Relay, FleetID: in.FleetID, NetAddr: in.NetAddr, Gen: in.Gen,
 		Received: &Received{From: in.FromName, At: in.At}, Pending: pending, PostTo: in.From, SecretRotation: "pending"} // renewed once handover-in.json is gone
-	if on && cur.Gen == in.Gen { // written already, before a crash: what changed since stays
-		st = cur
-	}
-	if err := f.hsave(f.masterPath(), st); err != nil {
+	// read and written under f.mu: a box attaching meanwhile records its hello in the same file
+	f.mu.Lock()
+	if cur, on := f.master(); on && cur.Gen == in.Gen {
+		st = cur // written already, before a stop: what changed since stays, not written again
+	} else if err := f.hsave(f.masterPath(), st); err != nil {
+		f.mu.Unlock()
 		return err
 	}
+	f.mu.Unlock()
 	code, err := f.code(st, self, in.SelfKey, "")
 	if err != nil {
 		return err
