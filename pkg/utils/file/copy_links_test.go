@@ -75,17 +75,18 @@ func TestCopyDirOfEachSetGoesPastALinkToNothing(t *testing.T) {
 }
 
 // "skip" leaves what is already at the destination: a link to nothing there was never to be
-// copied, and is not an error.
-func TestCopyDirSkipsALinkToNothingAlreadyAtTheDestination(t *testing.T) {
+// copied, and is not an error. (copyDir skips a folder already there before reaching it, so
+// copyFile is called alone.)
+func TestCopyFileSkipsALinkToNothingAlreadyAtTheDestination(t *testing.T) {
 	root, sets := backupsWithABrokenLink(t)
-	if err := os.MkdirAll(root+"/to/02", 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(root+"/to/02/latest", []byte("kept"), 0o644); err != nil {
+	if err := os.WriteFile(root+"/to/latest", []byte("kept"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := CopyDirContext(context.Background(), sets[1], root+"/to", "skip"); err != nil {
-		t.Errorf("CopyDirContext() = %v, want nil", err)
+	if err := copyFile(context.Background(), sets[1]+"/latest", root+"/to", "skip"); err != nil {
+		t.Errorf("copyFile() = %v, want nil", err)
+	}
+	if err := copyFile(context.Background(), sets[1]+"/latest", root+"/to", "overwrite"); !errors.Is(err, ErrLinkBroken) {
+		t.Errorf("copyFile() overwrite = %v, want ErrLinkBroken", err)
 	}
 }
