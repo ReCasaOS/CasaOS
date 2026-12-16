@@ -1302,6 +1302,9 @@ func (f *Fleet) finishCommit(in handoverIn) error {
 	f.mu.Lock()
 	f.started, f.offline = time.Time{}, map[string]bool{} // the boxes come over: the offline alert's grace starts again
 	f.mu.Unlock()
+	f.backupMu.Lock()
+	f.backupGone = nil // a box this one left as master earlier is a box of its again
+	f.backupMu.Unlock()
 	f.note(JournalEntry{Kind: KindHandoverIn, Name: in.FromName})
 	f.m.drop()
 	f.pokeMember()

@@ -1484,3 +1484,30 @@ func TestABoxWithoutAFleetIDAsksForANewCode(t *testing.T) {
 		t.Fatalf("%d %s", res.Status, res.Body)
 	}
 }
+
+// The role goes to N and comes back to O: O reads its boxes' backups again,
+// none of them is left as gone from its first time as master.
+func TestAMasterAgainReadsItsBoxesBackups(t *testing.T) {
+	l, o, n, _ := fleetOf(t)
+	mID := boxID(o.f, "cave")
+	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitSettled(t, l); got != "grenier" {
+		t.Fatalf("master is %s", got)
+	}
+	oID := boxID(n.f, "salon")
+	waitAll(t, "O's caps on N", func() bool { return boxStatus(t, n.f, oID).Caps != nil })
+	if err := n.f.Handover(oID); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitSettled(t, l); got != "salon" {
+		t.Fatalf("master is %s", got)
+	}
+	o.f.backupMu.Lock()
+	gone := o.f.backupGone[mID]
+	o.f.backupMu.Unlock()
+	if gone {
+		t.Fatal("M is still gone for O's backups")
+	}
+}
