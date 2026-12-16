@@ -521,7 +521,8 @@ func TestThePostAnswersOnlyItsBoxes(t *testing.T) {
 			t.Fatalf("%q: %d %q", c.auth, w.Code, w.Header().Get(movedHeader))
 		}
 	}
-	// expired: gone
+	// expired: gone (the box stopped first: its watch reads the clock)
+	o.stop()
 	o.f.Now = func() time.Time { return time.Now().Add(postKeep + time.Hour) }
 	if o.f.movedFor("Fleet b1:k1") != "" || exists(t, o.f.postPath()) {
 		t.Fatal("an expired post still answers")
