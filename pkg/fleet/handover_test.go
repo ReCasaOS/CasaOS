@@ -1316,3 +1316,23 @@ func TestAClearForgetsOnlyTheNextMastersItNames(t *testing.T) {
 		t.Fatal("the stale notice stayed")
 	}
 }
+
+// A post left by an earlier change of master is replaced, not reused: a box
+// away is sent to the new master.
+func TestAnOldPostIsReplaced(t *testing.T) {
+	_, o, n, m := fleetOf(t)
+	mID := boxID(o.f, "cave")
+	m.stop()
+	old := post{NextMaster: NextMaster{URL: "https://100.64.0.66", CertSHA256: strings.Repeat("cd", 32), Gen: 0, Name: "old", Until: o.f.Now().Add(time.Hour)}, Keys: map[string]string{"0123456789abcdef": KeyHash("x")}, Total: 1}
+	if err := saveJSON(o.f.postPath(), old); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
+		t.Fatal(err)
+	}
+	waitAll(t, "O a box of N", func() bool { _, on := o.f.MasterStatus(); _, out := o.f.loadOut(); return !on && !out })
+	p, ok := o.f.loadPost()
+	if !ok || p.URL != "https://"+n.ip || p.Keys[mID] == "" {
+		t.Fatalf("the post is %+v", p)
+	}
+}

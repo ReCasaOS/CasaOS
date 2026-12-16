@@ -840,7 +840,8 @@ func (f *Fleet) stepDown(h handoverOut) error {
 	f.mu.Lock()
 	_, stillMaster := f.loadMaster()
 	f.mu.Unlock()
-	if _, ok := f.loadPost(); !ok && stillMaster && len(h.Keys) > 0 {
+	// a post of this change is kept as written (a step-down started again); one of an earlier change is replaced
+	if p, ok := f.loadPost(); (!ok || p.Gen != h.Gen) && stillMaster && len(h.Keys) > 0 {
 		p := post{NextMaster: NextMaster{URL: h.URL, CertSHA256: h.CertSHA256, Gen: h.Gen, Name: h.ToName, Until: f.Now().Add(postKeep)}, Keys: h.Keys, Total: len(h.Keys)}
 		if err := f.hsave(f.postPath(), p); err != nil {
 			return err
