@@ -864,6 +864,10 @@ func TestACancelSaysWhenTheRelayCannotRenewTheSecret(t *testing.T) {
 	if err := o.f.CancelHandover(false); !errors.Is(err, ErrCancelNoRenewal) {
 		t.Fatalf("got %v", err)
 	}
+	// a secret the relay never took is not kept: the next cancel checks N again
+	if rs, _ := o.f.loadRelay(); rs.NextSecret != "" {
+		t.Fatal("next_secret kept after a sure refusal")
+	}
 	if now, ok := o.f.loadOut(); !ok || now.Step != "committed" || now.Hid != h.Hid {
 		t.Fatalf("the change of master is %+v", now)
 	}
@@ -1003,7 +1007,8 @@ func TestACutDuringACancelLeavesOneMaster(t *testing.T) {
 func TestACancelWhoseRenewalAnswerIsLostGoesOn(t *testing.T) {
 	l, o, n, _ := fleetOf(t)
 	h := goneAfterCommit(t, l, o, n, false)
-	l.relay.set(func(r *fakeRelay) { r.loseAnswers = 1 })
+	// the answer lost, then the check with the new secret fails too: still doubt, never back to waiting on N
+	l.relay.set(func(r *fakeRelay) { r.loseAnswers, r.failRetries = 1, 1 })
 	if err := o.f.CancelHandover(false); err == nil {
 		t.Fatal("a lost answer said the cancel was done")
 	}

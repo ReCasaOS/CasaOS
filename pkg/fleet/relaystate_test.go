@@ -100,6 +100,7 @@ type fakeRelay struct {
 	secret                 string // the fleet's secret now, testSecret when empty
 	rotations              int    // the renewals done
 	loseAnswers            int    // so many renewals switch the secret, then answer 502 (the answer lost)
+	failRetries            int    // so many asks with the new secret already in place answer 502
 }
 
 // boxKeyPut is one PUT .../nodes/{node}/box-key the fake relay received.
@@ -197,6 +198,11 @@ func newFakeRelay(t *testing.T) *fakeRelay {
 			}
 			if json.NewDecoder(req.Body).Decode(&body) != nil || !isHex(body.Secret, 32) {
 				jsonReply(w, http.StatusBadRequest, map[string]any{"error": "secret: 64 lowercase hex digits"})
+				return
+			}
+			if body.Secret == cur && r.failRetries > 0 {
+				r.failRetries--
+				w.WriteHeader(http.StatusBadGateway)
 				return
 			}
 			if body.Secret != cur {

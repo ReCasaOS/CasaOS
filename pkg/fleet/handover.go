@@ -1510,17 +1510,38 @@ func (f *Fleet) renewSecret(rs RelayState) error {
 			return err
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
-	defer cancel()
-	err := f.RelayAPI.RotateSecret(ctx, rs.Relay, rs.FleetID, rs.Secret, rs.NextSecret)
-	if errors.Is(err, ErrRelayAuth) && f.RelayAPI.RotateSecret(ctx, rs.Relay, rs.FleetID, rs.NextSecret, rs.NextSecret) == nil {
-		err = nil // asked before, its answer lost: the new one opens the fleet already
+	ask := func(bearer string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
+		defer cancel()
+		return f.RelayAPI.RotateSecret(ctx, rs.Relay, rs.FleetID, bearer, rs.NextSecret)
+	}
+	err := ask(rs.Secret)
+	if errors.Is(err, ErrRelayAuth) {
+		// asked before, its answer lost? the new one then opens the fleet already
+		switch again := ask(rs.NextSecret); {
+		case again == nil:
+			err = nil
+		case !sureUnchanged(again):
+			err = fmt.Errorf("the relay's answer leaves the secret in doubt: %w", again)
+		}
 	}
 	if err != nil {
+		if sureUnchanged(err) { // the relay says the secret did not become next: it is not kept
+			rs.NextSecret = ""
+			if serr := f.hsave(f.relayPath(), rs); serr != nil {
+				f.Log("fleet: cannot drop a secret the relay never took", serr)
+			}
+		}
 		return err
 	}
 	rs.Secret, rs.NextSecret = rs.NextSecret, ""
 	return f.hsave(f.relayPath(), rs)
+}
+
+// sureUnchanged says the relay's answer is sure the fleet's secret did not become
+// the one this box asked for; any other error leaves it in doubt.
+func sureUnchanged(err error) bool {
+	return errors.Is(err, ErrRelayNoRotation) || errors.Is(err, ErrRelayAuth) || errors.Is(err, ErrRelayFleetGone) || errors.Is(err, errRotateMalformed)
 }
 
 // renewState is what a renewal's outcome records in master.json.
