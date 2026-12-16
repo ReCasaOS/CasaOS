@@ -96,6 +96,8 @@ func (f *Fleet) tenureNow() int {
 
 // newTenure ends the polls of the role this box leaves: their answers are dropped.
 func (f *Fleet) newTenure() {
+	f.tenureMu.Lock() // waits for the alerts going out: none of the tenure ending goes out after it
+	defer f.tenureMu.Unlock()
 	f.backupMu.Lock()
 	f.backupTenure++
 	f.backupMu.Unlock()
@@ -117,6 +119,9 @@ func (f *Fleet) alertBackups(b *BoxBackups) {
 	if b.Error != "" {
 		return
 	}
+	// the tenure checked below stays the current one until the alerts went out
+	f.tenureMu.RLock()
+	defer f.tenureMu.RUnlock()
 	type call struct {
 		key, sentence string
 		problem       bool

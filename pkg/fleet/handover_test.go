@@ -1723,3 +1723,37 @@ func TestACancelThatCannotDropItsProposedSecretChecksNAgain(t *testing.T) {
 		t.Fatal("O is not the master")
 	}
 }
+
+// An alert of a poll goes out whole before the tenure it was checked in ends,
+// and none of an ended tenure goes out after.
+func TestABackupAlertAndAChangeOfTenureDoNotCross(t *testing.T) {
+	f := New(t.TempDir())
+	inside, release := make(chan struct{}), make(chan struct{})
+	var sent atomic.Int32
+	f.BackupProblem = func(key, sentence string, problem bool) {
+		if sent.Add(1) == 1 {
+			close(inside)
+			<-release
+		}
+	}
+	failed := func(tenure int) BoxBackups {
+		return BoxBackups{BoxID: "b1", Name: "cave", Online: true, State: "failed", tenure: tenure, Couples: []Couple{{App: "app", Destination: "dest", State: "failed"}}}
+	}
+	old := f.tenureNow()
+	go func() { b := failed(old); f.alertBackups(&b) }()
+	<-inside
+	changed := make(chan struct{})
+	go func() { f.newTenure(); close(changed) }()
+	select {
+	case <-changed:
+		t.Fatal("the tenure changed while one of its alerts went out")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	<-changed
+	b := failed(old)
+	f.alertBackups(&b)
+	if n := sent.Load(); n != 1 {
+		t.Fatalf("%d alerts went out, one of them of an ended tenure", n)
+	}
+}

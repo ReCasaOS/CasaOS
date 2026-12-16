@@ -1342,8 +1342,8 @@ func (f *Fleet) finishCommit(in handoverIn) error {
 	f.mu.Unlock()
 	f.backupMu.Lock()
 	f.backupGone = nil // a box this one left as master earlier is a box of its again
-	f.backupTenure++   // a poll of that earlier time says nothing now
 	f.backupMu.Unlock()
+	f.newTenure() // a poll of that earlier time says nothing now
 	f.note(JournalEntry{Kind: KindHandoverIn, Name: in.FromName})
 	f.m.drop()
 	f.pokeMember()

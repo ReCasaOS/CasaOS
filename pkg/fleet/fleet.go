@@ -59,6 +59,7 @@ type Fleet struct {
 	backupProblems map[string]string
 	backupGone     map[string]bool // the boxes removed: a poll on its way stores and says nothing
 	backupTenure   int             // counts this box's changes of role: a poll started in an earlier one stores and says nothing
+	tenureMu       sync.RWMutex    // a poll's alerts go out under it read; a change of tenure takes it whole
 	backupWake     chan string     // a box to poll soon: its tunnel just attached
 	// the master polls its online boxes every backupEvery, the first time backupFirst after it
 	// starts (its tunnels come back meanwhile), and a box backupSettle after its tunnel attached
