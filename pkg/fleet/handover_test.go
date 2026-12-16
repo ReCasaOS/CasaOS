@@ -60,9 +60,8 @@ func newLab(t *testing.T) *lab {
 	// goroutine of its own may still read them as a test ends
 	labWaits.Do(func() { ctlWait, handoverRetry = 3*time.Second, 100*time.Millisecond })
 	silentMaster.Store(int64(time.Hour))
-	we := watchEvery
-	t.Cleanup(func() { watchEvery = we })
-	watchEvery = 200 * time.Millisecond
+	t.Cleanup(func() { watchEvery.Store(int64(time.Minute)) })
+	watchEvery.Store(int64(200 * time.Millisecond))
 	return &lab{t: t, relay: newFakeRelay(t), ports: map[string]string{}, boxes: map[string]*labBox{}}
 }
 
