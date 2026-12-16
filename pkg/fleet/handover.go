@@ -764,6 +764,9 @@ func (f *Fleet) cancelHandover(h handoverOut) error {
 		}
 		switch {
 		case err == nil:
+		case errors.Is(err, ErrRelayNoRotation) && h.NoRenewal && rs.NextSecret != "":
+			// a secret proposed earlier kept N from being checked: N is checked now, before the cancel ends
+			return fmt.Errorf("the cancel goes on once the new master is checked: %w", err)
 		case errors.Is(err, ErrRelayNoRotation) && h.NoRenewal:
 		case errors.Is(err, ErrRelayNoRotation):
 			return back(ErrCancelNoRenewal)
@@ -1664,7 +1667,7 @@ func (f *Fleet) renewSecret(rs RelayState, forHid string) error {
 		if sureUnchanged(err) { // the relay says the secret did not become next: it is not kept
 			rs.NextSecret = ""
 			if serr := f.hsave(f.relayPath(), rs); serr != nil {
-				f.Log("fleet: cannot drop a secret the relay never took", serr)
+				return fmt.Errorf("%w: %w", errNextSecretKept, serr)
 			}
 		}
 		return err
@@ -1672,6 +1675,10 @@ func (f *Fleet) renewSecret(rs RelayState, forHid string) error {
 	rs.Secret, rs.NextSecret, rs.RenewedFor = rs.NextSecret, "", forHid
 	return f.hsave(f.relayPath(), rs)
 }
+
+// errNextSecretKept: the relay kept the old secret, but this box could not drop
+// the one it proposed from relay.json. Not a sure answer: whoever asked tries again.
+var errNextSecretKept = errors.New("the relay kept the fleet's secret, but this box could not record it")
 
 // sureUnchanged says the relay's answer is sure the fleet's secret did not become
 // the one this box asked for; any other error leaves it in doubt.

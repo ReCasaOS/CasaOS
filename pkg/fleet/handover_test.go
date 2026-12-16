@@ -44,6 +44,8 @@ type lab struct {
 	hook func(box, what string) error
 	// unreachable: the private-network addresses no box can dial now
 	unreachable map[string]bool
+	// dials: the private-network dials made, by address
+	dials map[string]int
 }
 
 // reach makes the box at ip unreachable (false) or reachable again.
@@ -125,7 +127,12 @@ func (l *lab) box(name, ip string) *labBox {
 		if addr == "127.0.0.1:443" {
 			to, ok = l.ports[ip+":443"]
 		}
-		if host, _, _ := net.SplitHostPort(addr); l.unreachable[host] {
+		host, _, _ := net.SplitHostPort(addr)
+		if l.dials == nil {
+			l.dials = map[string]int{}
+		}
+		l.dials[host]++
+		if l.unreachable[host] {
 			ok = false
 		}
 		l.mu.Unlock()
@@ -1665,5 +1672,54 @@ func TestSyncDirFailsOnAMissingFolder(t *testing.T) {
 	}
 	if err := syncDir(t.TempDir()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A cancel whose relay kept the secret but whose box could not drop the secret
+// it proposed does not end on it: it says so, keeps trying, and checks N again
+// once the proposed secret is gone, before it ends.
+func TestACancelThatCannotDropItsProposedSecretChecksNAgain(t *testing.T) {
+	l, o, n, _ := fleetOf(t)
+	goneAfterCommit(t, l, o, n, false)
+	l.relay.set(func(r *fakeRelay) { r.rotates = false })
+	relayWrites := 0
+	l.setHook(func(box, what string) error {
+		if box == "salon" && what == "relay.json" {
+			if relayWrites++; relayWrites > 1 { // the proposal is written, dropping it fails
+				return errors.New("injected write failure")
+			}
+		}
+		return nil
+	})
+	err := o.f.CancelHandover(true)
+	if err == nil || errors.Is(err, ErrRelayNoRotation) || !strings.Contains(err.Error(), "could not record it") {
+		t.Fatalf("got %v", err)
+	}
+	if rs, _ := o.f.loadRelay(); rs.NextSecret == "" {
+		t.Fatal("the proposed secret was dropped though its write failed")
+	}
+	if h, ok := o.f.loadOut(); !ok || h.Step != "cancelling" {
+		t.Fatalf("the cancel is %+v", h)
+	}
+	l.mu.Lock()
+	before := l.dials[n.ip]
+	l.mu.Unlock()
+	l.setHook(nil)
+	waitAll(t, "the cancel to end", func() bool {
+		time.Sleep(100 * time.Millisecond) // on Windows, a read while O renames the file fails the rename
+		_, out := o.f.loadOut()
+		return !out
+	})
+	if rs, _ := o.f.loadRelay(); rs.NextSecret != "" {
+		t.Fatal("next_secret kept after a sure refusal")
+	}
+	l.mu.Lock()
+	after := l.dials[n.ip]
+	l.mu.Unlock()
+	if after == before {
+		t.Fatal("the cancel ended without checking N once the proposed secret was gone")
+	}
+	if _, on := o.f.MasterStatus(); !on {
+		t.Fatal("O is not the master")
 	}
 }
