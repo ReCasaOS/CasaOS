@@ -1006,6 +1006,9 @@ func (f *Fleet) sendUnpost() {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.stopping() { // the service stops: the next attach tells the post again
+		return
+	}
 	if st, on := f.master(); on {
 		st.PostTo = ""
 		if err := f.saveMaster(st); err != nil {
@@ -1670,10 +1673,7 @@ func renewState(err error) string {
 func (f *Fleet) rotateSecret() {
 	f.relayMu.Lock()
 	defer f.relayMu.Unlock()
-	f.ho.mu.Lock()
-	stopped := f.ho.ctx != nil && f.ho.ctx.Err() != nil
-	f.ho.mu.Unlock()
-	if stopped { // the service stops: the next start asks again
+	if f.stopping() { // the service stops: the next start asks again
 		return
 	}
 	if _, ok := f.loadOut(); ok { // a change of master owns the secret: the one handed over must stay the relay's
@@ -1702,6 +1702,13 @@ func (f *Fleet) rotateSecret() {
 			f.Log("fleet: cannot record the secret's rotation", err)
 		}
 	}
+}
+
+// stopping says the service is stopping: a background write is left to the next start.
+func (f *Fleet) stopping() bool {
+	f.ho.mu.Lock()
+	defer f.ho.mu.Unlock()
+	return f.ho.ctx != nil && f.ho.ctx.Err() != nil
 }
 
 // handoverStatus is O's change of master for the status, nil when there is none.
