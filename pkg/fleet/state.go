@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/ReCasaOS/CasaOS/pkg/utils/file"
@@ -31,6 +32,35 @@ type Box struct {
 	// NeedsRecode: the master changed relay since this box's code was made, so the box
 	// still looks for it on the old relay's network; cleared by RotateCode.
 	NeedsRecode bool `json:"needs_recode,omitempty"`
+	// Caps are what the box's core said it can do in its last hello (CapHandover), known ones only.
+	Caps []string `json:"caps,omitempty"`
+	// NodeName is the box's name on the relay's private network when it is not
+	// nodeName(ID): a box that was the fleet's master keeps the name it took then
+	// (its hostname). Set from the master's own word only, never from a hello: a
+	// box naming its node could make "remove this box" take another one off.
+	NodeName string `json:"node_name,omitempty"`
+}
+
+// CapHandover: the box follows a change of master (the ctl frames, and the next master it is told of).
+const CapHandover = "handover"
+
+// knownCaps keeps the caps a hello says that this core knows, each once.
+func knownCaps(said []string) []string {
+	var out []string
+	for _, c := range said {
+		if c == CapHandover && !slices.Contains(out, c) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// node is the box's name on the relay's private network.
+func (b Box) node() string {
+	if b.NodeName != "" {
+		return b.NodeName
+	}
+	return nodeName(b.ID, "")
 }
 
 // MasterState is master.json. Over a relay, it names the relay and the fleet

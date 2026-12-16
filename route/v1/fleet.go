@@ -474,6 +474,8 @@ func fail(ctx echo.Context, status int, err error) error {
 	msg := err.Error()
 	var busy *fleet.RelayBusyError
 	switch {
+	case errors.Is(err, fleet.ErrHandoverPending):
+		status = http.StatusConflict
 	case errors.Is(err, fleet.ErrOtherNetwork), errors.Is(err, fleet.ErrRelayQuota), errors.Is(err, fleet.ErrRelayAuth), errors.Is(err, fleet.ErrRelayFleetGone),
 		errors.Is(err, fleet.ErrRemoteOn), errors.Is(err, fleet.ErrRemoteOff), errors.Is(err, fleet.ErrRemoteGone), errors.Is(err, fleet.ErrTooManyDeviceCodes), errors.Is(err, fleet.ErrRelayNoDevices):
 		status = http.StatusConflict // ErrFleetFull and ErrFleetGone wrap the relay's quota and gone; ErrRemoteGone wraps ErrRelayFleetGone

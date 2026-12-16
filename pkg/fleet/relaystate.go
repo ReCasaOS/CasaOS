@@ -193,10 +193,10 @@ func (f *Fleet) moveMaster(rs RelayState, addr, port string) error {
 // can rename itself out of reach and stays on the network until the fleet is
 // deleted. Removing by the node's address at the relay is future work.
 func (f *Fleet) removeNode(st MasterState, box Box) {
-	if st.Relay == "" || box.Self || !validBoxID(box.ID) {
+	if st.Relay == "" || box.Self || (box.NodeName == "" && !validBoxID(box.ID)) {
 		return
 	}
-	name := nodeName(box.ID, "")
+	name := box.node()
 	if me, err := f.Hostname(); err != nil || netHostname(me) == name {
 		return
 	}
