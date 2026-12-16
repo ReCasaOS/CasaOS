@@ -652,7 +652,7 @@ func (f *Fleet) newMasterUp(h handoverOut) bool {
 	if h.Renewed {
 		return false
 	}
-	if rs, ok := f.loadRelay(); ok && rs.NextSecret != "" {
+	if rs, ok := f.loadRelay(); ok && (rs.NextSecret != "" || rs.RenewedFor == h.Hid) {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
@@ -722,7 +722,10 @@ func (f *Fleet) cancelHandover(h handoverOut) error {
 		if !ok {
 			return back(errRelayLost)
 		}
-		err := f.renewSecret(rs)
+		var err error
+		if rs.RenewedFor != h.Hid { // else renewed already, by a run a stop cut before it said so here
+			err = f.renewSecret(rs, h.Hid)
+		}
 		switch {
 		case err == nil:
 		case errors.Is(err, ErrRelayNoRotation) && h.NoRenewal:
@@ -1513,7 +1516,7 @@ func (f *Fleet) expireIn() {
 // renewSecret has the relay switch the fleet's secret to one this box made and
 // wrote in relay.json first (next_secret), so that an answer lost after the relay
 // switched is finished by asking again. The caller holds relayMu.
-func (f *Fleet) renewSecret(rs RelayState) error {
+func (f *Fleet) renewSecret(rs RelayState, forHid string) error {
 	if rs.NextSecret == "" {
 		next, _, err := NewKey()
 		if err != nil {
@@ -1548,7 +1551,7 @@ func (f *Fleet) renewSecret(rs RelayState) error {
 		}
 		return err
 	}
-	rs.Secret, rs.NextSecret = rs.NextSecret, ""
+	rs.Secret, rs.NextSecret, rs.RenewedFor = rs.NextSecret, "", forHid
 	return f.hsave(f.relayPath(), rs)
 }
 
@@ -1593,7 +1596,7 @@ func (f *Fleet) rotateSecret() {
 	if !ok {
 		return
 	}
-	err := f.renewSecret(rs)
+	err := f.renewSecret(rs, "")
 	state := renewState(err)
 	if state == "failed" {
 		f.Log("fleet: the relay did not give the fleet a new secret; this box tries again", err)

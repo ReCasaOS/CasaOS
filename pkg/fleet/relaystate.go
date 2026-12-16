@@ -57,6 +57,9 @@ type RelayState struct {
 	// NextSecret is the secret this box asked the relay to switch to, kept before it asks:
 	// a lost answer is finished by asking again with it.
 	NextSecret string `json:"next_secret,omitempty"`
+	// RenewedFor is the change of master whose cancel the last renewal was, written with the
+	// new secret: a cancel stopped before it recorded the renewal knows it was done.
+	RenewedFor string `json:"renewed_for,omitempty"`
 	Remote     bool   `json:"remote,omitempty"`
 	NetAddr    string `json:"net_addr,omitempty"`
 }

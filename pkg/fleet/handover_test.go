@@ -40,6 +40,18 @@ type lab struct {
 	gone          string // a box gone for good: settled does not wait for it
 	// hook sees every handover write of every box, under mu; an error fails that write alone
 	hook func(box, what string) error
+	// unreachable: the private-network addresses no box can dial now
+	unreachable map[string]bool
+}
+
+// reach makes the box at ip unreachable (false) or reachable again.
+func (l *lab) reach(ip string, yes bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.unreachable == nil {
+		l.unreachable = map[string]bool{}
+	}
+	l.unreachable[ip] = !yes
 }
 
 // setHook installs h as the lab's hook.
@@ -110,6 +122,9 @@ func (l *lab) box(name, ip string) *labBox {
 		to, ok := l.ports[addr]
 		if addr == "127.0.0.1:443" {
 			to, ok = l.ports[ip+":443"]
+		}
+		if host, _, _ := net.SplitHostPort(addr); l.unreachable[host] {
+			ok = false
 		}
 		l.mu.Unlock()
 		if !ok {
@@ -1168,4 +1183,62 @@ func TestANewMasterStoppedBeforeTheRenewalRenewsAtItsNextStart(t *testing.T) {
 		l.relay.set(func(r *fakeRelay) { now = r.rotations })
 		return st.SecretRotation == "done" && now == before+1
 	})
+}
+
+// N took the role while O could not reach it, and O cancelled: the renewal
+// done, O stopped before handover.json said so. At its next start O finishes
+// the cancel, even with N answering now: stepping down would leave the relay
+// with a secret no box holds.
+func TestACancelStoppedAfterTheRenewalStaysCancelled(t *testing.T) {
+	l, o, n, _ := fleetOf(t)
+	goneAfterCommit(t, l, o, n, true)
+	l.reach(n.ip, false)
+	l.relay.set(func(r *fakeRelay) { r.rotates = false }) // N's own renewal not done yet: O's comes first
+	n = l.box("grenier", n.ip)
+	waitAll(t, "N a master", func() bool {
+		time.Sleep(100 * time.Millisecond) // on Windows, a read while N renames the file fails the rename
+		st, on := n.f.loadMaster()
+		return on && st.SecretRotation == "unsupported"
+	})
+	l.relay.set(func(r *fakeRelay) { r.rotates = true })
+	relayWrites, dead := 0, false
+	l.setHook(func(box, what string) error {
+		if box != "salon" {
+			return nil
+		}
+		if dead {
+			return errCut
+		}
+		if what == "relay.json" {
+			relayWrites++
+		}
+		if what == "handover.json" && relayWrites >= 2 { // the renewal written, not yet in handover.json
+			dead = true
+			return errCut
+		}
+		return nil
+	})
+	if err := o.f.CancelHandover(false); err == nil {
+		t.Fatal("the cut cancel said it was done")
+	}
+	l.mu.Lock()
+	stopped := dead
+	l.mu.Unlock()
+	if !stopped {
+		t.Fatal("the cut never came")
+	}
+	l.setHook(nil)
+	l.reach(n.ip, true)
+	o = l.restart(o)
+	waitAll(t, "the cancel finished", func() bool {
+		time.Sleep(100 * time.Millisecond) // on Windows, a read while O renames the file fails the rename
+		_, out := o.f.loadOut()
+		_, on := o.f.MasterStatus()
+		return on && !out
+	})
+	var secret string
+	l.relay.set(func(r *fakeRelay) { secret = r.secret })
+	if rs, ok := o.f.loadRelay(); !ok || rs.Secret != secret {
+		t.Fatal("O lost the relay's secret")
+	}
 }
