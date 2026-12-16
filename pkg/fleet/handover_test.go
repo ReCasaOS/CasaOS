@@ -742,7 +742,7 @@ func TestRotateSecretRequest(t *testing.T) {
 		want   error
 	}{
 		{http.StatusNoContent, ``, nil},
-		{http.StatusBadRequest, ``, ErrRelayNoRotation},
+		{http.StatusBadRequest, `{"error":"secret: 64 lowercase hex digits"}`, errRotateMalformed},
 		{http.StatusNotFound, `404 page not found`, ErrRelayNoRotation},
 		{http.StatusMethodNotAllowed, ``, ErrRelayNoRotation},
 		{http.StatusNotFound, `{"error":"fleet not found"}`, ErrRelayFleetGone},

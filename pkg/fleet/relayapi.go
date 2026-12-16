@@ -317,12 +317,14 @@ func (c *RelayClient) DeleteFleet(ctx context.Context, relay, fleetID, secret st
 	return r.statusError()
 }
 
+var errRotateMalformed = errors.New("the relay refused the new secret as malformed")
+
 // RotateSecret replaces the fleet's secret with next, which the caller made and
 // kept first: POST /v1/fleets/{id}/secret {"secret": next} with the current one,
 // answered 204; the current one opens nothing after. Asked again with next as the
 // current one, it answers 204 too, so a caller whose answer was lost learns where
-// it stands. Errors: ErrRelayNoRotation (a relay without the route answers an
-// unknown path 400, or a plain 404/405), ErrRelayFleetGone, ErrRelayAuth (the
+// it stands. Errors: ErrRelayNoRotation (a relay without the route answers Go's
+// plain-text 404, or 405), ErrRelayFleetGone, ErrRelayAuth (the
 // current one no longer opens the fleet; a 409 says another renewal won),
 // ErrRelayBusy, ErrRelayUnreachable.
 func (c *RelayClient) RotateSecret(ctx context.Context, relay, fleetID, secret, next string) error {
@@ -342,8 +344,10 @@ func (c *RelayClient) RotateSecret(ctx context.Context, relay, fleetID, secret, 
 			return ErrRelayFleetGone
 		}
 		return ErrRelayNoRotation
-	case http.StatusBadRequest, http.StatusMethodNotAllowed:
+	case http.StatusMethodNotAllowed:
 		return ErrRelayNoRotation
+	case http.StatusBadRequest: // the relay has the route and refused the body: never "it cannot renew"
+		return errRotateMalformed
 	case http.StatusConflict:
 		return ErrRelayAuth
 	}
