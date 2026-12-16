@@ -864,22 +864,16 @@ func (f *Fleet) stepDown(h handoverOut) error {
 	if err := f.hsave(f.memberPath(), MemberState{MasterURL: h.URL, BoxID: h.SelfID, Key: h.SelfKey, MasterCertSHA256: h.CertSHA256, Relay: h.Relay, FleetID: h.FleetID, Gen: h.Gen, MasterName: h.ToName, MovedAt: movedAt}); err != nil {
 		return err
 	}
-	if err := f.cutHere("rm master.json"); err != nil {
-		return err
-	}
 	f.mu.Lock()
 	st, _ := f.loadMaster()
-	err := os.Remove(f.masterPath())
-	if errors.Is(err, fs.ErrNotExist) {
-		err = nil
+	if err := f.hremove(f.masterPath()); err != nil {
+		f.mu.Unlock()
+		return err // still the master: its boxes keep their tunnels until the next try
 	}
 	tunnels := f.tunnels
 	f.tunnels = map[string]*tunnel{}
 	f.offline = map[string]bool{}
 	f.mu.Unlock()
-	if err != nil {
-		return err
-	}
 	for _, t := range tunnels {
 		t.close()
 	}

@@ -1336,3 +1336,40 @@ func TestAnOldPostIsReplaced(t *testing.T) {
 		t.Fatalf("the post is %+v", p)
 	}
 }
+
+// A step-down that cannot remove master.json leaves O the master it still is:
+// its boxes keep their tunnels until the next try, which ends it.
+func TestAStepDownThatCannotRemoveMasterJSONKeepsItsTunnels(t *testing.T) {
+	l, o, _, _ := fleetOf(t)
+	mID := boxID(o.f, "cave")
+	refused := make(chan struct{}, 1)
+	l.setHook(func(box, what string) error {
+		if box == "salon" && what == "rm master.json" {
+			select {
+			case refused <- struct{}{}:
+			default:
+			}
+			return errCut
+		}
+		return nil
+	})
+	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-refused:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the step-down never came")
+	}
+	time.Sleep(300 * time.Millisecond) // a few tries
+	o.f.mu.Lock()
+	tun := o.f.tunnels[mID]
+	o.f.mu.Unlock()
+	if tun == nil {
+		t.Fatal("O dropped its boxes' tunnels while still the master")
+	}
+	l.setHook(nil)
+	if got := waitSettled(t, l); got != "grenier" {
+		t.Fatalf("master is %s", got)
+	}
+}
