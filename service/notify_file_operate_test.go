@@ -186,8 +186,8 @@ func TestTheNotifierReportsAFailedTaskAsFailed(t *testing.T) {
 
 	select {
 	case event := <-events:
-		if !strings.Contains(event, `\"status\":\"FAILED\"`) || !strings.Contains(event, `\"error\":\"not_found\"`) || !strings.Contains(event, `\"finished\":true`) {
-			t.Errorf("published %s, want the task finished, FAILED, with the error not_found (the link leads nowhere)", event)
+		if !strings.Contains(event, `\"status\":\"FAILED\"`) || !strings.Contains(event, `\"error\":\"broken_link\"`) || !strings.Contains(event, `\"finished\":true`) {
+			t.Errorf("published %s, want the task finished, FAILED, with the error broken_link (the link leads nowhere)", event)
 		}
 	case <-time.After(5 * time.Second):
 		t.Error("nothing was published")

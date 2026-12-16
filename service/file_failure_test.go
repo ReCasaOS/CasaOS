@@ -29,6 +29,7 @@ func TestAFailedTaskIsToldByAShortCode(t *testing.T) {
 		{wrapped(syscall.ENOENT), "not_found"},
 		{fmt.Errorf("x: %w", errSamePath), "same_path"},
 		{fmt.Errorf("x: %w", file.ErrHoldsMountPoint), "mount_point"},
+		{fmt.Errorf("/DATA/backups/02/latest: %w", file.ErrLinkBroken), "broken_link"},
 		{wrapped(syscall.EIO), "move_failed"},
 	} {
 		if got := failureCode("move", c.err); got != c.want {

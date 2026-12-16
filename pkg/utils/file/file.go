@@ -211,6 +211,10 @@ var ErrNotRegular = errors.New("not a regular file: skipped")
 // it points to inside).
 var ErrLinkOutside = errors.New("a link out of the managed file roots: skipped")
 
+// ErrLinkBroken is the error of a copy that skipped a link to nothing (CasaOS#353): there
+// is nothing to copy as what it points to.
+var ErrLinkBroken = errors.New("a link to nothing: skipped")
+
 // tempPattern names the temporary files of copies and saves: short, so that the name of the file they become (up to 255 bytes) does not matter.
 const tempPattern = ".casaos-*"
 
@@ -228,6 +232,10 @@ func copyFile(ctx context.Context, src, dst, style string) error {
 	}
 	// a FIFO, a device or a socket would hold the copy at its open, or never end: only regular files are copied (a link, to one)
 	if info, err := os.Stat(src); err != nil {
+		// a link to nothing has nothing to copy: left out, not "not found" for the whole copy (CasaOS#353)
+		if _, lerr := os.Lstat(src); lerr == nil && errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%s: %w", src, ErrLinkBroken)
+		}
 		return err
 	} else if !info.Mode().IsRegular() {
 		return fmt.Errorf("%s: %w", src, ErrNotRegular)
@@ -397,7 +405,7 @@ func copyDir(ctx context.Context, src, dst, style string, made map[[2]uint64]boo
 		} else {
 			err = copyFile(ctx, srcfp, dstfp, style)
 		}
-		if errors.Is(err, ErrNotRegular) || errors.Is(err, ErrLinkOutside) { // skipped: the copy goes on, and says so at its end
+		if errors.Is(err, ErrNotRegular) || errors.Is(err, ErrLinkOutside) || errors.Is(err, ErrLinkBroken) { // skipped: the copy goes on, and says so at its end
 			skipped = err
 			continue
 		}
