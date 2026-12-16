@@ -568,26 +568,47 @@ func TestForgedAndReplayedOrdersAreRefused(t *testing.T) {
 	if res.Status == http.StatusOK || exists(t, n.f.handoverInPath()) || exists(t, n.f.relayPath()) {
 		t.Fatalf("a commit without prepare: %d", res.Status)
 	}
-	// a prepare that does not name this box as the new master, or names another fleet
-	boxes := []Box{{ID: mst.BoxID, KeyHash: KeyHash(mst.Key), Self: true}, {ID: "0123456789abcdef", KeyHash: KeyHash("x")}}
+	// a prepare that does not name this box as the new master; then, naming it,
+	// one that differs from a good one by one thing alone
+	other := []Box{{ID: mst.BoxID, KeyHash: KeyHash(mst.Key), Self: true}, {ID: "0123456789abcdef", KeyHash: KeyHash("x")}}
+	boxes := []Box{{ID: nst.BoxID, KeyHash: KeyHash(nst.Key), Self: true}, {ID: "0123456789abcdef", KeyHash: KeyHash("x")}}
 	for _, c := range []ctlPrepare{
-		{Hid: "h1", Gen: 1, From: "0123456789abcdef", Relay: nst.Relay, FleetID: nst.FleetID, Boxes: boxes},               // another box as Self
+		{Hid: "h1", Gen: 1, From: "0123456789abcdef", Relay: nst.Relay, FleetID: nst.FleetID, Boxes: other},               // another box as Self
 		{Hid: "h1", Gen: 1, From: "0123456789abcdef", Relay: nst.Relay, FleetID: "other", Boxes: boxes},                   // another fleet
-		{Hid: "h1", Gen: 0, From: "0123456789abcdef", Relay: nst.Relay, FleetID: nst.FleetID, Boxes: boxes},               // not a higher gen
+		{Hid: "h1", Gen: nst.Gen, From: "0123456789abcdef", Relay: nst.Relay, FleetID: nst.FleetID, Boxes: boxes},         // not a higher gen
 		{Hid: "h1", Gen: 1, From: "0123456789abcdef", Relay: "https://relay.example", FleetID: nst.FleetID, Boxes: boxes}, // another relay
 	} {
 		if res, _ := n.f.obey(nst, frame{T: "ctl", Op: "prepare", Body: mustJSON(t, c)}); res.Status == http.StatusOK || exists(t, n.f.handoverInPath()) {
 			t.Fatalf("%+v: %d", c, res.Status)
 		}
 	}
-	// a master never runs a ctl frame a box sends it
+	// a master never runs a ctl frame a box sends it: not an abort, which would
+	// need no prepare, nor anything else; nothing written, no answer
+	l.mu.Lock()
+	before := l.writes
+	l.mu.Unlock()
+	rsBefore, _ := o.f.loadRelay()
 	conn, _, err := dialTLS(o, mst)
 	if err != nil {
 		t.Fatal(err)
 	}
 	conn.WriteJSON(frame{T: "hello"})
-	conn.WriteJSON(frame{T: "ctl", ID: "1", Op: "commit", Body: mustJSON(t, ctlCommit{Hid: "h1", Gen: 1, Secret: testSecret})})
+	conn.WriteJSON(frame{T: "ctl", ID: "1", Op: "abort", Body: mustJSON(t, ctlAbort{Gen: 5, Upto: 5})})
+	conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	var answer frame
+	if err := conn.ReadJSON(&answer); err == nil && answer.T == "res" {
+		t.Fatalf("the master answered a box's order: %+v", answer)
+	}
 	conn.Close()
+	l.mu.Lock()
+	after := l.writes
+	l.mu.Unlock()
+	if rs, _ := o.f.loadRelay(); after != before || rs.Secret != rsBefore.Secret || o.f.handoverPending() {
+		t.Fatal("the master ran a box's order")
+	}
+	if st, _ := o.f.loadMaster(); st.Gen != 0 {
+		t.Fatal("the master took a box's gen")
+	}
 	// the real change of master
 	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
 		t.Fatal(err)
