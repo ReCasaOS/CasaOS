@@ -733,7 +733,11 @@ func TestACutAfterAnyWriteLeavesNoBoxOrphaned(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitSettled(t, l)
-	waitAll(t, "the post to end", func() bool { _, ok := o.f.loadPost(); return !ok })
+	waitAll(t, "the post to end", func() bool {
+		time.Sleep(100 * time.Millisecond) // on Windows, a read while O removes the file fails the removal
+		_, ok := o.f.loadPost()
+		return !ok
+	})
 	l.mu.Lock()
 	total := l.writes
 	l.mu.Unlock()
@@ -1472,6 +1476,14 @@ func TestAPostThatCannotBeRemovedIsToldAgain(t *testing.T) {
 		t.Fatal("N stopped telling a post that is still there")
 	}
 	l.setHook(nil)
+	waitAll(t, "the post told again, and gone", func() bool {
+		time.Sleep(100 * time.Millisecond) // on Windows, a read while O removes the file fails the removal
+		_, ok := o.f.loadPost()
+		n.f.mu.Lock()
+		st, _ := n.f.loadMaster()
+		n.f.mu.Unlock()
+		return !ok && st.PostTo == ""
+	})
 }
 
 // A commit taken up again after a failed step keeps master.json as it is now,
@@ -1547,5 +1559,44 @@ func TestAMasterAgainReadsItsBoxesBackups(t *testing.T) {
 	o.f.backupMu.Unlock()
 	if gone {
 		t.Fatal("M is still gone for O's backups")
+	}
+}
+
+// A backup poll O started as master, whose answer comes only once the role went
+// to N and back to O, is dropped: it read the boxes of an earlier time. A poll
+// of O's present time is kept.
+func TestABackupPollOfAnEarlierTenureIsDropped(t *testing.T) {
+	l, o, n, _ := fleetOf(t)
+	mID := boxID(o.f, "cave")
+	old := o.f.tenureNow() // the poll starts here...
+	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitSettled(t, l); got != "grenier" {
+		t.Fatalf("master is %s", got)
+	}
+	oID := boxID(n.f, "salon")
+	waitAll(t, "O's caps on N", func() bool { return boxStatus(t, n.f, oID).Caps != nil })
+	if err := n.f.Handover(oID); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitSettled(t, l); got != "salon" {
+		t.Fatalf("master is %s", got)
+	}
+	marker := time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC)
+	answer := BoxBackups{BoxID: mID, Name: "cave", Online: true, PolledAt: marker, State: "ok", Couples: []Couple{}}
+	o.f.keepPolled(answer, old) // ...and its answer comes now
+	o.f.backupMu.Lock()
+	got, kept := o.f.backups[mID]
+	o.f.backupMu.Unlock()
+	if kept && got.PolledAt.Equal(marker) {
+		t.Fatal("an answer of O's earlier time as master was kept")
+	}
+	o.f.keepPolled(answer, o.f.tenureNow())
+	o.f.backupMu.Lock()
+	got = o.f.backups[mID]
+	o.f.backupMu.Unlock()
+	if !got.PolledAt.Equal(marker) {
+		t.Fatal("an answer of O's present time was dropped")
 	}
 }

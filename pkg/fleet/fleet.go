@@ -58,6 +58,7 @@ type Fleet struct {
 	// backupProblems are the alerts raised since the master started, by key, each with its resolution
 	backupProblems map[string]string
 	backupGone     map[string]bool // the boxes removed: a poll on its way stores and says nothing
+	backupTenure   int             // counts this box's changes of role: a poll started in an earlier one stores and says nothing
 	backupWake     chan string     // a box to poll soon: its tunnel just attached
 	// the master polls its online boxes every backupEvery, the first time backupFirst after it
 	// starts (its tunnels come back meanwhile), and a box backupSettle after its tunnel attached

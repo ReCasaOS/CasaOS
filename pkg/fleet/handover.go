@@ -895,6 +895,7 @@ func (f *Fleet) stepDown(h handoverOut) error {
 	for _, t := range tunnels {
 		t.close()
 	}
+	f.newTenure()
 	for _, b := range st.Boxes {
 		f.forgetBackups(b.ID)
 	}
@@ -1324,6 +1325,7 @@ func (f *Fleet) finishCommit(in handoverIn) error {
 	f.mu.Unlock()
 	f.backupMu.Lock()
 	f.backupGone = nil // a box this one left as master earlier is a box of its again
+	f.backupTenure++   // a poll of that earlier time says nothing now
 	f.backupMu.Unlock()
 	f.note(JournalEntry{Kind: KindHandoverIn, Name: in.FromName})
 	f.m.drop()
@@ -1374,6 +1376,9 @@ func (f *Fleet) dropCommit(in handoverIn, cause error) error {
 		tunnels, f.tunnels, f.offline = f.tunnels, map[string]*tunnel{}, map[string]bool{}
 	}
 	f.mu.Unlock()
+	if tunnels != nil {
+		f.newTenure()
+	}
 	for _, t := range tunnels {
 		t.close()
 	}
@@ -1575,6 +1580,9 @@ func (f *Fleet) resumeIn() {
 		if err := f.resumeCommit(in); err != nil {
 			f.Log("fleet: taking the master role stopped; it goes on in a minute", err)
 		}
+	}
+	if on && st.PostTo != "" && !slices.ContainsFunc(st.Pending, func(id string) bool { return id != st.PostTo && indexOf(st.Boxes, id) >= 0 }) {
+		go f.sendUnpost() // every box followed, the post's end not taken yet: told again
 	}
 	if on && st.SecretRotation == "pending" { // asked, never answered: a stop came first
 		go f.rotateSecret()
