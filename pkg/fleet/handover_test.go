@@ -1373,3 +1373,39 @@ func TestAStepDownThatCannotRemoveMasterJSONKeepsItsTunnels(t *testing.T) {
 		t.Fatalf("master is %s", got)
 	}
 }
+
+// O, not a box of its own fleet, steps down while handover.json cannot be
+// removed: it still goes to N as a box of its at once.
+func TestAStepDownGoesToNEvenWhenItsFileStays(t *testing.T) {
+	l := newLab(t)
+	o := l.box("salon", "100.64.0.7")
+	if err := o.f.EnableMasterRelay(context.Background(), l.relay.URL); err != nil {
+		t.Fatal(err)
+	}
+	n := l.box("grenier", "100.64.0.8")
+	l.enrol(o, n, "grenier")
+	waitAll(t, "N on O", func() bool { return allOnline(o.f) })
+	nID := boxID(o.f, "grenier")
+	l.relay.set(func(r *fakeRelay) {
+		r.nodes = []map[string]any{
+			{"hostname": "salon", "ip": "100.64.0.7", "online": true},
+			{"hostname": "b-" + nID, "ip": "100.64.0.8", "online": true},
+		}
+	})
+	waitAll(t, "N's caps", func() bool { return boxStatus(t, o.f, nID).Caps != nil })
+	l.setHook(func(box, what string) error {
+		if box == "salon" && what == "rm handover.json" {
+			return errCut
+		}
+		return nil
+	})
+	if err := o.f.Handover(nID); err != nil {
+		t.Fatal(err)
+	}
+	waitAll(t, "O a box of N", func() bool {
+		ms, ok := o.f.loadMember()
+		_, on := n.f.MasterStatus()
+		return ok && on && online(n.f, ms.BoxID)()
+	})
+	l.setHook(nil)
+}

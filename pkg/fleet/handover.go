@@ -881,12 +881,10 @@ func (f *Fleet) stepDown(h handoverOut) error {
 		f.forgetBackups(b.ID)
 	}
 	f.purgeQueue("")
-	if err := f.hremove(f.handoverPath()); err != nil {
-		return err
-	}
+	// a box of N from here: its member loop goes there, whatever the clean-up below
 	f.m.drop()
 	f.pokeMember()
-	return nil
+	return f.hremove(f.handoverPath())
 }
 
 // ---------------------------------------------------------------- the master's side of ctl frames
