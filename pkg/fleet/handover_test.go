@@ -1297,3 +1297,22 @@ func TestAProbeIsAnsweredAndNeverATunnel(t *testing.T) {
 		t.Fatal("member.json moved")
 	}
 }
+
+// A clear names the next masters it forgets: a notice of a later change of
+// master, come before a clear sent earlier, stays.
+func TestAClearForgetsOnlyTheNextMastersItNames(t *testing.T) {
+	_, _, _, m := fleetOf(t)
+	mst, _ := m.f.loadMember()
+	next := NextMaster{URL: "https://100.64.0.66", CertSHA256: strings.Repeat("cd", 32), Gen: mst.Gen + 1}
+	if err := m.f.takeNext(mst, next); err != nil {
+		t.Fatal(err)
+	}
+	m.f.takeAbort(mst, ctlAbort{Gen: mst.Gen, Upto: mst.Gen})
+	if now, _ := m.f.loadMember(); now.Next == nil {
+		t.Fatal("a later notice was forgotten")
+	}
+	m.f.takeAbort(mst, ctlAbort{Gen: mst.Gen, Upto: next.Gen})
+	if now, _ := m.f.loadMember(); now.Next != nil {
+		t.Fatal("the stale notice stayed")
+	}
+}

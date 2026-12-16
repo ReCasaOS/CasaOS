@@ -259,7 +259,7 @@ func (f *Fleet) attach(t *tunnel, hello frame) bool {
 	st.Boxes[i].Caps = knownCaps(hello.Caps)
 	unpost := f.followed(&st, t.boxID)
 	err := f.saveMaster(st)
-	clearNext := !st.Boxes[i].Self && slices.Contains(st.Boxes[i].Caps, CapHandover) && !f.handoverPending()
+	clearNext := !st.Boxes[i].Self && slices.Contains(st.Boxes[i].Caps, CapHandover) && hello.NextGen > 0 && !f.handoverPending()
 	f.mu.Unlock()
 	if err != nil {
 		f.Log("fleet: cannot record a box's hello", err)
@@ -277,8 +277,18 @@ func (f *Fleet) attach(t *tunnel, hello frame) bool {
 	if unpost {
 		go f.sendUnpost()
 	}
-	if clearNext { // no change of master under way: a next master the box still keeps is stale
-		go f.control(t.boxID, "abort", ctlAbort{Gen: st.Gen}) //nolint:errcheck // best-effort; the pointer expires anyway
+	if clearNext { // no change of master under way: the next master the box keeps is stale
+		go func() {
+			// under relayMu, answered before a change of master can start: the
+			// clear never reaches the box after the notice of a new one
+			if !f.lockRelaySoon() {
+				return // busy: the pointer expires anyway
+			}
+			defer f.relayMu.Unlock()
+			if !f.handoverPending() {
+				f.control(t.boxID, "abort", ctlAbort{Gen: st.Gen, Upto: hello.NextGen}) //nolint:errcheck // best-effort, as above
+			}
+		}()
 	}
 	return true
 }

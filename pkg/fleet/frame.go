@@ -19,6 +19,7 @@ type frame struct {
 	NodeID    string            `json:"node_id,omitempty"`    // hello: the box's node id on the relay's private network
 	Caps      []string          `json:"caps,omitempty"`       // hello: what the box's core can do (CapHandover)
 	Probe     bool              `json:"probe,omitempty"`      // hello: a box checking a next master took its key, not following it yet
+	NextGen   int               `json:"next_gen,omitempty"`   // hello: the gen of the next master the box keeps, 0 none
 	Op        string            `json:"op,omitempty"`         // ctl: prepare | next | commit | abort | unpost; its fields travel in Body
 	Method    string            `json:"method,omitempty"`     // req
 	Path      string            `json:"path,omitempty"`       // req

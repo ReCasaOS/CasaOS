@@ -161,8 +161,9 @@ type (
 		Secret string `json:"secret"`
 	}
 	ctlAbort struct {
-		Hid string `json:"hid"`
-		Gen int    `json:"gen,omitempty"` // the master's gen: a next master of a gen up to it is stale
+		Hid  string `json:"hid"`
+		Gen  int    `json:"gen,omitempty"`  // the master's gen, raised to on the box
+		Upto int    `json:"upto,omitempty"` // a next master of a gen up to it is stale and forgotten; a later one stays
 	}
 	ctlUnpost struct {
 		Keep []string `json:"keep"`
@@ -533,7 +534,7 @@ func (f *Fleet) sendCommit(h handoverOut) error {
 // abortHandover ends a change of master before commit: N is told, the file goes.
 func (f *Fleet) abortHandover(h handoverOut, cause error) {
 	f.control(h.To, "abort", ctlAbort{Hid: h.Hid}) //nolint:errcheck // N drops its file after inKeep anyway
-	f.clearNexts(h.To)
+	f.clearNexts(h.To, h.Gen)
 	if err := f.hremove(f.handoverPath()); err != nil {
 		f.Log("fleet: cannot remove handover.json", err)
 	}
@@ -542,11 +543,11 @@ func (f *Fleet) abortHandover(h handoverOut, cause error) {
 
 // clearNexts tells every box online but N to forget the next master it was told
 // of; a box offline now is told when it comes back (attach).
-func (f *Fleet) clearNexts(to string) {
+func (f *Fleet) clearNexts(to string, upto int) {
 	f.mu.Lock()
 	st, _ := f.master()
 	f.mu.Unlock()
-	clear := ctlAbort{Gen: st.Gen}
+	clear := ctlAbort{Gen: st.Gen, Upto: upto}
 	var wg sync.WaitGroup
 	for _, b := range st.Boxes {
 		if b.Self || b.ID == to || !slices.Contains(b.Caps, CapHandover) {
@@ -768,7 +769,7 @@ func (f *Fleet) cancelHandover(h handoverOut) error {
 	f.ho.err, f.ho.ended = fmt.Sprintf("the change of master to %s was cancelled: this box stays the master", h.ToName), "cancelled"
 	f.ho.mu.Unlock()
 	f.control(h.To, "abort", ctlAbort{Hid: h.Hid}) //nolint:errcheck // gone, most likely
-	f.clearNexts(h.To)
+	f.clearNexts(h.To, h.Gen)
 	return nil
 }
 
@@ -1388,7 +1389,7 @@ func (f *Fleet) takeAbort(st MemberState, c ctlAbort) {
 	if !ok || !cur.sameMaster(st) {
 		return
 	}
-	stale := cur.Next != nil
+	stale := cur.Next != nil && cur.Next.Gen <= c.Upto
 	raise := c.Hid == "" && c.Gen > cur.Gen && c.Gen <= maxGen
 	if !stale && !raise {
 		return

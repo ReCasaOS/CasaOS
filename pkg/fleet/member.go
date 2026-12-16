@@ -549,7 +549,11 @@ func (f *Fleet) session(ctx context.Context, st MemberState) outcome {
 	if gw, err := f.Gateway(); err == nil {
 		scheme, port = webAddr(gw.Public)
 	}
-	if err := conn.WriteJSON(frame{T: "hello", Hostname: cut(hostname), Version: cut(f.Version()), WebScheme: scheme, WebPort: port, BoxKey: boxKey, NodeID: nodeID, Caps: []string{CapHandover}}); err != nil {
+	nextGen := 0
+	if st.Next != nil {
+		nextGen = st.Next.Gen
+	}
+	if err := conn.WriteJSON(frame{T: "hello", Hostname: cut(hostname), Version: cut(f.Version()), WebScheme: scheme, WebPort: port, BoxKey: boxKey, NodeID: nodeID, Caps: []string{CapHandover}, NextGen: nextGen}); err != nil {
 		f.m.failed(err.Error())
 		return failed
 	}
