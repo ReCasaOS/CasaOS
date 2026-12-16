@@ -1087,7 +1087,10 @@ func (f *Fleet) obey(st MemberState, req frame) (frame, func()) {
 		if json.Unmarshal(req.Body, &c) != nil || len(c.Keep) > maxHandBoxes {
 			return refuse(http.StatusBadRequest, "malformed")
 		}
-		f.takeUnpost(st, c)
+		if err := f.takeUnpost(st, c); err != nil {
+			f.Log("fleet: cannot update the post", err)
+			return refuse(http.StatusInternalServerError, "this box could not update its post: it is told again")
+		}
 		return okBody(struct{}{})
 	}
 	return refuse(http.StatusBadRequest, "unknown order")
@@ -1400,12 +1403,12 @@ func (f *Fleet) takeAbort(st MemberState, c ctlAbort) {
 
 // takeUnpost keeps on the post only the boxes the new master (the one this box
 // follows) still waits for; none left, the post goes.
-func (f *Fleet) takeUnpost(st MemberState, c ctlUnpost) {
+func (f *Fleet) takeUnpost(st MemberState, c ctlUnpost) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p, ok := f.loadPost()
 	if !ok || p.URL != st.MasterURL || p.Gen != st.Gen {
-		return
+		return nil // gone already, or not this master's: nothing to do
 	}
 	kept := map[string]string{}
 	for _, id := range c.Keep {
@@ -1413,16 +1416,11 @@ func (f *Fleet) takeUnpost(st MemberState, c ctlUnpost) {
 			kept[id] = h
 		}
 	}
-	var err error
 	if len(kept) == 0 {
-		err = f.hremove(f.postPath())
-	} else {
-		p.Keys = kept
-		err = f.hsave(f.postPath(), p)
+		return f.hremove(f.postPath())
 	}
-	if err != nil {
-		f.Log("fleet: cannot update the post", err)
-	}
+	p.Keys = kept
+	return f.hsave(f.postPath(), p)
 }
 
 // ---------------------------------------------------------------- a box moving to the next master

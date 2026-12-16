@@ -1409,3 +1409,29 @@ func TestAStepDownGoesToNEvenWhenItsFileStays(t *testing.T) {
 	})
 	l.setHook(nil)
 }
+
+// O cannot remove its post: it says so, and N keeps it as the post to tell.
+func TestAPostThatCannotBeRemovedIsToldAgain(t *testing.T) {
+	l, o, n, _ := fleetOf(t)
+	l.setHook(func(box, what string) error {
+		if box == "salon" && what == "rm moved.json" {
+			return errCut
+		}
+		return nil
+	})
+	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
+		t.Fatal(err)
+	}
+	waitSettled(t, l)
+	time.Sleep(300 * time.Millisecond) // the unposts sent
+	if _, ok := o.f.loadPost(); !ok {
+		t.Fatal("the post went")
+	}
+	n.f.mu.Lock()
+	st, _ := n.f.loadMaster()
+	n.f.mu.Unlock()
+	if st.PostTo == "" {
+		t.Fatal("N stopped telling a post that is still there")
+	}
+	l.setHook(nil)
+}
