@@ -564,6 +564,14 @@ func (f *Fleet) clearNexts(to string) {
 // renewed at the relay.
 func (f *Fleet) giveUpCommitted(h handoverOut) {
 	f.abortHandover(h, fmt.Errorf("%s no longer had the change prepared", h.ToName))
+	f.mu.Lock()
+	if st, on := f.master(); on {
+		st.SecretRotation = "pending"
+		if err := f.saveMaster(st); err != nil {
+			f.Log("fleet: cannot record the secret's rotation", err)
+		}
+	}
+	f.mu.Unlock()
 	go f.rotateSecret()
 }
 
@@ -1267,7 +1275,7 @@ func (f *Fleet) finishCommit(in handoverIn) error {
 	cur, on := f.master()
 	f.mu.Unlock()
 	st := MasterState{Enabled: true, Address: in.URL, Boxes: in.Boxes, Relay: in.Relay, FleetID: in.FleetID, NetAddr: in.NetAddr, Gen: in.Gen,
-		Received: &Received{From: in.FromName, At: in.At}, Pending: pending, PostTo: in.From}
+		Received: &Received{From: in.FromName, At: in.At}, Pending: pending, PostTo: in.From, SecretRotation: "pending"} // renewed once handover-in.json is gone
 	if on && cur.Gen == in.Gen { // written already, before a crash: what changed since stays
 		st = cur
 	}
@@ -1437,7 +1445,7 @@ func (f *Fleet) resumeHandover(ctx context.Context) {
 	f.mu.Lock()
 	st, on := f.master()
 	f.mu.Unlock()
-	if on && st.SecretRotation == "failed" {
+	if on && (st.SecretRotation == "failed" || st.SecretRotation == "pending") {
 		go f.rotateSecret()
 	}
 }
@@ -1469,7 +1477,9 @@ func (f *Fleet) resumeIn() {
 			f.Log("fleet: taking the master role stopped; it goes on in a minute", err)
 		}
 	}
-	if on && st.SecretRotation == "failed" {
+	if on && st.SecretRotation == "pending" { // asked, never answered: a stop came first
+		go f.rotateSecret()
+	} else if on && st.SecretRotation == "failed" {
 		f.ho.mu.Lock()
 		due := f.Now().Sub(f.ho.rotAt) >= rotateRetry
 		if due {
@@ -1572,6 +1582,12 @@ func (f *Fleet) rotateSecret() {
 	}
 	if _, ok := f.loadOut(); ok { // a change of master owns the secret: the one handed over must stay the relay's
 		return
+	}
+	f.mu.Lock()
+	st, on := f.master()
+	f.mu.Unlock()
+	if !on || (st.SecretRotation != "pending" && st.SecretRotation != "failed") {
+		return // done already, by another call that held the lock first
 	}
 	rs, ok := f.loadRelay()
 	if !ok {

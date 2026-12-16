@@ -38,6 +38,15 @@ type lab struct {
 	cutAt, writes int
 	hit           *labBox
 	gone          string // a box gone for good: settled does not wait for it
+	// hook sees every handover write of every box, under mu; an error fails that write alone
+	hook func(box, what string) error
+}
+
+// setHook installs h as the lab's hook.
+func (l *lab) setHook(h func(box, what string) error) {
+	l.mu.Lock()
+	l.hook = h
+	l.mu.Unlock()
 }
 
 type labBox struct {
@@ -114,6 +123,11 @@ func (l *lab) box(name, ip string) *labBox {
 		defer l.mu.Unlock()
 		if dead {
 			return errCut
+		}
+		if l.hook != nil {
+			if err := l.hook(name, what); err != nil {
+				return err
+			}
 		}
 		l.writes++
 		if l.writes == l.cutAt {
@@ -1071,6 +1085,13 @@ func TestNoRenewalWhileAChangeOfMasterHoldsTheSecret(t *testing.T) {
 	goneAfterCommit(t, l, o, n, false)
 	var before int
 	l.relay.set(func(r *fakeRelay) { before = r.rotations })
+	o.f.mu.Lock()
+	st, _ := o.f.loadMaster()
+	st.SecretRotation = "failed" // a renewal the watch tries again
+	if err := o.f.saveMaster(st); err != nil {
+		t.Fatal(err)
+	}
+	o.f.mu.Unlock()
 	o.f.rotateSecret()
 	var after int
 	var secret string
@@ -1088,4 +1109,63 @@ func TestNoRenewalWhileAChangeOfMasterHoldsTheSecret(t *testing.T) {
 	if err := o2.f.Handover(boxID(o2.f, "grenier")); !errors.Is(err, errSecretInDoubt) {
 		t.Fatalf("got %v", err)
 	}
+}
+
+// The new master records that the secret is to be renewed before it drops its
+// commit record: stopped between the two, it renews at its next start.
+func TestANewMasterStoppedBeforeTheRenewalRenewsAtItsNextStart(t *testing.T) {
+	l, o, n, _ := fleetOf(t)
+	l.relay.set(func(r *fakeRelay) { r.rotates = true })
+	var mu sync.Mutex
+	seen := ""
+	first := n
+	l.setHook(func(box, what string) error {
+		if box != "grenier" || what != "relay.json" {
+			return nil
+		}
+		if _, ok := first.f.loadIn(); ok {
+			return nil // the commit's own write
+		}
+		if st, on := first.f.loadMaster(); on {
+			mu.Lock()
+			if seen == "" {
+				seen = st.SecretRotation
+			}
+			mu.Unlock()
+		}
+		return nil
+	})
+	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
+		t.Fatal(err)
+	}
+	waitSettled(t, l)
+	mu.Lock()
+	got := seen
+	mu.Unlock()
+	if got != "pending" {
+		t.Fatalf("master.json said %q when handover-in.json was gone", got)
+	}
+	l.setHook(nil)
+	waitAll(t, "the first renewal", func() bool {
+		time.Sleep(100 * time.Millisecond) // on Windows, a read while N renames the file fails the rename
+		st, _ := n.f.loadMaster()
+		return st.SecretRotation == "done"
+	})
+	// stopped before it asked: what the file says at its next start
+	n.stop()
+	st, _ := n.f.loadMaster()
+	st.SecretRotation = "pending"
+	if err := saveJSON(n.f.masterPath(), st); err != nil {
+		t.Fatal(err)
+	}
+	var before int
+	l.relay.set(func(r *fakeRelay) { before = r.rotations })
+	n = l.box("grenier", n.ip)
+	waitAll(t, "the renewal at the next start", func() bool {
+		time.Sleep(100 * time.Millisecond)
+		st, _ := n.f.loadMaster()
+		var now int
+		l.relay.set(func(r *fakeRelay) { now = r.rotations })
+		return st.SecretRotation == "done" && now == before+1
+	})
 }
