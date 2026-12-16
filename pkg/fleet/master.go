@@ -65,6 +65,8 @@ type BoxStatus struct {
 	NeedsRecode bool `json:"needs_recode,omitempty"`
 	// ShareKey: whether the box's key is linked at the relay, "linked" or "error: <message>"; "" with no relay, for this box itself, or before the box said hello.
 	ShareKey string `json:"share_key,omitempty"`
+	// Caps: what the box's core said it can do in its last hello; an older core says nothing.
+	Caps []string `json:"caps,omitempty"`
 }
 
 // tunnel is one live connection from a box.
@@ -221,6 +223,7 @@ func (f *Fleet) attach(t *tunnel, hello frame) bool {
 	f.tunnels[t.boxID] = t
 	st.Boxes[i].LastSeen, st.Boxes[i].Hostname, st.Boxes[i].Version = f.Now(), cut(hello.Hostname), cut(hello.Version)
 	st.Boxes[i].WebScheme, st.Boxes[i].WebPort = validWeb(hello.WebScheme, hello.WebPort)
+	st.Boxes[i].Caps = knownCaps(hello.Caps)
 	err := f.saveMaster(st)
 	f.mu.Unlock()
 	if err != nil {
@@ -436,6 +439,9 @@ func (f *Fleet) EnableMasterRelay(ctx context.Context, relayURL string) error {
 		}
 		return f.enableMaster(relayAddress(ns.Addr, port), rs.Relay, rs.FleetID, ns.Addr)
 	}
+	if f.handoverPending() { // what follows may delete a fleet at the relay
+		return ErrHandoverPending
+	}
 	if haveRelay {
 		// left by an enable that did not finish: that fleet and its network go first
 		f.leaveRelay(ctx, rs, true)
@@ -564,6 +570,9 @@ func relayAddress(addr, port string) string {
 func (f *Fleet) DisableMaster() error {
 	f.relayMu.Lock()
 	defer f.relayMu.Unlock()
+	if f.handoverPending() { // the fleet at the relay is the one being handed over
+		return ErrHandoverPending
+	}
 	f.mu.Lock()
 	st, _ := f.loadMaster()
 	rs, haveRelay := f.loadRelay()
@@ -732,8 +741,9 @@ func (f *Fleet) RemoveBox(id string) error {
 // RotateCode gives a box a new key: the old one is worth nothing and its
 // tunnel is closed; the new code is returned once. Over a relay, it names the
 // relay the master runs over now (which clears NeedsRecode), and carries a new
-// join key unless the box is online and need not follow the master to another
-// relay: such a box is on the network already, and an unused join key would
+// join key unless the box is online (its tunnel, or else its node on the relay's
+// network) and need not follow the master to another relay: such a box is on the
+// network already, and an unused join key would
 // count against the fleet's quota at the relay until it expires. A box that
 // left the network meanwhile is told by Join to ask for a new code, which then
 // carries one (rotating closed its tunnel). When the relay refuses a join key,
@@ -750,7 +760,7 @@ func (f *Fleet) RotateCode(id string) (Code, error) {
 	live := f.tunnels[id] != nil
 	f.mu.Unlock()
 	join := ""
-	if i := indexOf(st.Boxes, id); on && i >= 0 && (st.Boxes[i].NeedsRecode || !live) {
+	if i := indexOf(st.Boxes, id); on && i >= 0 && (st.Boxes[i].NeedsRecode || (!live && !f.nodeOnline(st, st.Boxes[i]))) {
 		if join, err = f.joinKey(st, st.Boxes[i].Self); err != nil {
 			return Code{}, err
 		}
@@ -795,6 +805,32 @@ func (f *Fleet) RotateCode(id string) (Code, error) {
 	return code, nil
 }
 
+// nodeOnline says whether the relay shows box's node online on the fleet's
+// private network: such a box needs no join key even without a tunnel (it lost
+// its master, say). Anything the relay cannot answer says no, and the code then
+// carries a key, as before. The caller holds relayMu, not mu.
+func (f *Fleet) nodeOnline(st MasterState, box Box) bool {
+	if st.Relay == "" || box.Self {
+		return false
+	}
+	rs, err := f.relayFor(context.Background(), st)
+	if err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
+	defer cancel()
+	nodes, err := f.RelayAPI.FleetNodes(ctx, rs.Relay, rs.FleetID, rs.Secret)
+	if err != nil {
+		return false
+	}
+	for _, n := range nodes {
+		if n.Hostname == box.node() {
+			return n.Online
+		}
+	}
+	return false
+}
+
 // MasterStatus is the master's view: ok is false when the role is off.
 func (f *Fleet) MasterStatus() (MasterStatus, bool) {
 	f.mu.Lock()
@@ -805,7 +841,7 @@ func (f *Fleet) MasterStatus() (MasterStatus, bool) {
 	}
 	out := MasterStatus{Address: st.Address, Boxes: make([]BoxStatus, 0, len(st.Boxes)), Relay: st.Relay, NetAddr: st.NetAddr}
 	for _, b := range st.Boxes {
-		bs := BoxStatus{ID: b.ID, Name: b.Name, URL: b.URL, Self: b.Self, Online: f.tunnels[b.ID] != nil, LastSeen: b.LastSeen, Hostname: b.Hostname, Version: b.Version, NeedsRecode: b.NeedsRecode}
+		bs := BoxStatus{ID: b.ID, Name: b.Name, URL: b.URL, Self: b.Self, Online: f.tunnels[b.ID] != nil, LastSeen: b.LastSeen, Hostname: b.Hostname, Version: b.Version, NeedsRecode: b.NeedsRecode, Caps: b.Caps}
 		if lerr, ok := f.linked[b.ID]; ok && st.Relay != "" && !b.Self {
 			bs.ShareKey = "linked"
 			if lerr != nil {

@@ -78,6 +78,9 @@ func (f *Fleet) EnableRemote(ctx context.Context, relayURL string) error {
 		}
 		return errRemoteOtherRelay
 	}
+	if f.handoverPending() { // what follows may delete a fleet at the relay
+		return ErrHandoverPending
+	}
 	if haveRelay {
 		// left by an enable that did not finish: that fleet and its network go first
 		f.leaveRelay(ctx, rs, true)
@@ -116,6 +119,9 @@ func (f *Fleet) DisableRemote(ctx context.Context) error {
 	}
 	if !haveRelay || !rs.Remote { // any remote relay.json goes, an unfinished enable too
 		return nil
+	}
+	if f.handoverPending() {
+		return ErrHandoverPending
 	}
 	f.leavingRelay(rs.Relay) // while the fleet still exists at the relay, to release the name
 	bg := context.WithoutCancel(ctx)
@@ -245,7 +251,7 @@ func (f *Fleet) RemoteView(ctx context.Context) (RemoteView, error) {
 			rb.Addr, rb.Online = st.NetAddr, true
 		}
 		for _, n := range nodes {
-			if !b.Self && n.Hostname == nodeName(b.ID, "") {
+			if !b.Self && n.Hostname == b.node() {
 				rb.Addr, rb.Online = n.IP, n.Online
 			}
 		}
