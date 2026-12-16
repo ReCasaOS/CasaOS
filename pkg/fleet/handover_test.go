@@ -633,16 +633,32 @@ func TestForgedAndReplayedOrdersAreRefused(t *testing.T) {
 	before := l.writes
 	l.mu.Unlock()
 	rsBefore, _ := o.f.loadRelay()
+	m.stop() // its own session would replace this one
 	conn, _, err := dialTLS(o, mst)
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn.WriteJSON(frame{T: "hello"})
-	conn.WriteJSON(frame{T: "ctl", ID: "1", Op: "abort", Body: mustJSON(t, ctlAbort{Gen: 5, Upto: 5})})
+	if err := conn.WriteJSON(frame{T: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.WriteJSON(frame{T: "ctl", ID: "1", Op: "abort", Body: mustJSON(t, ctlAbort{Gen: 5, Upto: 5})}); err != nil {
+		t.Fatal(err)
+	}
+	// the session stays open and quiet: a timeout, never an answer nor a hang-up
 	conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	var answer frame
-	if err := conn.ReadJSON(&answer); err == nil && answer.T == "res" {
-		t.Fatalf("the master answered a box's order: %+v", answer)
+	for {
+		var answer frame
+		err := conn.ReadJSON(&answer)
+		if err == nil {
+			if answer.T == "res" && answer.ID == "1" {
+				t.Fatalf("the master answered a box's order: %+v", answer)
+			}
+			continue // the master's own frames
+		}
+		if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+			t.Fatalf("the session ended before the master could read the order: %v", err)
+		}
+		break
 	}
 	conn.Close()
 	l.mu.Lock()
@@ -654,6 +670,7 @@ func TestForgedAndReplayedOrdersAreRefused(t *testing.T) {
 	if st, _ := o.f.loadMaster(); st.Gen != 0 {
 		t.Fatal("the master took a box's gen")
 	}
+	m = l.box(m.name, m.ip)
 	// the real change of master
 	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
 		t.Fatal(err)
