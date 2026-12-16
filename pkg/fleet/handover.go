@@ -1248,6 +1248,12 @@ func (f *Fleet) expireIn() {
 func (f *Fleet) rotateSecret() {
 	f.relayMu.Lock()
 	defer f.relayMu.Unlock()
+	f.ho.mu.Lock()
+	stopped := f.ho.ctx != nil && f.ho.ctx.Err() != nil
+	f.ho.mu.Unlock()
+	if stopped { // the service stops: the next start asks again
+		return
+	}
 	rs, ok := f.loadRelay()
 	if !ok {
 		return

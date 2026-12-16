@@ -183,6 +183,8 @@ func newFakeRelay(t *testing.T) *fakeRelay {
 		case req.Method == http.MethodGet && req.URL.Path == "/v1/fleets/fl1" && authed:
 			r.listings++
 			jsonReply(w, http.StatusOK, map[string]any{"nodes": r.nodes})
+		case req.Method == http.MethodPost && req.URL.Path == "/v1/fleets/fl1/secret" && authed:
+			w.WriteHeader(http.StatusNotFound) // a relay that does not renew a fleet's secret
 		default:
 			w.WriteHeader(http.StatusUnauthorized)
 		}

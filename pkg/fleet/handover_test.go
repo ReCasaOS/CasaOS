@@ -144,6 +144,9 @@ func (b *labBox) stop() {
 	b.srv.Close()
 	b.f.dropTunnels()
 	<-b.done
+	// a renewal of the secret under way ends before the box's files are let go
+	b.f.relayMu.Lock()
+	b.f.relayMu.Unlock() //nolint:staticcheck // an empty section: waiting is the point
 }
 
 // restart is the crash of a box and its next start, on the same disk.
