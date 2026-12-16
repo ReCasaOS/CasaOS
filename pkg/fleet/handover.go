@@ -106,6 +106,8 @@ type handoverOut struct {
 	Keys       map[string]string `json:"keys"` // the boxes that follow N, by id: their key hash, for the post
 	Started    time.Time         `json:"started"`
 	NoRenewal  bool              `json:"no_renewal,omitempty"` // the owner cancels knowing the relay cannot renew the secret
+	Renewed    bool              `json:"renewed,omitempty"`    // the cancel's renewal is done (or refused for good, with NoRenewal)
+	Rotation   string            `json:"rotation,omitempty"`   // what it was: done | unsupported
 }
 
 // handoverIn is handover-in.json, on N. The secret is there only from commit on.
@@ -548,67 +550,127 @@ func (f *Fleet) giveUpCommitted(h handoverOut) {
 // CancelHandover is the owner's way back from a change of master whose new master
 // never confirmed (step committed), when that box is gone for good: this box
 // renews the fleet's secret at the relay, then stays the master. withoutRenewal
-// is the owner's answer to ErrCancelNoRenewal.
+// is the owner's answer to ErrCancelNoRenewal. A cancel the relay left in doubt
+// (step cancelling) goes on in the background, and may be asked again.
 func (f *Fleet) CancelHandover(withoutRenewal bool) error {
-	// the run that waits on N stops first, and nothing else starts meanwhile
-	f.ho.mu.Lock()
-	stop, done := f.ho.stop, f.ho.done
-	f.ho.mu.Unlock()
-	if stop != nil {
-		stop()
-		select {
-		case <-done:
-		case <-time.After(ctlWait + relayTimeout):
-			return errHandoverBusy
-		}
-	}
-	if !f.claimHandover() {
-		return errHandoverBusy
-	}
 	h, ok := f.loadOut()
-	if !ok || h.Step != "committed" {
-		f.releaseHandover()
-		if ok && h.Step == "down" {
-			return errNewMasterTook
-		}
+	switch {
+	case ok && h.Step == "down":
+		return errNewMasterTook
+	case !ok || (h.Step != "committed" && h.Step != "cancelling"):
 		return errNothingToCancel
 	}
-	// N may have taken the role after all: then the change ends, forward
-	ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
-	err := f.probeNext(ctx, h)
-	cancel()
-	if err == nil {
+	// the run that waits on N stops, and nothing else starts meanwhile
+	if !f.stopRun() || !f.claimHandover() {
+		return errHandoverBusy
+	}
+	h, ok = f.loadOut()
+	if !ok || (h.Step != "committed" && h.Step != "cancelling") {
+		if ok {
+			go f.runHandover(h) // it moved on meanwhile: it goes on
+			return errNewMasterTook
+		}
+		f.releaseHandover()
+		return errNothingToCancel
+	}
+	if f.newMasterUp(h) {
+		h.Step = "committed"
 		go f.runHandover(h)
 		return errNewMasterTook
 	}
-	h.Step, h.NoRenewal = "cancelling", withoutRenewal
-	if err := f.cancelHandover(h); err != nil {
-		if now, ok := f.loadOut(); ok {
-			go f.runHandover(now) // committed again: waiting on N, as before; cancelling: finished in the background
-		} else {
-			f.releaseHandover()
-		}
-		return err
+	h.Step, h.NoRenewal = "cancelling", h.NoRenewal || withoutRenewal
+	err := f.cancelHandover(h)
+	if err == nil {
+		f.releaseHandover()
+		return nil
 	}
-	f.releaseHandover()
-	return nil
+	if now, ok := f.loadOut(); ok {
+		go f.runHandover(now) // committed: waiting on N, as before; cancelling: tried again every minute
+	} else {
+		f.releaseHandover()
+	}
+	return err
 }
 
-// resumeCancel finishes a cancel a stop cut; when it cannot, the change of master
-// waits on N again, as before the cancel. The caller claimed the run.
+// stopRun ends the run under way, if any; false when it does not end in time,
+// and then it starts again by itself once it did, so that no change of master is
+// left without a run.
+func (f *Fleet) stopRun() bool {
+	f.ho.mu.Lock()
+	stop, done := f.ho.stop, f.ho.done
+	f.ho.mu.Unlock()
+	if stop == nil {
+		return true
+	}
+	stop()
+	select {
+	case <-done:
+		return true
+	case <-time.After(ctlWait + relayTimeout):
+		go func() {
+			<-done
+			if h, ok := f.loadOut(); ok && f.claimHandover() {
+				f.runHandover(h)
+			}
+		}()
+		return false
+	}
+}
+
+// newMasterUp says whether N answers as the master, when that still decides
+// the way: before this box asked the relay for a new secret. After, the cancel
+// goes on: stepping down would leave the fleet with a secret no box holds.
+func (f *Fleet) newMasterUp(h handoverOut) bool {
+	if h.Renewed {
+		return false
+	}
+	if rs, ok := f.loadRelay(); ok && rs.NextSecret != "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
+	defer cancel()
+	return f.probeNext(ctx, h) == nil
+}
+
+// resumeCancel finishes a cancel a stop cut or the relay left in doubt, every
+// handoverRetry; when the relay says it cannot be done, the change of master
+// waits on N again. The caller claimed the run.
 func (f *Fleet) resumeCancel(ctx context.Context, h handoverOut) {
-	if err := f.cancelHandover(h); err != nil {
-		f.Log("fleet: the change of master could not be cancelled; this box waits on the new master again", err)
-		if now, ok := f.loadOut(); ok && now.Step == "committed" {
+	for {
+		if f.newMasterUp(h) {
+			h.Step = "committed"
+			if err := f.hsave(f.handoverPath(), h); err == nil {
+				f.finishHandover(ctx, h)
+				return
+			}
+		} else if err := f.cancelHandover(h); err == nil {
+			return
+		} else {
+			f.Log("fleet: the change of master is not cancelled yet", err)
+		}
+		now, ok := f.loadOut()
+		if !ok {
+			return
+		}
+		if now.Step == "committed" {
 			f.finishHandover(ctx, now)
+			return
+		}
+		h = now
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(handoverRetry):
 		}
 	}
 }
 
 // cancelHandover runs the cancel's writes, each behind cutHere: handover.json
-// says cancelling, the secret is renewed (relay.json), master.json takes the gen
-// of the cancelled change, handover.json goes; then the boxes forget N. On an
-// error before the renewal, handover.json says committed again.
+// says cancelling, the secret is renewed (relay.json), handover.json says
+// renewed, master.json takes the gen of the cancelled change, handover.json
+// goes; then the boxes forget N. Only an answer of the relay that says the
+// secret did not change puts handover.json back to committed; any doubt keeps
+// it at cancelling, for the next try.
 func (f *Fleet) cancelHandover(h handoverOut) error {
 	f.relayMu.Lock()
 	unlocked := false
@@ -627,30 +689,41 @@ func (f *Fleet) cancelHandover(h handoverOut) error {
 	if err := f.hsave(f.handoverPath(), h); err != nil {
 		return err
 	}
-	rs, ok := f.loadRelay()
-	if !ok {
-		return back(errRelayLost)
-	}
-	err := f.renewSecret(rs)
-	switch {
-	case err == nil:
-	case errors.Is(err, ErrRelayNoRotation) && h.NoRenewal:
-	case errors.Is(err, ErrRelayNoRotation):
-		return back(ErrCancelNoRenewal)
-	case errors.Is(err, ErrRelayAuth):
-		return back(errSecretDead)
-	default:
-		return back(fmt.Errorf("nothing was cancelled: %w", err))
+	if !h.Renewed {
+		rs, ok := f.loadRelay()
+		if !ok {
+			return back(errRelayLost)
+		}
+		err := f.renewSecret(rs)
+		switch {
+		case err == nil:
+		case errors.Is(err, ErrRelayNoRotation) && h.NoRenewal:
+		case errors.Is(err, ErrRelayNoRotation):
+			return back(ErrCancelNoRenewal)
+		case errors.Is(err, ErrRelayAuth):
+			return back(errSecretDead)
+		case errors.Is(err, ErrRelayFleetGone), errors.Is(err, errRotateMalformed):
+			return back(fmt.Errorf("nothing was cancelled: %w", err))
+		default:
+			return fmt.Errorf("the relay did not answer for sure: the cancel goes on and is tried again: %w", err)
+		}
+		h.Renewed, h.Rotation = true, renewState(err)
+		if err := f.hsave(f.handoverPath(), h); err != nil {
+			return err
+		}
 	}
 	f.mu.Lock()
 	st, on := f.master()
+	if on {
+		st.Gen, st.SecretRotation = max(st.Gen, h.Gen), h.Rotation
+		if err := f.hsave(f.masterPath(), st); err != nil {
+			f.mu.Unlock()
+			return err
+		}
+	}
 	f.mu.Unlock()
 	if !on {
-		return back(ErrMasterOff)
-	}
-	st.Gen, st.SecretRotation = max(st.Gen, h.Gen), renewState(err)
-	if err := f.hsave(f.masterPath(), st); err != nil {
-		return err // handover.json still says cancelling: the next start finishes it
+		return ErrMasterOff
 	}
 	if err := f.hremove(f.handoverPath()); err != nil {
 		return err

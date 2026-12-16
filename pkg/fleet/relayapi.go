@@ -337,7 +337,7 @@ func (c *RelayClient) RotateSecret(ctx context.Context, relay, fleetID, secret, 
 		return err
 	}
 	switch r.status {
-	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
+	case http.StatusNoContent: // only this: a relay that made a secret of its own would answer otherwise
 		return nil
 	case http.StatusNotFound:
 		if r.errorText() == "fleet not found" {

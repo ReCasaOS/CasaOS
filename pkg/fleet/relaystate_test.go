@@ -99,6 +99,7 @@ type fakeRelay struct {
 	rotates                bool   // the fleet's secret can be renewed (POST /v1/fleets/fl1/secret)
 	secret                 string // the fleet's secret now, testSecret when empty
 	rotations              int    // the renewals done
+	loseAnswers            int    // so many renewals switch the secret, then answer 502 (the answer lost)
 }
 
 // boxKeyPut is one PUT .../nodes/{node}/box-key the fake relay received.
@@ -201,6 +202,11 @@ func newFakeRelay(t *testing.T) *fakeRelay {
 			if body.Secret != cur {
 				r.secret = body.Secret
 				r.rotations++
+			}
+			if r.loseAnswers > 0 {
+				r.loseAnswers--
+				w.WriteHeader(http.StatusBadGateway)
+				return
 			}
 			w.WriteHeader(http.StatusNoContent)
 		case req.Method == http.MethodPost && req.URL.Path == "/v1/fleets/fl1/secret" && authed:

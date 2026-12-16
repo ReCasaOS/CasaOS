@@ -990,3 +990,64 @@ func TestACutDuringACancelLeavesOneMaster(t *testing.T) {
 		})
 	}
 }
+
+// The relay switched the secret but its answer was lost: the cancel stays at
+// cancelling, never back to waiting on N with a secret the relay no longer
+// takes, and the next try finishes it with the secret kept before asking.
+func TestACancelWhoseRenewalAnswerIsLostGoesOn(t *testing.T) {
+	l, o, n, _ := fleetOf(t)
+	h := goneAfterCommit(t, l, o, n, false)
+	l.relay.set(func(r *fakeRelay) { r.loseAnswers = 1 })
+	if err := o.f.CancelHandover(false); err == nil {
+		t.Fatal("a lost answer said the cancel was done")
+	}
+	if got := waitSettled(t, l); got != "salon" {
+		t.Fatalf("master is %s", got)
+	}
+	rs, _ := o.f.loadRelay()
+	l.relay.mu.Lock()
+	cur, rotations := l.relay.secret, l.relay.rotations
+	l.relay.mu.Unlock()
+	if rs.Secret != cur || rotations != 1 || rs.NextSecret != "" {
+		t.Fatalf("secret kept %v, %d renewals", rs.Secret == cur, rotations)
+	}
+	if st, _ := o.f.loadMaster(); st.Gen != h.Gen || st.SecretRotation != "done" {
+		t.Fatalf("%+v", st)
+	}
+}
+
+// A cancel cut before it renewed the secret, N back meanwhile as the master: at
+// the next start the change of master goes forward, not back.
+func TestACancelCutBeforeTheRenewalGoesForwardWhenNTookTheRole(t *testing.T) {
+	l, o, n, _ := fleetOf(t)
+	h := goneAfterCommit(t, l, o, n, true)
+	o.stop()
+	h.Step = "cancelling"
+	if err := saveJSON(o.f.handoverPath(), h); err != nil {
+		t.Fatal(err)
+	}
+	l.mu.Lock()
+	l.gone = ""
+	l.mu.Unlock()
+	n = l.box("grenier", n.ip)
+	waitAll(t, "N the master", func() bool { _, on := n.f.MasterStatus(); return on })
+	l.box("salon", o.ip)
+	if got := waitSettled(t, l); got != "grenier" {
+		t.Fatalf("master is %s", got)
+	}
+}
+
+// A cancel asked while the change is still being prepared: nothing stops, the
+// change goes on.
+func TestACancelBeforeCommitStopsNothing(t *testing.T) {
+	l, o, _, _ := fleetOf(t)
+	if err := saveJSON(o.f.handoverPath(), handoverOut{Hid: "h1", Gen: 1, To: "x", Step: "preparing", Relay: l.relay.URL}); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.f.CancelHandover(false); !errors.Is(err, errNothingToCancel) {
+		t.Fatalf("got %v", err)
+	}
+	if h, ok := o.f.loadOut(); !ok || h.Step != "preparing" {
+		t.Fatal("the change was touched")
+	}
+}
