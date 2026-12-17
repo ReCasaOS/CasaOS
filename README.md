@@ -13,6 +13,8 @@ A personal cloud for the home, on your own hardware: a dashboard, an app store, 
     <a href="https://crowdin.com/project/recasaos"><img alt="Translations on Crowdin" src="https://img.shields.io/badge/dynamic/xml?url=https%3A%2F%2Fbadges.crowdin.net%2Frecasaos%2Flocalized.svg&query=%2F%2F*%5Blocal-name()%3D%27text%27%5D%5Blast()%5D&label=Translated&color=162453&style=flat-square" /></a>
 </p>
 
+<p align="center"><b><a href="https://demo.recasaos.org">Try the live demo</a></b>: the real dashboard with sample data, in your browser. No account, nothing to install.</p>
+
 <p align="center">
     <img alt="The new dashboard: live figures for the processor, memory, storage, network and backups, what needs attention, then the system and the apps" src="https://raw.githubusercontent.com/ReCasaOS/CasaOS-Install/main/docs/screenshots/dashboard-new.jpg" width="860" />
     <br/><sub><b>The new dashboard</b>, the default (still labelled Beta on screen): live figures, what needs attention, then the system and the apps, which can be sorted and filtered.</sub>
