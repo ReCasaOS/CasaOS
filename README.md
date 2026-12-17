@@ -1,19 +1,8 @@
 <p align="center"><img src="https://raw.githubusercontent.com/ReCasaOS/.github/main/assets/recasaos-banner.svg" alt="ReCasaOS" width="640"></p>
 
-[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/recasaos)
-
-[Support ReCasaOS](https://github.com/ReCasaOS/.github/blob/main/FUNDING.md)
-
 # ReCasaOS
 
-> **Not affiliated with IceWhale.**
-> This is an independent, community-maintained distribution of CasaOS. It is not produced, endorsed, sponsored, certified or supported by Shanghai IceWhale Technology Limited or by any of the upstream CasaOS maintainers.
->
-> CASAOS is a trademark of Shanghai IceWhale Technology Limited. The name is used here only to identify the upstream project that this software is a distribution of, as permitted for referential use; no rights in the CasaOS name or logo are claimed, and no affiliation is implied.
->
-> The original project is [IceWhaleTech/CasaOS](https://github.com/IceWhaleTech/CasaOS). Please do not report problems with this distribution to IceWhale — open them at [ReCasaOS/CasaOS/issues](https://github.com/ReCasaOS/CasaOS/issues).
-
-A personal cloud for the home, on your own hardware: a dashboard, an app store, Docker apps, files and shares, backups, alerts, accounts, virtual machines, and a way to reach the box or share an app from anywhere. **ReCasaOS** is a maintained release of [CasaOS](https://github.com/IceWhaleTech/CasaOS) after upstream stopped shipping in 2025. It builds on [alvins82's fork](https://github.com/alvins82/CasaOS), which kept CasaOS installable on Docker 29 and Ubuntu 26, and goes on from there. This repository is the core service; the installer, the release pipeline and every change release by release live in [CasaOS-Install](https://github.com/ReCasaOS/CasaOS-Install#readme). How to install, use and fix it: **[docs.recasaos.org](https://docs.recasaos.org)**. Questions, ideas or just a hello: join us on [Discord](https://discord.gg/DfPBChsQJs).
+A personal cloud for the home, on your own hardware: a dashboard, an app store, Docker apps, files and shares, backups, alerts, accounts, virtual machines, and a way to reach the box or share an app from anywhere. **ReCasaOS** is a maintained release of [CasaOS](https://github.com/IceWhaleTech/CasaOS) after upstream stopped shipping in 2025. This repository is the core service; the installer, the release pipeline and every change release by release live in [CasaOS-Install](https://github.com/ReCasaOS/CasaOS-Install#readme). How to install, use and fix it: **[docs.recasaos.org](https://docs.recasaos.org)**.
 
 <p align="center">
     <a href="https://github.com/ReCasaOS/CasaOS-Install/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/ReCasaOS/CasaOS-Install?color=162453&style=flat-square&label=Distribution" /></a>
@@ -22,13 +11,27 @@ A personal cloud for the home, on your own hardware: a dashboard, an app store, 
     <a href="https://github.com/ReCasaOS/CasaOS/issues"><img alt="Issues" src="https://img.shields.io/github/issues/ReCasaOS/CasaOS?color=162453&style=flat-square&label=Issues" /></a>
     <a href="https://github.com/ReCasaOS/CasaOS/pulls"><img alt="Pull requests" src="https://img.shields.io/github/issues-pr/ReCasaOS/CasaOS?color=162453&style=flat-square&label=PRs" /></a>
     <a href="https://crowdin.com/project/recasaos"><img alt="Translations on Crowdin" src="https://img.shields.io/badge/dynamic/xml?url=https%3A%2F%2Fbadges.crowdin.net%2Frecasaos%2Flocalized.svg&query=%2F%2F*%5Blocal-name()%3D%27text%27%5D%5Blast()%5D&label=Translated&color=162453&style=flat-square" /></a>
-    <br/><br/>
-    <img alt="The settings panel, grouped under Display, System and Updates" src="https://raw.githubusercontent.com/ReCasaOS/CasaOS-Install/main/docs/screenshots/settings.png" width="260" />
-    &nbsp;
-    <img alt="Backups: destinations, schedules and history" src="https://raw.githubusercontent.com/ReCasaOS/CasaOS-Install/main/docs/screenshots/backups.png" width="440" />
 </p>
 
-<p align="center"><sub>The dashboard, rendered with sample data.</sub></p>
+<p align="center">
+    <img alt="The new dashboard: live figures for the processor, memory, storage, network and backups, what needs attention, then the system and the apps" src="https://raw.githubusercontent.com/ReCasaOS/CasaOS-Install/main/docs/screenshots/dashboard-new.jpg" width="860" />
+    <br/><sub><b>The new dashboard</b>, the default (still labelled Beta on screen): live figures, what needs attention, then the system and the apps, which can be sorted and filtered.</sub>
+</p>
+
+<table>
+  <tr>
+    <td width="33%"><img alt="The classic dashboard: clock, system status, storage and network on the left, apps in a grid" src="https://raw.githubusercontent.com/ReCasaOS/CasaOS-Install/main/docs/screenshots/dashboard-classic.jpg" /></td>
+    <td width="33%"><img alt="Desktop mode: app icons on the left, clock and widgets on the right, a taskbar at the bottom" src="https://raw.githubusercontent.com/ReCasaOS/CasaOS-Install/main/docs/screenshots/dashboard-desktop.jpg" /></td>
+    <td width="33%"><img alt="Desktop mode with Task Manager and Virtual Machines open side by side" src="https://raw.githubusercontent.com/ReCasaOS/CasaOS-Install/main/docs/screenshots/dashboard-desktop-windows.jpg" /></td>
+  </tr>
+  <tr>
+    <td><sub><b>The classic dashboard</b>, one click away for those who prefer it.</sub></td>
+    <td><sub><b>Desktop mode</b>: icons, widgets, a taskbar and a Start menu.</sub></td>
+    <td><sub><b>Desktop mode with windows</b>: Task Manager and Virtual Machines, snapped side by side.</sub></td>
+  </tr>
+</table>
+
+<p align="center"><sub>Captured from CasaOS-UI v0.4.333 (the UI of v0.5.323) with demo data.</sub></p>
 
 ## Install
 
@@ -76,7 +79,7 @@ sudo casaos-uninstall
 - **Optional modules.** Installed, updated and removed from the *Modules* page or with `casaos module`; a box that does not ask for one downloads none of it. Three are offered: `virt` (virtual machines), `vuln-scan` (a nightly scan of the apps' images for known vulnerabilities, with a badge only where an update of the app fixes a critical one, from [ReCasaOS-VulnScan](https://github.com/ReCasaOS/ReCasaOS-VulnScan)) and `mcp` (an AI assistant you choose reads and manages the box with a token you create, from [ReCasaOS-MCP](https://github.com/ReCasaOS/ReCasaOS-MCP)).
 - **System.** The update button and the *System packages* update follow this distribution, and Docker is left out of the latter until you confirm. The dashboard says until when your Debian or Ubuntu release is supported, and a guided upgrade moves Debian 11 to 12, Debian 12 to 13, Ubuntu 22.04 to 24.04 and Ubuntu 24.04 to 26.04 (some of these still in beta). The HTTPS port can be changed or turned off without a restart, and every service also answers to its `recasaos…` name.
 - **Security.** Passwords stored with argon2id and two-factor authentication. Nothing on the message bus without signing in, a refresh token that opens no route, and no trust in the loopback address as an identity. HTTPS on 443 out of the box. Moving files can no longer delete them, and a leaked download link no longer gives write access. The dashboard no longer sends a machine fingerprint to a third party, and the installer no longer asks one where you are.
-- **The dashboard.** Vue 3, a dark theme, complete French and Brazilian Portuguese translations, and a grouped settings panel. A new dashboard, opt-in, with what needs attention at the top, apps that can be sorted and filtered, and its own navigation on a phone. Files, Terminal, Virtual Machines, Statistics, Logs, Fleet and the App Store open on a tab of their own when asked, and the footer can show the headlines of your own RSS feeds.
+- **The dashboard.** Vue 3, a dark theme, complete French and Brazilian Portuguese translations, and a grouped settings panel. Three styles to choose from under Settings: the new dashboard (the default since v0.5.318, still labelled Beta), with what needs attention at the top, apps that can be sorted and filtered, and its own navigation on a phone; the classic dashboard; and Desktop mode, with a taskbar, a Start menu and apps in windows. Files, Terminal, Virtual Machines, Statistics, Logs, Fleet and the App Store open on a tab of their own when asked, and the footer can show the headlines of your own RSS feeds.
 
 The long form is in the [installer's README](https://github.com/ReCasaOS/CasaOS-Install#what-recasaos-adds-to-casaos), and every change, release by release, in its [changelog](https://github.com/ReCasaOS/CasaOS-Install/blob/main/CHANGELOG.md).
 
@@ -89,7 +92,11 @@ The long form is in the [installer's README](https://github.com/ReCasaOS/CasaOS-
 
 Bug reports and requests go to [issues on this repository](https://github.com/ReCasaOS/CasaOS/issues), whichever component is involved. A vulnerability is reported privately, as [SECURITY.md](SECURITY.md) says. Pull requests are welcome on any of the component repositories under [ReCasaOS](https://github.com/orgs/ReCasaOS/repositories); each has its own release workflow, and the installer pins them.
 
-If ReCasaOS is useful to you, a [star on GitHub](https://github.com/ReCasaOS/CasaOS) helps other people find it.
+Questions, ideas or just a hello: join us on [Discord](https://discord.gg/DfPBChsQJs).
+
+If ReCasaOS is useful to you, a [star on GitHub](https://github.com/ReCasaOS/CasaOS) helps other people find it, and you can [support ReCasaOS](https://github.com/ReCasaOS/.github/blob/main/FUNDING.md):
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/recasaos)
 
 The upstream Discord, wiki and website belong to IceWhale and are not run by this distribution.
 
@@ -142,45 +149,11 @@ Release packages for amd64, arm64 and armv7 are built on a tag by [`.github/work
 
 ## History
 
-CasaOS was created by IceWhale as the pre-installed system of the ZimaBoard. Upstream development moved to their proprietary ZimaOS and the open-source project stopped receiving releases in 2025. [alvins82](https://github.com/alvins82/CasaOS) kept it installable — Docker 29, Ubuntu 26, merged storage fixes, SMB discovery — and this distribution started from his v0.4.39 in September 2026, adding the changes above and a release process that no longer depends on a workstation.
-
-<details>
-<summary>alvins82's fork changelog (August 2026)</summary>
-
-- **2026-08-15 — [CasaOS Install v0.4.35](https://github.com/alvins82/CasaOS-Install/releases/tag/v0.4.35):** Superseded v0.4.34 with exact 64-character SHA-256 values for every architecture, correcting the amd64 and arm/v7 AppManagement package checksums.
-- **2026-08-15 — [CasaOS Install v0.4.34](https://github.com/alvins82/CasaOS-Install/releases/tag/v0.4.34):** Corrected the installer SHA-256 values for the fork packages after v0.4.33 upgrades stopped during checksum verification, and republished the compatibility overlay with the matching release marker.
-- **2026-08-15 — [CasaOS Install v0.4.33](https://github.com/alvins82/CasaOS-Install/releases/tag/v0.4.33):** Published the full fork bundle with [CasaOS v0.4.28](https://github.com/alvins82/CasaOS/releases/tag/v0.4.28) and [CasaOS-UI v0.4.30](https://github.com/alvins82/CasaOS-UI/releases/tag/v0.4.30), including the systemd power-action and shutdown UI fixes. PRs: [CasaOS #26](https://github.com/alvins82/CasaOS/pull/26) and [CasaOS-UI #15](https://github.com/alvins82/CasaOS-UI/pull/15).
-- **2026-08-15 — [CasaOS v0.4.28](https://github.com/alvins82/CasaOS/releases/tag/v0.4.28):** Fixed Dashboard shutdown and restart actions on systemd-based hosts by using explicit systemd power targets, propagating command failures, and advancing the bundled UI to [CasaOS-UI v0.4.30](https://github.com/alvins82/CasaOS-UI/releases/tag/v0.4.30). PRs: [CasaOS #26](https://github.com/alvins82/CasaOS/pull/26) and [CasaOS-UI #15](https://github.com/alvins82/CasaOS-UI/pull/15).
-- **2026-08-15 — [CasaOS-UI v0.4.30](https://github.com/alvins82/CasaOS-UI/releases/tag/v0.4.30):** Kept restart polling while stopping shutdown reloads and surfacing power API failures. PR: [CasaOS-UI #15](https://github.com/alvins82/CasaOS-UI/pull/15).
-- **2026-08-14 — [CasaOS Install v0.4.32](https://github.com/alvins82/CasaOS-Install/releases/tag/v0.4.32):** Published the full fork bundle with [CasaOS-LocalStorage v0.4.25](https://github.com/alvins82/CasaOS-LocalStorage/releases/tag/v0.4.25), which restores persisted merged-storage mounts before creating default `/DATA` directories. PR: [CasaOS-LocalStorage #9](https://github.com/alvins82/CasaOS-LocalStorage/pull/9).
-- **2026-08-14 — [CasaOS Install v0.4.31](https://github.com/alvins82/CasaOS-Install/releases/tag/v0.4.31):** Published the full fork bundle with [CasaOS v0.4.27](https://github.com/alvins82/CasaOS/releases/tag/v0.4.27), [CasaOS-UI v0.4.29](https://github.com/alvins82/CasaOS-UI/releases/tag/v0.4.29), and [CasaOS-LocalStorage v0.4.24](https://github.com/alvins82/CasaOS-LocalStorage/releases/tag/v0.4.24). The bundle adds host-level SMB zeroconf discovery through mDNS/DNS-SD and Windows Web Service Discovery without re-enabling SMB1, with optional discovery packages handled gracefully.
-- **2026-08-14 — [CasaOS v0.4.27](https://github.com/alvins82/CasaOS/releases/tag/v0.4.27):** Added host-level SMB zeroconf discovery through Samba mDNS registration and an unprivileged `wsdd` service, with LAN-interface selection, administrator-config preservation, and lifecycle integration ([CasaOS #23](https://github.com/alvins82/CasaOS/pull/23)).
-- **2026-08-13 — [CasaOS Install v0.4.30](https://github.com/alvins82/CasaOS-Install/releases/tag/v0.4.30):** Published the full fork bundle with [CasaOS v0.4.26](https://github.com/alvins82/CasaOS/releases/tag/v0.4.26), [CasaOS-UI v0.4.29](https://github.com/alvins82/CasaOS-UI/releases/tag/v0.4.29), and [CasaOS-LocalStorage v0.4.24](https://github.com/alvins82/CasaOS-LocalStorage/releases/tag/v0.4.24). It creates missing `Documents`, `Downloads`, `Gallery`, and `Media` directories in external merged storage while preserving system `AppData` behavior. The only merged PR since v0.4.29 is [CasaOS-LocalStorage #7](https://github.com/alvins82/CasaOS-LocalStorage/pull/7).
-- **2026-08-13 — [CasaOS Install v0.4.29](https://github.com/alvins82/CasaOS-Install/releases/tag/v0.4.29):** Published the full fork bundle with [CasaOS v0.4.26](https://github.com/alvins82/CasaOS/releases/tag/v0.4.26), [CasaOS-UI v0.4.29](https://github.com/alvins82/CasaOS-UI/releases/tag/v0.4.29), and [CasaOS-LocalStorage v0.4.23](https://github.com/alvins82/CasaOS-LocalStorage/releases/tag/v0.4.23). The bundle includes the Files dialog, single-surface dashboard scrolling, corrected hidden-files icons, storage-volume rename controls, and the matching LocalStorage rename API. PRs: [CasaOS #21](https://github.com/alvins82/CasaOS/pull/21), [CasaOS-UI #11](https://github.com/alvins82/CasaOS-UI/pull/11), [CasaOS-UI #12](https://github.com/alvins82/CasaOS-UI/pull/12), [CasaOS-UI #13](https://github.com/alvins82/CasaOS-UI/pull/13), [CasaOS-UI #14](https://github.com/alvins82/CasaOS-UI/pull/14), and [CasaOS-LocalStorage #6](https://github.com/alvins82/CasaOS-LocalStorage/pull/6).
-- **2026-08-13 — [CasaOS v0.4.26](https://github.com/alvins82/CasaOS/releases/tag/v0.4.26):** Advanced the UI submodule to the v0.4.29 component release so Files opens in an App Store-style dialog and the latest dashboard, hidden-files, and storage rename changes ship in the core bundle. PR: [CasaOS #21](https://github.com/alvins82/CasaOS/pull/21).
-- **2026-08-13 — [CasaOS-UI v0.4.29](https://github.com/alvins82/CasaOS-UI/releases/tag/v0.4.29):** Opened Files in an App Store-style dialog, made the dashboard use one scroll surface, corrected the hidden-files eye glyphs, and added storage-volume rename controls. PRs: [CasaOS-UI #11](https://github.com/alvins82/CasaOS-UI/pull/11), [CasaOS-UI #12](https://github.com/alvins82/CasaOS-UI/pull/12), [CasaOS-UI #13](https://github.com/alvins82/CasaOS-UI/pull/13), and [CasaOS-UI #14](https://github.com/alvins82/CasaOS-UI/pull/14).
-- **2026-08-13 — [CasaOS-LocalStorage v0.4.23](https://github.com/alvins82/CasaOS-LocalStorage/releases/tag/v0.4.23):** Added protected storage-volume renaming and immediate filesystem-label refresh after a successful rename. PR: [CasaOS-LocalStorage #6](https://github.com/alvins82/CasaOS-LocalStorage/pull/6).
-- **2026-08-13 — [CasaOS Install v0.4.26](https://github.com/alvins82/CasaOS-Install/releases/tag/v0.4.26):** Published the full fork bundle with [CasaOS v0.4.25](https://github.com/alvins82/CasaOS/releases/tag/v0.4.25), [CasaOS-UI v0.4.28](https://github.com/alvins82/CasaOS-UI/releases/tag/v0.4.28), and [CasaOS-LocalStorage v0.4.22](https://github.com/alvins82/CasaOS-LocalStorage/releases/tag/v0.4.22). The installer verifies the bundled components, compatibility overlay, manifest, and component lock with SHA-256 checksums.
-- **2026-08-13 — [CasaOS v0.4.25](https://github.com/alvins82/CasaOS/releases/tag/v0.4.25):** Added authenticated Debian-family system package updates with live progress and completion reconciliation, kept system storage out of merged `/DATA` branches while preserving `/DATA/AppData`, advanced fork update discovery, and documented the fork component releases. PRs: [CasaOS #16](https://github.com/alvins82/CasaOS/pull/16), [CasaOS #17](https://github.com/alvins82/CasaOS/pull/17), [CasaOS #18](https://github.com/alvins82/CasaOS/pull/18), [CasaOS #19](https://github.com/alvins82/CasaOS/pull/19), [CasaOS #20](https://github.com/alvins82/CasaOS/pull/20), [CasaOS-UI #7](https://github.com/alvins82/CasaOS-UI/pull/7), and [CasaOS-LocalStorage #4](https://github.com/alvins82/CasaOS-LocalStorage/pull/4).
-- **2026-08-13 — [CasaOS-UI v0.4.28](https://github.com/alvins82/CasaOS-UI/releases/tag/v0.4.28):** Added the persistent Show Search Bar setting, removed sidebar clipping, showed physical disk ownership and accurate filesystem usage, and added the in-dashboard system package update flow with completion reconciliation. PRs: [CasaOS-UI #8](https://github.com/alvins82/CasaOS-UI/pull/8), [CasaOS-UI #9](https://github.com/alvins82/CasaOS-UI/pull/9), [CasaOS-UI #10](https://github.com/alvins82/CasaOS-UI/pull/10).
-- **2026-08-13 — [CasaOS-LocalStorage v0.4.22](https://github.com/alvins82/CasaOS-LocalStorage/releases/tag/v0.4.22):** Reported nested filesystem usage accurately and retained physical disk ownership in storage entries. PR: [CasaOS-LocalStorage #5](https://github.com/alvins82/CasaOS-LocalStorage/pull/5).
-- **2026-08-12 — [v0.4.25](https://github.com/alvins82/CasaOS-Install/releases/tag/v0.4.25):** Kept system storage out of merged `/DATA` storage while preserving system AppData at `/DATA/AppData`, so installations on flash drives can use external disks for media storage.
-- **2026-08-12 — [v0.4.21](https://github.com/alvins82/CasaOS-Install/releases/tag/v0.4.21):** Fixed fresh one-line installs and CasaOS Storage Manager merges on mergerfs 2.40, including persistent multi-disk pools on Ubuntu 26. PRs: [LocalStorage #2](https://github.com/alvins82/CasaOS-LocalStorage/pull/2), [LocalStorage #3](https://github.com/alvins82/CasaOS-LocalStorage/pull/3), [installer #11](https://github.com/alvins82/CasaOS-Install/pull/11).
-- **2026-08-12 — [CasaOS-UI v0.4.25](https://github.com/alvins82/CasaOS-UI/releases/tag/v0.4.25):** Added the dedicated merged-storage tab, framed in-page app dialogs like App Store modals, applied the existing CasaOS zoom transition, and retained the close button with responsive full-screen behavior on mobile. PRs: [CasaOS-UI #1](https://github.com/alvins82/CasaOS-UI/pull/1), [CasaOS-UI #3](https://github.com/alvins82/CasaOS-UI/pull/3).
-- **2026-08-12 — [v0.4.21](https://github.com/alvins82/CasaOS-Install/releases/tag/v0.4.21):** Added the CasaOS-UI v0.4.21 in-page app launcher so installed apps open inside the dashboard with a close button. Also fixed fresh one-line installs and CasaOS Storage Manager merges on mergerfs 2.40, including persistent multi-disk pools on Ubuntu 26. PRs: [CasaOS-UI #2](https://github.com/alvins82/CasaOS-UI/pull/2), [CasaOS #14](https://github.com/alvins82/CasaOS/pull/14), [CasaOS-Install #12](https://github.com/alvins82/CasaOS-Install/pull/12), [LocalStorage #2](https://github.com/alvins82/CasaOS-LocalStorage/pull/2), [LocalStorage #3](https://github.com/alvins82/CasaOS-LocalStorage/pull/3), [installer #11](https://github.com/alvins82/CasaOS-Install/pull/11).
-- **2026-08-12 — [v0.4.20](https://github.com/alvins82/CasaOS-Install/releases/tag/v0.4.20):** Fixed OneDrive identity resolution by falling back to `createdBy.user.displayName` when Microsoft Graph omits `createdBy.user.email`, and returning a clear error when neither field is available. PR: [CasaOS #2530](https://github.com/IceWhaleTech/CasaOS/pull/2530).
-- **2026-08-11 — [v0.4.19](https://github.com/alvins82/CasaOS-Install/releases/tag/v0.4.19):** Fixed in-app updates by running the installer outside the CasaOS service process group and preserving upgrade logs. PRs: [CasaOS #9](https://github.com/alvins82/CasaOS/pull/9), [installer #10](https://github.com/alvins82/CasaOS-Install/pull/10).
-- **2026-08-11 — [v0.4.18](https://github.com/alvins82/CasaOS-Install/releases/tag/v0.4.18):** Made release naming platform-neutral while retaining automatic distro detection and amd64, arm64, and armv7 packages in one installer. PRs: [CasaOS #8](https://github.com/alvins82/CasaOS/pull/8), [installer #9](https://github.com/alvins82/CasaOS-Install/pull/9).
-- **2026-08-11 — [v0.4.17-ubuntu26.3](https://github.com/alvins82/CasaOS-Install/releases/tag/v0.4.17-ubuntu26.3):** Routed dashboard update discovery and installation through CasaOS-Install releases so upstream updates cannot replace fork patches. PRs: [CasaOS #7](https://github.com/alvins82/CasaOS/pull/7), [installer #8](https://github.com/alvins82/CasaOS-Install/pull/8).
-- **2026-08-11 — [v0.4.17-ubuntu26.2](https://github.com/alvins82/CasaOS-Install/releases/tag/v0.4.17-ubuntu26.2):** Added Ubuntu 26.04 and Docker 24–29 compatibility, multi-architecture patched components, clean-install and reboot validation, and a single-command installer. PRs: [CasaOS #1](https://github.com/alvins82/CasaOS/pull/1), [AppManagement #1](https://github.com/alvins82/CasaOS-AppManagement/pull/1), [installer #2](https://github.com/alvins82/CasaOS-Install/pull/2).
-
-</details>
+CasaOS was created by IceWhale as the pre-installed system of the ZimaBoard. Upstream development moved to their proprietary ZimaOS and the open-source project stopped receiving releases in 2025. ReCasaOS has continued it since September 2026: it keeps CasaOS installable on current systems, adds the changes above, and ships every release through a process that no longer depends on a workstation.
 
 ## Upstream credits
 
 CasaOS is the work of IceWhale and its contributors. Their copyright notices are kept throughout the source, as the licence requires.
-
-The file-root confinement (`pkg/fileroots`) is derived from [EdmundFu-233/ReCasaOS](https://github.com/EdmundFu-233/ReCasaOS) `pkg/filesecurity`, Apache License 2.0.
 
 ## Licence
 
