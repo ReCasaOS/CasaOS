@@ -21,10 +21,14 @@ type FileInfo struct {
 	init             bool
 	uploaded         []bool
 	uploadedChunkNum int64
+	cancelled        bool // kept in the table once cancelled: a chunk still on its way is refused, not begun again
 }
 
 // ErrInvalidChunk is a chunk number outside 1..totalChunks, a chunk count the file's size cannot have, or one that differs from the upload's first chunk.
 var ErrInvalidChunk = errors.New("invalid chunk number")
+
+// ErrUploadCancelled is a chunk of an upload that was cancelled.
+var ErrUploadCancelled = errors.New("the upload was cancelled")
 
 // maxChunks bounds the chunk table: 16 TiB in the dashboard's 1 MiB chunks.
 const maxChunks = 1 << 24
@@ -104,6 +108,7 @@ type uploadFS interface {
 	MkdirAll(name string, perm fs.FileMode) error
 	OpenFile(name string, flag int, perm fs.FileMode) (*os.File, error)
 	Rename(oldname, newname string) error
+	Remove(name string) error
 }
 
 type hostFS struct{}
@@ -111,6 +116,7 @@ type hostFS struct{}
 func (hostFS) Stat(name string) (fs.FileInfo, error)        { return os.Stat(name) }
 func (hostFS) MkdirAll(name string, perm fs.FileMode) error { return os.MkdirAll(name, perm) }
 func (hostFS) Rename(oldname, newname string) error         { return os.Rename(oldname, newname) }
+func (hostFS) Remove(name string) error                     { return os.Remove(name) }
 func (hostFS) OpenFile(name string, flag int, perm fs.FileMode) (*os.File, error) {
 	return os.OpenFile(name, flag, perm)
 }
@@ -124,6 +130,34 @@ func (s *FileUploadService) UploadFile(c echo.Context, path string, chunkNumber,
 // file of the upload is made through root.
 func (s *FileUploadService) UploadFileIn(c echo.Context, root *os.Root, rel, path string, chunkNumber, chunkSize, currentChunkSize, totalChunks, totalSize int64, identifier, relativePath, fileName string, bin *multipart.FileHeader) error {
 	return s.upload(c, root, rel, path, chunkNumber, chunkSize, currentChunkSize, totalChunks, totalSize, identifier, relativePath, fileName, bin)
+}
+
+// CancelUpload ends an upload into the folder path that will not go on, by the host's paths, and
+// removes the file it was written to.
+func (s *FileUploadService) CancelUpload(path, relativePath, identifier string) error {
+	return s.cancel(hostFS{}, path, path, relativePath, identifier)
+}
+
+// CancelUploadIn is CancelUpload for an account: the folder path is rel below root.
+func (s *FileUploadService) CancelUploadIn(root *os.Root, rel, path, relativePath, identifier string) error {
+	return s.cancel(root, rel, path, relativePath, identifier)
+}
+
+// cancel removes the temporary file only of an upload this core has begun and not ended: one it
+// does not know is only marked, so that a first chunk that comes late does not begin it.
+func (s *FileUploadService) cancel(fsys uploadFS, base, path, relativePath, identifier string) error {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	known, begun := s.uploadStatus.LoadOrStore(uploadKey{identifier, path + "/" + relativePath}, &FileInfo{init: true, cancelled: true})
+	fileInfo := known.(*FileInfo)
+	if !begun || fileInfo.cancelled {
+		return nil
+	}
+	if err := fsys.Remove(uploadTemp(base, relativePath, identifier)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err // still there: it can be cancelled again
+	}
+	fileInfo.cancelled, fileInfo.uploaded = true, nil
+	return nil
 }
 
 func (s *FileUploadService) upload(
@@ -149,6 +183,10 @@ func (s *FileUploadService) upload(
 	s.lock.Lock()
 	fileInfoTemp, ok := s.uploadStatus.Load(key)
 	var fileInfo *FileInfo
+	if ok && fileInfoTemp.(*FileInfo).cancelled {
+		s.lock.Unlock()
+		return ErrUploadCancelled
+	}
 	// a chunk count unlike the first chunk's would index past what is recorded and leave the uploads locked
 	if ok && int64(len(fileInfoTemp.(*FileInfo).uploaded)) != totalChunks {
 		s.lock.Unlock()
@@ -178,6 +216,8 @@ func (s *FileUploadService) upload(
 	if !ok {
 		// pre allocate file size, and drop what an older upload left in the .tmp
 		if err := file.Truncate(totalSize); err != nil {
+			file.Close()
+			_ = fsys.Remove(temp) // not begun: nothing would remove it later
 			s.lock.Unlock()
 			return err
 		}
@@ -214,6 +254,9 @@ func (s *FileUploadService) upload(
 
 	s.lock.Lock()
 	defer s.lock.Unlock()
+	if fileInfo.cancelled { // while this chunk was written
+		return ErrUploadCancelled
+	}
 	// handle file after write a chunk
 	// a chunk sent twice counts once, and ends nothing: its first copy did, or will
 	if fileInfo.uploaded[chunkNumber-1] {
@@ -228,16 +271,16 @@ func (s *FileUploadService) upload(
 		s.uploadStatus.Delete(key)
 
 		// the answer to the last chunk is the answer to the upload: it says when the file is not there
-		if err := file.Sync(); err != nil { // on disk before it takes the name: a power cut leaves no empty file there
-			logger.Error("sync file error: ", zap.Error(err))
-			return err
+		err := file.Sync() // on disk before it takes the name: a power cut leaves no empty file there
+		if closeErr := file.Close(); err == nil {
+			err = closeErr
 		}
-		if err := file.Close(); err != nil {
-			logger.Error("close file error: ", zap.Error(err))
-			return err
+		if err == nil {
+			err = fsys.Rename(temp, filepath.Join(base, relativePath))
 		}
-		if err := fsys.Rename(temp, filepath.Join(base, relativePath)); err != nil {
-			logger.Error("rename file error: ", zap.Error(err))
+		if err != nil {
+			logger.Error("an upload could not take its name", zap.Error(err))
+			_ = fsys.Remove(temp) // sent again, it is written whole again
 			return err
 		}
 	}

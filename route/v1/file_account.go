@@ -15,12 +15,14 @@ import (
 	"syscall"
 
 	cfile "github.com/ReCasaOS/CasaOS-Common/utils/file"
+	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
 	"github.com/ReCasaOS/CasaOS/model"
 	"github.com/ReCasaOS/CasaOS/pkg/fileaccess"
 	"github.com/ReCasaOS/CasaOS/pkg/utils/common_err"
 	"github.com/ReCasaOS/CasaOS/pkg/utils/file"
 	"github.com/ReCasaOS/CasaOS/service"
 	"github.com/labstack/echo/v4"
+	"go.uber.org/zap"
 )
 
 // The changes an account makes in Files (CasaOS#168), each through the os.Root of the folder
@@ -234,7 +236,11 @@ func accountDelete(ctx echo.Context, paths []string) error {
 		if err != nil {
 			return outsideRoots(ctx, err)
 		}
-		if service.IsMounted(p) || file.CheckNoMountPoint(p) != nil {
+		if err := file.CheckNoMountPoint(p); err != nil {
+			root.Close()
+			return notDeleted(ctx, err)
+		}
+		if service.IsMounted(p) {
 			root.Close()
 			return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.MOUNTED_DIRECTIORIES, Message: common_err.GetMsg(common_err.MOUNTED_DIRECTIORIES), Data: common_err.GetMsg(common_err.MOUNTED_DIRECTIORIES)})
 		}
@@ -245,7 +251,7 @@ func accountDelete(ctx echo.Context, paths []string) error {
 		err = root.RemoveAll(rel)
 		root.Close()
 		if err != nil {
-			return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.FILE_DELETE_ERROR, Message: common_err.GetMsg(common_err.FILE_DELETE_ERROR), Data: err.Error()})
+			return notDeleted(ctx, err)
 		}
 	}
 	if asTask {
@@ -278,37 +284,40 @@ func measured(ctx echo.Context, p string) (int64, error) {
 	return file.SizeIn(root, rel)
 }
 
-// accountListing is what the folder p holds, read through the root of the account's
-// folder: an entry is measured as it is, and a link is a folder only when it leads to one
-// inside that folder.
-func accountListing(access *fileaccess.Scope, p string) ([]model.Path, error) {
+// accountLstat looks at one entry of an account's listed folder, a var for the tests.
+var accountLstat = (*os.Root).Lstat
+
+// accountListing is what the folder p holds, and the names of its entries that cannot be read,
+// through the root of the account's folder: an entry is measured as it is, and a link is a
+// folder only when it leads to one inside that folder.
+func accountListing(access *fileaccess.Scope, p string) ([]model.Path, []string, error) {
 	root, _, rel, err := access.Root(fileaccess.Read, p, false)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer root.Close()
 	dir, err := root.Open(rel)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	entries, err := dir.ReadDir(-1)
+	names, err := dir.Readdirnames(-1)
 	dir.Close()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	out := make([]model.Path, 0, len(entries))
-	for _, e := range entries {
-		info, err := e.Info()
-		if err != nil {
-			continue // gone since it was listed
-		}
-		entry := model.Path{Name: e.Name(), Path: filepath.Join(p, e.Name()), IsDir: e.IsDir(), Date: info.ModTime(), Size: info.Size()}
+	found, unreadable, err := file.Entries(names, func(name string) (fs.FileInfo, error) { return accountLstat(root, path.Join(rel, name)) })
+	if err != nil {
+		logger.Error("some entries of a folder cannot be read", zap.String("folder", p), zap.Int("entries", len(unreadable)), zap.Error(err))
+	}
+	out := make([]model.Path, 0, len(found))
+	for _, info := range found {
+		entry := model.Path{Name: info.Name(), Path: filepath.Join(p, info.Name()), IsDir: info.IsDir(), Date: info.ModTime(), Size: info.Size()}
 		if info.Mode()&fs.ModeSymlink != 0 {
-			if target, err := root.Stat(path.Join(rel, e.Name())); err == nil {
+			if target, err := root.Stat(path.Join(rel, info.Name())); err == nil {
 				entry.IsDir = target.IsDir()
 			}
 		}
 		out = append(out, entry)
 	}
-	return out, nil
+	return out, unreadable, nil
 }

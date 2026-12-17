@@ -50,24 +50,58 @@ func (c *CasaOS) CheckUploadChunk(ctx echo.Context, params codegen.CheckUploadCh
 	return ctx.NoContent(http.StatusOK)
 }
 
+// uploadAccess checks an upload of relativePath into the folder *path, which it replaces with the
+// path the checks read, against [file] ManagementRoots: the folder, the file it lands in and the
+// `.tmp` it is written to first (pkg/fileroots).
+func uploadAccess(ctx echo.Context, path *string, relativePath, identifier string) (*fileaccess.Scope, error) {
+	target := *path + "/" + relativePath
+	temp := filepath.Join(filepath.Dir(target), service.UploadTempName(identifier, filepath.Base(target)))
+	access, err := uploadScope(ctx)
+	if err == nil {
+		err = access.Check(fileaccess.Write, path, &target, &temp)
+	}
+	return access, err
+}
+
+// uploadRefused answers what uploadAccess refuses.
+func uploadRefused(ctx echo.Context, err error) error {
+	status := http.StatusForbidden
+	if errors.Is(err, fileaccess.ErrRoleUnknown) {
+		status = http.StatusServiceUnavailable // asked again shortly
+	}
+	// message and data, as the v1 file API answers (the dashboard shows data)
+	return ctx.JSON(status, map[string]string{"message": err.Error(), "data": err.Error()})
+}
+
+// CancelUpload ends an upload that will not go on and removes the file it was written to (CasaOS#364).
+func (c *CasaOS) CancelUpload(ctx echo.Context, params codegen.CancelUploadParams) error {
+	path := params.Path
+	access, err := uploadAccess(ctx, &path, params.RelativePath, params.Identifier)
+	if err != nil {
+		return uploadRefused(ctx, err)
+	}
+	if access.User() {
+		root, _, rel, rootErr := access.Root(fileaccess.Write, path, false)
+		if rootErr != nil {
+			return uploadRefused(ctx, rootErr)
+		}
+		defer root.Close()
+		err = c.fileUploadService.CancelUploadIn(root, rel, path, params.RelativePath, params.Identifier)
+	} else {
+		err = c.fileUploadService.CancelUpload(path, params.RelativePath, params.Identifier)
+	}
+	if err != nil {
+		return ctx.JSON(http.StatusInternalServerError, map[string]string{"message": err.Error(), "data": err.Error()})
+	}
+	return ctx.NoContent(http.StatusOK)
+}
+
 func (c *CasaOS) PostUploadFile(ctx echo.Context) error {
 	path := ctx.FormValue("path")
 	relativePath := ctx.FormValue("relativePath")
-	// [file] ManagementRoots: the folder, the file it lands in and the `.tmp`
-	// it is written to first (pkg/fileroots)
-	target := path + "/" + relativePath
-	temp := filepath.Join(filepath.Dir(target), service.UploadTempName(ctx.FormValue("identifier"), filepath.Base(target)))
-	access, err := uploadScope(ctx)
-	if err == nil {
-		err = access.Check(fileaccess.Write, &path, &target, &temp)
-	}
+	access, err := uploadAccess(ctx, &path, relativePath, ctx.FormValue("identifier"))
 	if err != nil {
-		status := http.StatusForbidden
-		if errors.Is(err, fileaccess.ErrRoleUnknown) {
-			status = http.StatusServiceUnavailable // asked again shortly
-		}
-		// message and data, as the v1 file API answers (the dashboard shows data)
-		return ctx.JSON(status, map[string]string{"message": err.Error(), "data": err.Error()})
+		return uploadRefused(ctx, err)
 	}
 
 	// handle the request

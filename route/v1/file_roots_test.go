@@ -30,16 +30,19 @@ func (fakeRootsRepository) Shares() service.SharesService { return fakeNoShares{
 
 type fakeListing struct{ service.SystemService }
 
-func (fakeListing) GetDirPath(path string) ([]model.Path, error) {
+// fakeUnreadable is what the fake listing says it could not read.
+var fakeUnreadable []string
+
+func (fakeListing) GetDirPath(path string) ([]model.Path, []string, error) {
 	entries, err := os.ReadDir(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	out := []model.Path{}
 	for _, e := range entries {
 		out = append(out, model.Path{Name: e.Name(), Path: filepath.Join(path, e.Name()), IsDir: e.IsDir()})
 	}
-	return out, nil
+	return out, fakeUnreadable, nil
 }
 
 func (fakeListing) MkdirAll(path string) (int, error) {
