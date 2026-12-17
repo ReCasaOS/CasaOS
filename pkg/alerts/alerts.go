@@ -70,7 +70,7 @@ const (
 	// Cleanup is what the weekly cleanup of Docker freed, or why it could not.
 	Cleanup = "cleanup"
 	// Vulnerabilities is what the scan module found in the images of the apps: a critical
-	// vulnerability that an update of the app fixes.
+	// vulnerability, in an app an update is offered for.
 	Vulnerabilities = "vulnerabilities"
 	// Monitors is an address the owner has the box watch (pkg/monitors): it stopped answering.
 	Monitors = "monitors"
