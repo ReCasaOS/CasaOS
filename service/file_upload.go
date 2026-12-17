@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
 	"github.com/labstack/echo/v4"
@@ -21,7 +22,7 @@ type FileInfo struct {
 	init             bool
 	uploaded         []bool
 	uploadedChunkNum int64
-	cancelled        bool // kept in the table once cancelled: a chunk still on its way is refused, not begun again
+	cancelled        bool // kept in the table for cancelledUploadKept: a chunk still on its way is refused, not begun again
 }
 
 // ErrInvalidChunk is a chunk number outside 1..totalChunks, a chunk count the file's size cannot have, or one that differs from the upload's first chunk.
@@ -30,6 +31,10 @@ var ErrInvalidChunk = errors.New("invalid chunk number")
 // ErrUploadCancelled is a chunk of an upload that was cancelled.
 var ErrUploadCancelled = errors.New("the upload was cancelled")
 
+// cancelledUploadKept is how long a cancelled upload is remembered. The client stops sending before
+// it cancels: a chunk that comes after this one is not expected. A var for the tests.
+var cancelledUploadKept = 5 * time.Minute
+
 // maxChunks bounds the chunk table: 16 TiB in the dashboard's 1 MiB chunks.
 const maxChunks = 1 << 24
 
@@ -37,6 +42,11 @@ const maxChunks = 1 << 24
 // older one gave the file's size and name, so the same file sent to two folders carried it twice:
 // the file it lands in tells them apart.
 type uploadKey struct{ identifier, target string }
+
+// newUploadKey cleans target as the path of the temporary file is: every spelling of one file is one upload.
+func newUploadKey(identifier, target string) uploadKey {
+	return uploadKey{identifier, filepath.Clean(target)}
+}
 
 // UploadTempName is the name of the file an upload is written to, beside the file name it then
 // takes: one per upload (its identifier) and file, so two uploads of the same name never write
@@ -75,7 +85,7 @@ func (s *FileUploadService) TestChunk(
 	target string,
 	chunkNumber int64,
 ) error {
-	fileInfoTemp, ok := s.uploadStatus.Load(uploadKey{identifier, target})
+	fileInfoTemp, ok := s.uploadStatus.Load(newUploadKey(identifier, target))
 
 	if !ok {
 		return fmt.Errorf("file not found")
@@ -149,16 +159,27 @@ func (s *FileUploadService) CancelUploadIn(root *os.Root, rel, path, relativePat
 func (s *FileUploadService) cancel(fsys uploadFS, base, path, relativePath, identifier string) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	known, begun := s.uploadStatus.LoadOrStore(uploadKey{identifier, path + "/" + relativePath}, &FileInfo{init: true, cancelled: true})
+	key := newUploadKey(identifier, path+"/"+relativePath)
+	known, begun := s.uploadStatus.LoadOrStore(key, &FileInfo{init: true, cancelled: true})
 	fileInfo := known.(*FileInfo)
-	if !begun || fileInfo.cancelled {
+	if !begun {
+		s.forgetLater(key, fileInfo)
+		return nil
+	}
+	if fileInfo.cancelled {
 		return nil
 	}
 	if err := fsys.Remove(uploadTemp(base, relativePath, identifier)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err // still there: it can be cancelled again
 	}
 	fileInfo.cancelled, fileInfo.uploaded = true, nil
+	s.forgetLater(key, fileInfo)
 	return nil
+}
+
+// forgetLater drops a cancelled upload from the table after cancelledUploadKept.
+func (s *FileUploadService) forgetLater(key uploadKey, cancelled *FileInfo) {
+	time.AfterFunc(cancelledUploadKept, func() { s.uploadStatus.CompareAndDelete(key, cancelled) })
 }
 
 func (s *FileUploadService) upload(
@@ -180,7 +201,7 @@ func (s *FileUploadService) upload(
 	if totalChunks < 1 || totalChunks > maxChunks || chunkNumber < 1 || chunkNumber > totalChunks || chunkSize < 1 || totalSize < 0 || totalChunks > totalSize/chunkSize+1 {
 		return ErrInvalidChunk
 	}
-	key := uploadKey{identifier, path + "/" + relativePath}
+	key := newUploadKey(identifier, path+"/"+relativePath)
 	s.lock.Lock()
 	fileInfoTemp, ok := s.uploadStatus.Load(key)
 	var fileInfo *FileInfo

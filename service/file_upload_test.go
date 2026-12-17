@@ -385,6 +385,62 @@ func TestACancelRacingItsChunksLeavesNothing(t *testing.T) {
 	}
 }
 
+// Two spellings of one file are one upload: its temporary file is the same.
+func TestACancelFindsItsUploadUnderAnotherSpelling(t *testing.T) {
+	dir := t.TempDir()
+	uploads := NewFileUploadService()
+	send := func(n int64) error {
+		return uploads.UploadFile(nil, dir, n, 3, 3, 2, 6, "one", "a.txt", "a.txt", uploadChunk(t, "abc"))
+	}
+	if err := send(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := uploads.TestChunk(nil, "one", dir+"//./a.txt", 1); err != nil {
+		t.Errorf("the chunk sent is not found under another spelling: %v", err)
+	}
+	if err := uploads.CancelUpload(dir+"/", "./a.txt", "one"); err != nil {
+		t.Fatal(err)
+	}
+	if got := filesIn(t, dir); len(got) != 0 {
+		t.Errorf("the cancelled upload left %v", got)
+	}
+	if err := send(2); !errors.Is(err, ErrUploadCancelled) {
+		t.Errorf("a late chunk: %v, want %v", err, ErrUploadCancelled)
+	}
+}
+
+// What is kept of a cancel refuses a first chunk that comes late, and is gone after a while.
+func TestWhatIsKeptOfACancelIsDropped(t *testing.T) {
+	was := cancelledUploadKept
+	t.Cleanup(func() { cancelledUploadKept = was })
+	cancelledUploadKept = 300 * time.Millisecond
+	dir := t.TempDir()
+	uploads := NewFileUploadService()
+	send := func(id string) error {
+		return uploads.UploadFile(nil, dir, 1, 3, 3, 2, 6, id, "a.txt", "a.txt", uploadChunk(t, "abc"))
+	}
+	if err := send("begun"); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"begun", "never begun"} {
+		if err := uploads.CancelUpload(dir, "a.txt", id); err != nil {
+			t.Fatal(err)
+		}
+		if err := send(id); !errors.Is(err, ErrUploadCancelled) {
+			t.Errorf("%s: a late chunk: %v, want %v", id, err, ErrUploadCancelled)
+		}
+	}
+	kept := func() (n int) {
+		uploads.uploadStatus.Range(func(any, any) bool { n++; return true })
+		return n
+	}
+	for end := time.Now().Add(5 * time.Second); kept() > 0 && time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+	}
+	if n := kept(); n != 0 {
+		t.Errorf("%d cancelled uploads are still kept", n)
+	}
+}
+
 // An upload that cannot take its name is over: the file it was written to goes with it.
 func TestAnUploadThatFailsAtItsEndLeavesNothing(t *testing.T) {
 	dir := t.TempDir()
