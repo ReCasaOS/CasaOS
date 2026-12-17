@@ -78,7 +78,7 @@ func TestDeletingWhatCannotBeReadSaysWhy(t *testing.T) {
 	}
 	// looked at, it answers ENOTDIR: an error other than "not there", as EIO is
 	for _, how := range []string{"?as_task=true", "?to_trash=true", ""} {
-		rec := callAs(t, "1", DeleteFile, http.MethodDelete, "/v1/batch"+how, []string{file + "/entry"})
+		rec := call(t, DeleteFile, http.MethodDelete, "/v1/batch"+how, []string{file + "/entry"})
 		var answer struct {
 			Success int    `json:"success"`
 			Message string `json:"message"`
