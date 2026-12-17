@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 )
 
@@ -10,12 +11,17 @@ import (
 var (
 	offlineAfter = 10 * time.Minute
 	startGrace   = 10 * time.Minute
-	watchEvery   = time.Minute
+	// watchEvery is atomic: a test shortens it while another test's watch may still start
+	watchEvery = func() *atomic.Int64 {
+		var d atomic.Int64
+		d.Store(int64(time.Minute))
+		return &d
+	}()
 )
 
 // watchOffline runs checkOffline every minute until ctx ends.
 func (f *Fleet) watchOffline(ctx context.Context) {
-	tick := time.NewTicker(watchEvery)
+	tick := time.NewTicker(time.Duration(watchEvery.Load()))
 	defer tick.Stop()
 	for {
 		select {
@@ -23,6 +29,9 @@ func (f *Fleet) watchOffline(ctx context.Context) {
 			return
 		case <-tick.C:
 			f.checkOffline()
+			f.expireIn()
+			f.dropStaleOut()
+			f.resumeIn()
 			f.expireQueue()
 			f.kickQueue()
 		}

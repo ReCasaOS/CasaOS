@@ -222,6 +222,53 @@ func PostFleetBoxCode(ctx echo.Context) error {
 	return ok(ctx, map[string]any{"code": code.String()})
 }
 
+// PostFleetBoxHandover starts giving the master role to a box of the fleet; the
+// status (master.handover) says how it goes.
+//
+// @Summary fleet: make a box the master
+// @Produce application/json
+// @Tags fleet
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Failure 404 {object} model.Result "no such box"
+// @Failure 409 {object} model.Result "this box is not a master, or a change of master is under way"
+// @Router /fleet/boxes/{id}/handover [post]
+func PostFleetBoxHandover(ctx echo.Context) error {
+	return boxResult(ctx, fleet.Default.Handover(ctx.Param("id")))
+}
+
+// PostFleetHandoverCancel cancels a change of master whose new master never
+// confirmed: this box renews the fleet's secret at the relay and stays the
+// master. A relay that cannot renew it is answered 409 with data
+// {"needs": "without_renewal"}: asked again with that, the cancel goes on.
+//
+// @Summary fleet: cancel a change of master
+// @Accept application/json
+// @Produce application/json
+// @Tags fleet
+// @Security ApiKeyAuth
+// @Param body body object false "{\"without_renewal\": true} once the owner accepted that the secret stays as it is"
+// @Success 200 {object} model.Result
+// @Failure 409 {object} model.Result "nothing to cancel, the new master took the role, or the relay cannot renew the secret"
+// @Router /fleet/handover/cancel [post]
+func PostFleetHandoverCancel(ctx echo.Context) error {
+	var body struct {
+		WithoutRenewal bool `json:"without_renewal"`
+	}
+	if ctx.Request().ContentLength != 0 {
+		if err := ctx.Bind(&body); err != nil {
+			return bad(ctx, err)
+		}
+	}
+	switch err := fleet.Default.CancelHandover(body.WithoutRenewal); {
+	case errors.Is(err, fleet.ErrCancelNoRenewal):
+		return ctx.JSON(http.StatusConflict, model.Result{Success: common_err.CLIENT_ERROR, Message: err.Error(), Data: map[string]string{"needs": "without_renewal"}})
+	case err != nil:
+		return fail(ctx, http.StatusConflict, err)
+	}
+	return ok(ctx, fleetStatus())
+}
+
 // GetFleetBackups answers the state of every box's backups, from the snapshots
 // the master's poller keeps (it asks no box), with whether a Fleet alert would
 // be sent anywhere and how often the boxes are read.

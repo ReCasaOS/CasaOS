@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +50,13 @@ type MasterStatus struct {
 	NetConnected bool   `json:"net_connected,omitempty"`
 	NetError     string `json:"net_error,omitempty"`
 	NetState     string `json:"net_state,omitempty"` // NetNeedsLogin when the node key expired
+	// Gen counts the changes of master of the fleet; Received when this box took the role from another.
+	Gen      int       `json:"gen,omitempty"`
+	Received *Received `json:"received,omitempty"`
+	// Handover is the change of master this box runs, or the last one that stopped.
+	Handover *HandoverStatus `json:"handover,omitempty"`
+	// SecretRotation: after this box took the role, whether the relay gave the fleet a new secret.
+	SecretRotation string `json:"secret_rotation,omitempty"`
 }
 
 // BoxStatus is one box as the dashboard sees it: never its key.
@@ -67,6 +75,8 @@ type BoxStatus struct {
 	ShareKey string `json:"share_key,omitempty"`
 	// Caps: what the box's core said it can do in its last hello; an older core says nothing.
 	Caps []string `json:"caps,omitempty"`
+	// NotFollowed: this box took the role from another, and this box has not been seen here since.
+	NotFollowed bool `json:"not_followed,omitempty"`
 }
 
 // tunnel is one live connection from a box.
@@ -139,6 +149,17 @@ var upgrader = websocket.Upgrader{}
 func (f *Fleet) HandleTunnel(w http.ResponseWriter, r *http.Request) {
 	box, ok := f.authorize(r.Header.Get("Authorization"))
 	if !ok {
+		if moved := f.movedFor(r.Header.Get("Authorization")); moved != "" {
+			// this box gave the master role away: a box of the list that was away is sent on
+			w.Header().Set(movedHeader, moved)
+			http.Error(w, "the fleet's master moved", http.StatusConflict)
+			return
+		}
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if !absent(f.handoverInPath()) {
+		// the master role is taken, not finished: no box, the old master's check included, is served yet
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -150,6 +171,14 @@ func (f *Fleet) HandleTunnel(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadDeadline(time.Now().Add(helloWait))
 	var hello frame
 	if err := conn.ReadJSON(&hello); err != nil || hello.T != "hello" {
+		conn.Close()
+		return
+	}
+	if hello.Probe { // a box checking it may move here: answered once its key is checked again, never a tunnel
+		if f.keyHolds(box) {
+			conn.SetWriteDeadline(time.Now().Add(writeWait))
+			conn.WriteJSON(frame{T: "probe"}) //nolint:errcheck // no answer: the box stays where it is
+		}
 		conn.Close()
 		return
 	}
@@ -181,6 +210,15 @@ func (f *Fleet) HandleTunnel(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+// keyHolds says box b's key, as the handshake checked it, is still the one in the list.
+func (f *Fleet) keyHolds(b Box) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st, on := f.master()
+	i := indexOf(st.Boxes, b.ID)
+	return on && i >= 0 && st.Boxes[i].KeyHash == b.KeyHash
 }
 
 // authorize finds the box behind a "Fleet <id>:<key>" header.
@@ -224,7 +262,9 @@ func (f *Fleet) attach(t *tunnel, hello frame) bool {
 	st.Boxes[i].LastSeen, st.Boxes[i].Hostname, st.Boxes[i].Version = f.Now(), cut(hello.Hostname), cut(hello.Version)
 	st.Boxes[i].WebScheme, st.Boxes[i].WebPort = validWeb(hello.WebScheme, hello.WebPort)
 	st.Boxes[i].Caps = knownCaps(hello.Caps)
+	unpost := f.followed(&st, t.boxID)
 	err := f.saveMaster(st)
+	clearNext := !st.Boxes[i].Self && slices.Contains(st.Boxes[i].Caps, CapHandover) && hello.NextGen > 0 && !f.handoverPending()
 	f.mu.Unlock()
 	if err != nil {
 		f.Log("fleet: cannot record a box's hello", err)
@@ -239,6 +279,22 @@ func (f *Fleet) attach(t *tunnel, hello frame) bool {
 	}
 	f.RefreshBackups(t.boxID)
 	go f.drain(t.boxID)
+	if unpost {
+		go f.sendUnpost()
+	}
+	if clearNext { // no change of master under way: the next master the box keeps is stale
+		go func() {
+			// under relayMu, answered before a change of master can start: the
+			// clear never reaches the box after the notice of a new one
+			if !f.lockRelaySoon() {
+				return // busy: the pointer expires anyway
+			}
+			defer f.relayMu.Unlock()
+			if !f.handoverPending() {
+				f.control(t.boxID, "abort", ctlAbort{Gen: st.Gen, Upto: hello.NextGen}) //nolint:errcheck // best-effort, as above
+			}
+		}()
+	}
 	return true
 }
 
@@ -333,6 +389,9 @@ var errMemberElsewhere = errors.New("this box is a member of a fleet: leave it b
 func (f *Fleet) EnableMaster(address string) error {
 	f.relayMu.Lock()
 	defer f.relayMu.Unlock()
+	if f.handoverPending() {
+		return ErrHandoverPending
+	}
 	f.mu.Lock()
 	_, on := f.master()
 	rs, haveRelay := f.loadRelay()
@@ -573,6 +632,9 @@ func (f *Fleet) DisableMaster() error {
 	if f.handoverPending() { // the fleet at the relay is the one being handed over
 		return ErrHandoverPending
 	}
+	if f.oldMasterBehind() { // the fleet at the relay is the one the old master still waits on
+		return errOldMasterBehind
+	}
 	f.mu.Lock()
 	st, _ := f.loadMaster()
 	rs, haveRelay := f.loadRelay()
@@ -630,6 +692,9 @@ func (f *Fleet) AddBox(name, link string, self bool) (Box, Code, error) {
 	}
 	f.relayMu.Lock()
 	defer f.relayMu.Unlock()
+	if f.handoverPending() {
+		return Box{}, Code{}, ErrHandoverPending
+	}
 	st, on := f.snapshot()
 	if !on {
 		return Box{}, Code{}, ErrMasterOff
@@ -709,6 +774,9 @@ func (f *Fleet) RenameBox(id string, name, link *string) error {
 func (f *Fleet) RemoveBox(id string) error {
 	f.relayMu.Lock()
 	defer f.relayMu.Unlock()
+	if f.handoverPending() {
+		return ErrHandoverPending
+	}
 	f.mu.Lock()
 	st, on := f.master()
 	if !on {
@@ -734,6 +802,9 @@ func (f *Fleet) RemoveBox(id string) error {
 	if err == nil {
 		f.removeNode(st, box)
 		f.noteBox(KindBoxRemoved, box, "")
+		if slices.Contains(st.Pending, id) { // the post of the master this box took the role from need not wait for it
+			go f.sendUnpost()
+		}
 	}
 	return err
 }
@@ -755,6 +826,9 @@ func (f *Fleet) RotateCode(id string) (Code, error) {
 	}
 	f.relayMu.Lock()
 	defer f.relayMu.Unlock()
+	if f.handoverPending() {
+		return Code{}, ErrHandoverPending
+	}
 	f.mu.Lock()
 	st, on := f.master()
 	live := f.tunnels[id] != nil
@@ -839,9 +913,10 @@ func (f *Fleet) MasterStatus() (MasterStatus, bool) {
 		f.mu.Unlock()
 		return MasterStatus{}, false
 	}
-	out := MasterStatus{Address: st.Address, Boxes: make([]BoxStatus, 0, len(st.Boxes)), Relay: st.Relay, NetAddr: st.NetAddr}
+	out := MasterStatus{Address: st.Address, Boxes: make([]BoxStatus, 0, len(st.Boxes)), Relay: st.Relay, NetAddr: st.NetAddr,
+		Gen: st.Gen, Received: st.Received, Handover: f.handoverStatus(), SecretRotation: st.SecretRotation}
 	for _, b := range st.Boxes {
-		bs := BoxStatus{ID: b.ID, Name: b.Name, URL: b.URL, Self: b.Self, Online: f.tunnels[b.ID] != nil, LastSeen: b.LastSeen, Hostname: b.Hostname, Version: b.Version, NeedsRecode: b.NeedsRecode, Caps: b.Caps}
+		bs := BoxStatus{ID: b.ID, Name: b.Name, URL: b.URL, Self: b.Self, Online: f.tunnels[b.ID] != nil, LastSeen: b.LastSeen, Hostname: b.Hostname, Version: b.Version, NeedsRecode: b.NeedsRecode, Caps: b.Caps, NotFollowed: slices.Contains(st.Pending, b.ID)}
 		if lerr, ok := f.linked[b.ID]; ok && st.Relay != "" && !b.Self {
 			bs.ShareKey = "linked"
 			if lerr != nil {
@@ -915,7 +990,7 @@ func (f *Fleet) code(st MasterState, box Box, key, joinKey string) (Code, error)
 	}
 	c := Code{MasterURL: master, BoxID: box.ID, Key: key, CertSHA256: fp}
 	if st.Relay != "" && !box.Self {
-		c.Relay, c.JoinKey, c.Fleet = st.Relay, joinKey, st.FleetID
+		c.Relay, c.JoinKey, c.Fleet, c.Gen = st.Relay, joinKey, st.FleetID, st.Gen
 	}
 	return c, nil
 }

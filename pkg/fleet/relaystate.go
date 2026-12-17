@@ -54,8 +54,14 @@ type RelayState struct {
 	Relay   string `json:"relay"`
 	FleetID string `json:"fleet_id"`
 	Secret  string `json:"secret"`
-	Remote  bool   `json:"remote,omitempty"`
-	NetAddr string `json:"net_addr,omitempty"`
+	// NextSecret is the secret this box asked the relay to switch to, kept before it asks:
+	// a lost answer is finished by asking again with it.
+	NextSecret string `json:"next_secret,omitempty"`
+	// RenewedFor is the change of master whose cancel the last renewal was, written with the
+	// new secret: a cancel stopped before it recorded the renewal knows it was done.
+	RenewedFor string `json:"renewed_for,omitempty"`
+	Remote     bool   `json:"remote,omitempty"`
+	NetAddr    string `json:"net_addr,omitempty"`
 }
 
 func (f *Fleet) relayPath() string { return filepath.Join(f.Root, StateDir, "relay.json") }
@@ -251,6 +257,12 @@ func (f *Fleet) ChangeRelay(ctx context.Context, relayURL string) error {
 	}
 	f.relayMu.Lock()
 	defer f.relayMu.Unlock()
+	if f.handoverPending() {
+		return ErrHandoverPending
+	}
+	if f.oldMasterBehind() {
+		return errOldMasterBehind
+	}
 	st, on := f.snapshot()
 	if !on || st.Relay == "" {
 		return errors.New("the master does not run over a relay: enable it over one first")

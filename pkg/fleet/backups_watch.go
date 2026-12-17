@@ -54,6 +54,7 @@ func (f *Fleet) passBackups(ctx context.Context) {
 // pollBoxes polls the online boxes, or only the box only when it is not "",
 // stores each answer and raises or resolves its alerts.
 func (f *Fleet) pollBoxes(ctx context.Context, only string) {
+	tenure := f.tenureNow() // before the boxes are read: a list of an earlier tenure never gets a later one
 	var boxes []Box
 	f.mu.Lock()
 	st, on := f.master()
@@ -72,12 +73,34 @@ func (f *Fleet) pollBoxes(ctx context.Context, only string) {
 		all.Add(1)
 		go func() {
 			defer func() { <-slots; all.Done() }()
-			b := f.pollBox(ctx, box)
-			f.alertBackups(&b) // first: an alert it keeps up makes the box not green
-			f.storeBackups(b)
+			f.keepPolled(f.pollBox(ctx, box), tenure)
 		}()
 	}
 	all.Wait()
+}
+
+// keepPolled raises the alerts of a poll's answer and stores it, both only while
+// this box keeps the role it had when the poll started (tenure).
+func (f *Fleet) keepPolled(b BoxBackups, tenure int) {
+	b.tenure = tenure
+	f.alertBackups(&b) // first: an alert it keeps up makes the box not green
+	f.storeBackups(b)
+}
+
+// tenureNow is the count of this box's changes of role, for a poll to start with.
+func (f *Fleet) tenureNow() int {
+	f.backupMu.Lock()
+	defer f.backupMu.Unlock()
+	return f.backupTenure
+}
+
+// newTenure ends the polls of the role this box leaves: their answers are dropped.
+func (f *Fleet) newTenure() {
+	f.tenureMu.Lock() // waits for the alerts going out: none of the tenure ending goes out after it
+	defer f.tenureMu.Unlock()
+	f.backupMu.Lock()
+	f.backupTenure++
+	f.backupMu.Unlock()
 }
 
 // alertBackups raises each problem of a box's fresh answer, every pass while
@@ -96,6 +119,9 @@ func (f *Fleet) alertBackups(b *BoxBackups) {
 	if b.Error != "" {
 		return
 	}
+	// the tenure checked below stays the current one until the alerts went out
+	f.tenureMu.RLock()
+	defer f.tenureMu.RUnlock()
 	type call struct {
 		key, sentence string
 		problem       bool
@@ -150,9 +176,9 @@ func (f *Fleet) alertBackups(b *BoxBackups) {
 	}
 	var gone []string
 	f.backupMu.Lock()
-	if f.backupGone[b.BoxID] {
+	if f.backupGone[b.BoxID] || b.tenure != f.backupTenure {
 		f.backupMu.Unlock()
-		return // removed while it was polled
+		return // removed while it was polled, or polled before this box's role changed
 	}
 	if f.backupProblems == nil {
 		f.backupProblems = map[string]string{}

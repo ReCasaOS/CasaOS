@@ -7,6 +7,7 @@ package fleet
 import (
 	"context"
 	"crypto/tls"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -57,10 +58,20 @@ type Fleet struct {
 	// backupProblems are the alerts raised since the master started, by key, each with its resolution
 	backupProblems map[string]string
 	backupGone     map[string]bool // the boxes removed: a poll on its way stores and says nothing
+	backupTenure   int             // counts this box's changes of role: a poll started in an earlier one stores and says nothing
+	tenureMu       sync.RWMutex    // a poll's alerts go out under it read; a change of tenure takes it whole
 	backupWake     chan string     // a box to poll soon: its tunnel just attached
 	// the master polls its online boxes every backupEvery, the first time backupFirst after it
 	// starts (its tunnels come back meanwhile), and a box backupSettle after its tunnel attached
 	backupEvery, backupFirst, backupSettle time.Duration
+
+	ho handoverRun // the change of master this box runs, when it gives the role (handover.go)
+	// dialNet, when a test sets it, opens the connection of a tunnel dial; the system's otherwise
+	dialNet func(ctx context.Context, network, addr string) (net.Conn, error)
+	// cut, when a test sets it, is asked before each write of a handover: an error stops there, as a crash would
+	cut func(what string) error
+	// syncDir, when a test sets it, syncs a folder after a handover write, in place of the system's
+	syncDir func(dir string) error
 }
 
 // New makes a Fleet rooted at root, with the box's defaults.

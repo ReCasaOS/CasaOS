@@ -73,6 +73,24 @@ type MasterState struct {
 	Relay   string `json:"relay,omitempty"`
 	FleetID string `json:"fleet_id,omitempty"`
 	NetAddr string `json:"net_addr,omitempty"`
+	// Gen counts the changes of master of this fleet: each handover gives the new
+	// master one more. A box follows only a master of a higher gen.
+	Gen int `json:"gen,omitempty"`
+	// Received: this box took the role from another one (handover).
+	Received *Received `json:"received,omitempty"`
+	// Pending are the boxes not seen here since this box took the role, and
+	// PostTo the box that gave it, told each time the list shrinks.
+	Pending []string `json:"pending,omitempty"`
+	PostTo  string   `json:"post_to,omitempty"`
+	// SecretRotation says what became of the fleet's secret after this box took
+	// the role: "done", "unsupported" (the relay has no such route) or "failed".
+	SecretRotation string `json:"secret_rotation,omitempty"`
+}
+
+// Received is when, and from which box, a master took its role.
+type Received struct {
+	From string    `json:"from"`
+	At   time.Time `json:"at"`
 }
 
 // MemberState is member.json: the code the owner pasted, kept, without its
@@ -86,6 +104,30 @@ type MemberState struct {
 	// FleetID is the code's fleet at the relay: another fleet's code makes this
 	// box leave this one first. Empty for a code of an older master.
 	FleetID string `json:"fleet_id,omitempty"`
+	// Gen is the gen of the master this box follows (MasterState.Gen).
+	Gen int `json:"gen,omitempty"`
+	// Next is the master this box was told the role is moving to: it goes
+	// there only once that master took its key (handover.go).
+	Next *NextMaster `json:"next,omitempty"`
+	// MasterName and MovedAt: the master this box follows since a handover, and when it moved there.
+	MasterName string    `json:"master_name,omitempty"`
+	MovedAt    time.Time `json:"moved_at,omitzero"`
+}
+
+// NextMaster is a master a box may move to, as the current master said it.
+type NextMaster struct {
+	URL        string    `json:"u"`
+	CertSHA256 string    `json:"f"`
+	Gen        int       `json:"g"`
+	Name       string    `json:"n,omitempty"`
+	Until      time.Time `json:"until,omitzero"`
+}
+
+// sameMaster says whether two member.json name the same master with the same
+// key: what the member loop must redial for. Next and the rest are not.
+func (m MemberState) sameMaster(o MemberState) bool {
+	return m.MasterURL == o.MasterURL && m.BoxID == o.BoxID && m.Key == o.Key &&
+		m.MasterCertSHA256 == o.MasterCertSHA256 && m.Relay == o.Relay && m.FleetID == o.FleetID
 }
 
 // netOwn is netown.json: the relay whose private network this box joined (or is

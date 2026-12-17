@@ -15,6 +15,7 @@ const (
 // BoxBackups is one box's backups as GET /v1/fleet/backups shows them.
 type BoxBackups struct {
 	BoxID                string                `json:"box_id"`
+	tenure               int                   // the master's tenure the poll started in (keepPolled)
 	Name                 string                `json:"name"`
 	Online               bool                  `json:"online"`
 	PolledAt             time.Time             `json:"polled_at,omitzero"`
@@ -274,8 +275,8 @@ func (f *Fleet) storeBackups(b BoxBackups) {
 	}
 	f.backupMu.Lock()
 	defer f.backupMu.Unlock()
-	if f.backupGone[b.BoxID] {
-		return // removed while it was polled
+	if f.backupGone[b.BoxID] || b.tenure != f.backupTenure {
+		return // removed while it was polled, or polled before this box's role changed
 	}
 	if f.backups == nil {
 		f.backups = map[string]BoxBackups{}

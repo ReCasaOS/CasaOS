@@ -52,6 +52,8 @@ var (
 	ErrNodeUnknown = errors.New("the relay does not know this box's node")
 	// ErrBoxKeyLinked: 409 on SetBoxKey.
 	ErrBoxKeyLinked = errors.New("a different key is already linked to this box at the relay")
+	// ErrRelayNoRotation: 400, 404 or 405 on RotateSecret: a relay older than the route.
+	ErrRelayNoRotation = errors.New("this relay cannot give a fleet a new secret yet: its operator must update it")
 )
 
 // RelayBusyError is the ErrRelayBusy a client gets, with how long the relay asked to wait
@@ -311,6 +313,43 @@ func (c *RelayClient) DeleteFleet(ctx context.Context, relay, fleetID, secret st
 		return err
 	case r.status == http.StatusNoContent, r.status == http.StatusNotFound:
 		return nil
+	}
+	return r.statusError()
+}
+
+var errRotateMalformed = errors.New("the relay refused the new secret as malformed")
+
+// RotateSecret replaces the fleet's secret with next, which the caller made and
+// kept first: POST /v1/fleets/{id}/secret {"secret": next} with the current one,
+// answered 204; the current one opens nothing after. Asked again with next as the
+// current one, it answers 204 too, so a caller whose answer was lost learns where
+// it stands. Errors: ErrRelayNoRotation (a relay without the route answers Go's
+// plain-text 404, or 405), ErrRelayFleetGone, ErrRelayAuth (the
+// current one no longer opens the fleet; a 409 says another renewal won),
+// ErrRelayBusy, ErrRelayUnreachable.
+func (c *RelayClient) RotateSecret(ctx context.Context, relay, fleetID, secret, next string) error {
+	if fleetID == "" || secret == "" || next == "" {
+		return errNoFleet
+	}
+	body, _ := json.Marshal(map[string]string{"secret": next})
+	r, err := c.do(ctx, http.MethodPost, relay, fleetPath(fleetID)+"/secret", bearer(secret), body)
+	if err != nil {
+		return err
+	}
+	switch r.status {
+	case http.StatusNoContent: // only this: a relay that made a secret of its own would answer otherwise
+		return nil
+	case http.StatusNotFound:
+		if r.errorText() == "fleet not found" {
+			return ErrRelayFleetGone
+		}
+		return ErrRelayNoRotation
+	case http.StatusMethodNotAllowed:
+		return ErrRelayNoRotation
+	case http.StatusBadRequest: // the relay has the route and refused the body: never "it cannot renew"
+		return errRotateMalformed
+	case http.StatusConflict:
+		return ErrRelayAuth
 	}
 	return r.statusError()
 }

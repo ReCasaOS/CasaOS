@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"strings"
 )
 
 // Code is what the owner copies from the master into a box's settings: where
@@ -29,6 +30,8 @@ type Code struct {
 	// Fleet is the master's fleet at the relay: a member told to join another one
 	// leaves its own first. Absent from the codes of an older master.
 	Fleet string `json:"n,omitempty"`
+	// Gen is the fleet's count of changes of master when the code was made.
+	Gen int `json:"g,omitempty"`
 }
 
 // String is the one line the owner copies.
@@ -57,6 +60,9 @@ func ParseCode(s string) (Code, error) {
 		return Code{}, errors.New("the certificate fingerprint in the code is malformed")
 	}
 	// a relay without a join key: the code of a box already on its network (RotateCode)
+	if c.Gen < 0 || c.Gen > maxGen {
+		return Code{}, errors.New("the enrolment code is malformed")
+	}
 	if c.JoinKey != "" && c.Relay == "" {
 		return Code{}, errors.New("the enrolment code has a join key but no relay")
 	}
@@ -137,8 +143,9 @@ func KeyHash(key string) string {
 
 // loopbackHost says whether a host is this box's own loopback.
 func loopbackHost(h string) bool {
+	h = strings.TrimSuffix(strings.ToLower(h), ".")
 	ip := net.ParseIP(h)
-	return h == "localhost" || (ip != nil && ip.IsLoopback())
+	return h == "localhost" || (ip != nil && (ip.IsLoopback() || ip.IsUnspecified()))
 }
 
 func isHex(s string, n int) bool {
