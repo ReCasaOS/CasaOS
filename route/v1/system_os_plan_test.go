@@ -287,12 +287,14 @@ func TestRestartEndsThePlanBeforeItEndsTheCore(t *testing.T) {
 	withOSPlanService(t, fake)
 	real := exitCore
 	exitCore = func(code int) { fake.events = append(fake.events, fmt.Sprintf("exit %d", code)) }
-	t.Cleanup(func() { exitCore = real })
+	stopFiles := stopFileOperations
+	stopFileOperations = func(time.Duration) { fake.events = append(fake.events, "stop the copy") }
+	t.Cleanup(func() { exitCore, stopFileOperations = real, stopFiles })
 	request := httptest.NewRequest(http.MethodPost, "/v1/sys/stop", nil)
 	if err := PostKillCasaOS(echo.New().NewContext(request, httptest.NewRecorder())); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(fake.events, []string{"stop the settling", "stop the plan", "exit 0"}) {
+	if !slices.Equal(fake.events, []string{"stop the settling", "stop the plan", "stop the copy", "exit 0"}) {
 		t.Errorf("events = %v", fake.events)
 	}
 	if fake.stopWait != service.OSPlanStopWait || fake.settleWait != service.OSPlanStopWait || service.OSPlanStopWait < 5*time.Second {

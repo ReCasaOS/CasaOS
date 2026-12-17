@@ -33,8 +33,9 @@ var ErrUploadCancelled = errors.New("the upload was cancelled")
 // maxChunks bounds the chunk table: 16 TiB in the dashboard's 1 MiB chunks.
 const maxChunks = 1 << 24
 
-// uploadKey names an upload in progress. The dashboard's identifier is the file's size and name,
-// so the same file sent to two folders carries it twice: the file it lands in tells them apart.
+// uploadKey names an upload in progress. The dashboard gives every upload its own identifier; an
+// older one gave the file's size and name, so the same file sent to two folders carried it twice:
+// the file it lands in tells them apart.
 type uploadKey struct{ identifier, target string }
 
 // UploadTempName is the name of the file an upload is written to, beside the file name it then

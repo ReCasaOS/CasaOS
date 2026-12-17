@@ -400,6 +400,9 @@ func GetCasaOSPort(ctx echo.Context) error {
 // exitCore ends the core: os.Exit, and a test's own in its place.
 var exitCore = os.Exit
 
+// stopFileOperations stops the running copy before the core ends, and a test's own in its place.
+var stopFileOperations = service.StopFileOperations
+
 // @Summary active killing casaos
 // @Produce  application/json
 // @Accept application/json
@@ -411,9 +414,11 @@ func PostKillCasaOS(ctx echo.Context) error {
 	// os.Exit does not go through the handler of main.go that ends the plan of the upgrade of the operating system that is being
 	// made (it cancels the job, and waits for it to remove the directory it made in /var/tmp), and the loop that looks at an
 	// upgrade that is open (it waits for the look that is being made, so that no unit is started by a core that is going): this
-	// does the same first, so that a restart asked for here ends them as a signal does
+	// does the same first, so that a restart asked for here ends them as a signal does; and so for the copy that runs, whose
+	// temporary file would stay on the disk (CasaOS#364)
 	service.MyService.System().StopSystemOSUpgradeSettle(service.OSPlanStopWait)
 	service.MyService.System().StopSystemOSPlan(service.OSPlanStopWait)
+	stopFileOperations(service.FileOperationsStopWait)
 	exitCore(0)
 	return nil
 }
