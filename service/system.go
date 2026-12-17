@@ -37,6 +37,7 @@ import (
 	"github.com/ReCasaOS/CasaOS/pkg/osreadiness"
 	"github.com/ReCasaOS/CasaOS/pkg/ossupport"
 	"github.com/ReCasaOS/CasaOS/pkg/utils/common_err"
+	ufile "github.com/ReCasaOS/CasaOS/pkg/utils/file"
 	"github.com/ReCasaOS/CasaOS/pkg/utils/httper"
 	"github.com/ReCasaOS/CasaOS/pkg/utils/ip_helper"
 	"github.com/tidwall/gjson"
@@ -148,7 +149,7 @@ type SystemService interface {
 	GetCpuPercentPerCore() []float64
 	GetMemInfo() map[string]interface{}
 	GetCpuInfo() []cpu.InfoStat
-	GetDirPath(path string) ([]model.Path, error)
+	GetDirPath(path string) (entries []model.Path, unreadable []string, err error)
 	GetDirPathOne(path string) (m model.Path)
 	GetNetState(name string) string
 	GetDiskInfo() *disk.UsageStat
@@ -390,7 +391,11 @@ func (c *systemService) GetDirPathOne(path string) (m model.Path) {
 	return
 }
 
-func (c *systemService) GetDirPath(path string) ([]model.Path, error) {
+// dirLstat looks at one entry of a listed folder, a var for the tests.
+var dirLstat = os.Lstat
+
+// GetDirPath is what the folder path holds, and the names of its entries that cannot be read.
+func (c *systemService) GetDirPath(path string) ([]model.Path, []string, error) {
 	if path == "/DATA" {
 		sysType := runtime.GOOS
 		if sysType == "windows" {
@@ -402,25 +407,30 @@ func (c *systemService) GetDirPath(path string) ([]model.Path, error) {
 
 	}
 
-	ls, err := os.ReadDir(path)
+	dir, err := os.Open(path)
 	if err != nil {
 		logger.Error("when read dir", zap.Error(err))
-		return []model.Path{}, err
+		return []model.Path{}, nil, err
+	}
+	names, err := dir.Readdirnames(-1)
+	dir.Close()
+	if err != nil {
+		logger.Error("when read dir", zap.Error(err))
+		return []model.Path{}, nil, err
+	}
+	found, unreadable, err := ufile.Entries(names, func(name string) (os.FileInfo, error) { return dirLstat(filepath.Join(path, name)) })
+	if err != nil {
+		logger.Error("some entries of a folder cannot be read", zap.String("folder", path), zap.Int("entries", len(unreadable)), zap.Error(err))
 	}
 	dirs := []model.Path{}
 	if len(path) > 0 {
-		for _, l := range ls {
+		for _, l := range found {
 			filePath := filepath.Join(path, l.Name())
 			link, err := filepath.EvalSymlinks(filePath)
 			if err != nil {
 				link = filePath
 			}
-			tempFile, err := l.Info()
-			if err != nil {
-				logger.Error("when read dir", zap.Error(err))
-				return []model.Path{}, err
-			}
-			temp := model.Path{Name: l.Name(), Path: filePath, IsDir: l.IsDir(), Date: tempFile.ModTime(), Size: tempFile.Size()}
+			temp := model.Path{Name: l.Name(), Path: filePath, IsDir: l.IsDir(), Date: l.ModTime(), Size: l.Size()}
 			if filePath != link {
 				// a link changed since it was resolved: shown as the entry it is
 				if file, err := os.Stat(link); err == nil {
@@ -432,7 +442,7 @@ func (c *systemService) GetDirPath(path string) ([]model.Path, error) {
 	} else {
 		dirs = append(dirs, model.Path{Name: "DATA", Path: "/DATA/", IsDir: true, Date: time.Now()})
 	}
-	return dirs, nil
+	return dirs, unreadable, nil
 }
 
 func (c *systemService) GetCpuInfo() []cpu.InfoStat {

@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -211,7 +212,7 @@ func fileOperate(ctx context.Context, k string) {
 				if err = file.CheckNoMountPoint(v.From); err == nil {
 					if err = fileCopyDir(ctx, v.From, temp.To, temp.Style); err == nil {
 						err = file.RemoveAllNoCross(v.From)
-					} else {
+					} else if !coreStopping.Load() {
 						file.RemoveAllNoCross(target)
 					}
 				}
@@ -225,7 +226,7 @@ func fileOperate(ctx context.Context, k string) {
 			_, statErr := os.Lstat(target) // a link to nothing there is there too
 			existed := statErr == nil
 			if err := fileCopyDir(ctx, v.From, temp.To, temp.Style); err != nil {
-				if ctx.Err() != nil && !existed {
+				if ctx.Err() != nil && !existed && !coreStopping.Load() {
 					file.RemoveAllNoCross(target) // the half copy of a cancelled task
 				}
 				fail(v.From, err)
@@ -263,6 +264,8 @@ func failureCode(kind string, err error) string {
 		return "not_archive"
 	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
 		return "no_space"
+	case errors.Is(err, syscall.EIO): // the disk itself: an entry it cannot read or delete (CasaOS#364)
+		return "io_error"
 	case errors.Is(err, fs.ErrPermission), errors.Is(err, syscall.EROFS):
 		return "permission_denied"
 	case errors.Is(err, fs.ErrNotExist):
@@ -394,12 +397,37 @@ func CancelFileOperate(id string) {
 	}
 }
 
+// coreStopping is set once the core is told to stop: no task starts any more, and a copy that is
+// stopped keeps the files it has already copied whole, as it did when the core simply died.
+var coreStopping atomic.Bool
+
+// FileOperationsStopWait is how long the core's end waits for the running file operation: a copy
+// sees its cancel between two parts of 64 MiB, which a slow stick takes several seconds to write.
+const FileOperationsStopWait = 20 * time.Second
+
+// StopFileOperations stops the running copy, move, delete, archive or extraction as the core ends
+// (an update, a restart, the box shutting down), and waits for it, at most wait: cut by the signal
+// instead, a copy leaves its temporary file on the disk (CasaOS#364).
+func StopFileOperations(wait time.Duration) {
+	coreStopping.Store(true)
+	CancelFileOperate("0")
+	for end := time.Now().Add(wait); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		FileQueueLock.Lock()
+		running := len(fileOperateCancels)
+		FileQueueLock.Unlock()
+		if running == 0 {
+			return
+		}
+	}
+	logger.Error("a file operation was still running when the core stopped")
+}
+
 // ExecOpFile starts the task at the head of the queue, unless an operation is still in it (a cancelled one may still be stopping: two at once could write
 // into the same folder) or that task has already run.
 func ExecOpFile() {
 	FileQueueLock.Lock()
 	defer FileQueueLock.Unlock()
-	if len(OpStrArr) == 0 || len(fileOperateCancels) > 0 {
+	if len(OpStrArr) == 0 || len(fileOperateCancels) > 0 || coreStopping.Load() {
 		return
 	}
 	k := OpStrArr[0]

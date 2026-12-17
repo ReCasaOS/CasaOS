@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,6 +66,8 @@ type FsListResp struct {
 	Provider string    `json:"provider,omitempty"`
 	Index    int       `json:"index"`
 	Size     int       `json:"size"`
+	// the names of the folder's entries that are there but cannot be read: not in content, nor in total
+	Unreadable []string `json:"unreadable,omitempty"`
 }
 
 var (
@@ -309,9 +312,10 @@ func DirPath(ctx echo.Context) error {
 	roots := access.Listing()
 	ancestor := roots.IsAncestor(req.Path)
 	var info []model.Path
+	var unreadable []string
 	if !ancestor && access.User() {
 		// an account's folder is read through its root
-		if info, err = accountListing(access, req.Path); err != nil {
+		if info, unreadable, err = accountListing(access, req.Path); err != nil {
 			return outsideRoots(ctx, err)
 		}
 	} else {
@@ -320,7 +324,7 @@ func DirPath(ctx echo.Context) error {
 				return outsideRoots(ctx, err)
 			}
 		}
-		if info, err = service.MyService.System().GetDirPath(req.Path); err != nil {
+		if info, unreadable, err = service.MyService.System().GetDirPath(req.Path); err != nil {
 			return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: err.Error()})
 		}
 	}
@@ -332,6 +336,7 @@ func DirPath(ctx echo.Context) error {
 			}
 		}
 		info = way
+		unreadable = slices.DeleteFunc(unreadable, func(name string) bool { return !roots.Leads(req.Path, name) })
 	}
 	shares := service.MyService.Shares().GetSharesList()
 	sharesMap := make(map[string]string)
@@ -408,8 +413,9 @@ func DirPath(ctx echo.Context) error {
 		// Readme:   "",
 		// Write:    true,
 		// Provider: "local",
-		Index: req.Index,
-		Size:  req.Size,
+		Index:      req.Index,
+		Size:       req.Size,
+		Unreadable: unreadable,
 	}
 	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: flist})
 }
@@ -927,6 +933,16 @@ func queueDelete(ctx echo.Context, paths []string, account string) error {
 	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: id})
 }
 
+// notDeleted answers a delete that failed: a disk is mounted there, or else the reason, in the
+// message too, which is what the dashboard shows (an entry the disk cannot read, CasaOS#364).
+func notDeleted(ctx echo.Context, err error) error {
+	code, message := common_err.FILE_DELETE_ERROR, common_err.GetMsg(common_err.FILE_DELETE_ERROR)+": "+err.Error()
+	if errors.Is(err, file.ErrHoldsMountPoint) {
+		code, message = common_err.MOUNTED_DIRECTIORIES, common_err.GetMsg(common_err.MOUNTED_DIRECTIORIES)
+	}
+	return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: code, Message: message, Data: err.Error()})
+}
+
 // @Summary delete file
 // @Produce  application/json
 // @Accept  application/json
@@ -968,19 +984,15 @@ func DeleteFile(ctx echo.Context) error {
 	if ctx.QueryParam("as_task") == "true" {
 		for _, v := range paths {
 			if err := file.CheckNoMountPoint(v); err != nil {
-				return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.MOUNTED_DIRECTIORIES, Message: common_err.GetMsg(common_err.MOUNTED_DIRECTIORIES), Data: common_err.GetMsg(common_err.MOUNTED_DIRECTIORIES)})
+				return notDeleted(ctx, err)
 			}
 		}
 		return queueDelete(ctx, paths, "")
 	}
 
 	for _, v := range paths {
-		err := file.RemoveAllNoCross(v)
-		if errors.Is(err, file.ErrHoldsMountPoint) {
-			return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.MOUNTED_DIRECTIORIES, Message: common_err.GetMsg(common_err.MOUNTED_DIRECTIORIES), Data: err.Error()})
-		}
-		if err != nil {
-			return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.FILE_DELETE_ERROR, Message: common_err.GetMsg(common_err.FILE_DELETE_ERROR), Data: err})
+		if err := file.RemoveAllNoCross(v); err != nil {
+			return notDeleted(ctx, err)
 		}
 	}
 

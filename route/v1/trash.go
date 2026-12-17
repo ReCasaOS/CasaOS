@@ -60,10 +60,7 @@ func trashAllowed() trash.Allowed {
 func moveToTrash(ctx echo.Context, paths []string) error {
 	for _, p := range paths {
 		if err := file.CheckNoMountPoint(p); err != nil {
-			if errors.Is(err, file.ErrHoldsMountPoint) {
-				return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.MOUNTED_DIRECTIORIES, Message: common_err.GetMsg(common_err.MOUNTED_DIRECTIORIES), Data: err.Error()})
-			}
-			return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.FILE_DELETE_ERROR, Message: common_err.GetMsg(common_err.FILE_DELETE_ERROR), Data: err.Error()})
+			return notDeleted(ctx, err)
 		}
 	}
 	refused := []trashRefused{}
@@ -80,7 +77,7 @@ func moveToTrash(ctx echo.Context, paths []string) error {
 		}
 	}
 	if failed != nil {
-		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.FILE_DELETE_ERROR, Message: common_err.GetMsg(common_err.FILE_DELETE_ERROR), Data: failed.Error()})
+		return notDeleted(ctx, failed)
 	}
 	if len(refused) > 0 {
 		return ctx.JSON(http.StatusConflict, model.Result{Success: common_err.TRASH_UNAVAILABLE, Message: common_err.GetMsg(common_err.TRASH_UNAVAILABLE), Data: refused})

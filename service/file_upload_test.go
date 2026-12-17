@@ -303,3 +303,154 @@ func TestTheTemporaryNameOfALongFileNameFits(t *testing.T) {
 		t.Error("two uploads of a.txt share their temporary file")
 	}
 }
+
+// filesIn is the names dir holds.
+func filesIn(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := []string{}
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+// A cancelled upload takes the file it was written to with it (CasaOS#364), and a chunk that
+// was still on its way does not bring it back; the other uploads go on.
+func TestACancelledUploadLeavesNothing(t *testing.T) {
+	dir := t.TempDir()
+	uploads := NewFileUploadService()
+	send := func(n int64, id, content string) error {
+		return uploads.UploadFile(nil, dir, n, 3, 3, 2, 6, id, "a.txt", "a.txt", uploadChunk(t, content))
+	}
+	if err := send(1, "one", "abc"); err != nil {
+		t.Fatal(err)
+	}
+	if err := send(1, "two", "ABC"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := uploads.CancelUpload(dir, "a.txt", "one"); err != nil {
+		t.Fatal(err)
+	}
+	if got, other := filesIn(t, dir), UploadTempName("two", "a.txt"); len(got) != 1 || got[0] != other {
+		t.Errorf("after the cancel the folder holds %v, want only %s", got, other)
+	}
+	for n := int64(1); n <= 2; n++ {
+		if err := send(n, "one", "abc"); err == nil {
+			t.Errorf("chunk %d of the cancelled upload was taken", n)
+		}
+	}
+	if err := send(2, "two", "DEF"); err != nil {
+		t.Fatal(err)
+	}
+	if got := filesIn(t, dir); len(got) != 1 || got[0] != "a.txt" {
+		t.Errorf("at the end the folder holds %v, want only a.txt", got)
+	}
+	// cancelled again, or once done: nothing to remove, and the file stays
+	for _, id := range []string{"one", "two"} {
+		if err := uploads.CancelUpload(dir, "a.txt", id); err != nil {
+			t.Errorf("cancel %s again: %v", id, err)
+		}
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "a.txt")); err != nil || string(got) != "ABCDEF" {
+		t.Errorf("a.txt holds %q (%v), want ABCDEF", got, err)
+	}
+}
+
+// A cancel that comes before the first chunk is read, and one while a chunk is written.
+func TestACancelRacingItsChunksLeavesNothing(t *testing.T) {
+	for round := 0; round < 200; round++ {
+		dir := t.TempDir()
+		uploads := NewFileUploadService()
+		parts := []*multipart.FileHeader{uploadChunk(t, "abc"), uploadChunk(t, "def"), uploadChunk(t, "ghi")}
+		var wg sync.WaitGroup
+		for n, part := range parts[:2] { // the third never comes: the upload cannot end
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = uploads.UploadFile(nil, dir, int64(n+1), 3, 3, 3, 9, "one", "a.txt", "a.txt", part)
+			}()
+		}
+		if err := uploads.CancelUpload(dir, "a.txt", "one"); err != nil {
+			t.Fatal(err)
+		}
+		wg.Wait()
+		if got := filesIn(t, dir); len(got) != 0 {
+			t.Fatalf("round %d: the cancelled upload left %v", round, got)
+		}
+	}
+}
+
+// Two spellings of one file are one upload: its temporary file is the same.
+func TestACancelFindsItsUploadUnderAnotherSpelling(t *testing.T) {
+	dir := t.TempDir()
+	uploads := NewFileUploadService()
+	send := func(n int64) error {
+		return uploads.UploadFile(nil, dir, n, 3, 3, 2, 6, "one", "a.txt", "a.txt", uploadChunk(t, "abc"))
+	}
+	if err := send(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := uploads.TestChunk(nil, "one", dir+"//./a.txt", 1); err != nil {
+		t.Errorf("the chunk sent is not found under another spelling: %v", err)
+	}
+	if err := uploads.CancelUpload(dir+"/", "./a.txt", "one"); err != nil {
+		t.Fatal(err)
+	}
+	if got := filesIn(t, dir); len(got) != 0 {
+		t.Errorf("the cancelled upload left %v", got)
+	}
+	if err := send(2); !errors.Is(err, ErrUploadCancelled) {
+		t.Errorf("a late chunk: %v, want %v", err, ErrUploadCancelled)
+	}
+}
+
+// What is kept of a cancel refuses a first chunk that comes late, and is gone after a while.
+func TestWhatIsKeptOfACancelIsDropped(t *testing.T) {
+	was := cancelledUploadKept
+	t.Cleanup(func() { cancelledUploadKept = was })
+	cancelledUploadKept = 300 * time.Millisecond
+	dir := t.TempDir()
+	uploads := NewFileUploadService()
+	send := func(id string) error {
+		return uploads.UploadFile(nil, dir, 1, 3, 3, 2, 6, id, "a.txt", "a.txt", uploadChunk(t, "abc"))
+	}
+	if err := send("begun"); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"begun", "never begun"} {
+		if err := uploads.CancelUpload(dir, "a.txt", id); err != nil {
+			t.Fatal(err)
+		}
+		if err := send(id); !errors.Is(err, ErrUploadCancelled) {
+			t.Errorf("%s: a late chunk: %v, want %v", id, err, ErrUploadCancelled)
+		}
+	}
+	kept := func() (n int) {
+		uploads.uploadStatus.Range(func(any, any) bool { n++; return true })
+		return n
+	}
+	for end := time.Now().Add(5 * time.Second); kept() > 0 && time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+	}
+	if n := kept(); n != 0 {
+		t.Errorf("%d cancelled uploads are still kept", n)
+	}
+}
+
+// An upload that cannot take its name is over: the file it was written to goes with it.
+func TestAnUploadThatFailsAtItsEndLeavesNothing(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "a.txt", "taken"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewFileUploadService().UploadFile(nil, dir, 1, 3, 3, 1, 3, "a-3", "a.txt", "a.txt", uploadChunk(t, "abc")); err == nil {
+		t.Error("an upload that could not take its name was answered as done")
+	}
+	if got := filesIn(t, dir); len(got) != 1 || got[0] != "a.txt" {
+		t.Errorf("the folder holds %v, want only the folder a.txt", got)
+	}
+}

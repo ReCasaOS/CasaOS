@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -347,4 +348,43 @@ func TestAnOperationThatPanicsFailsItsTaskAndTheQueueGoesOn(t *testing.T) {
 	}
 	NewNotifyService(nil).SendFileOperateNotify(true)
 	waitFor(t, func() bool { return exists(filepath.Join(nextTo, "n.txt")) }, "the next task runs")
+}
+
+// The core told to stop ends the running copy and waits for it, so that its temporary file goes
+// (CasaOS#364); what was already copied whole stays, and the next task does not start.
+func TestStoppingTheCoreStopsTheCopyAndKeepsWhatIsCopied(t *testing.T) {
+	root := t.TempDir()
+	writeOperateFile(t, filepath.Join(root, "n.txt"), "n")
+	to := filepath.Join(root, "to")
+	begun := make(chan struct{})
+	var ended atomic.Bool
+	was := fileCopyDir
+	t.Cleanup(func() { fileCopyDir = was; coreStopping.Store(false) })
+	fileCopyDir = func(ctx context.Context, _, to, _ string) error {
+		writeOperateFile(t, filepath.Join(to, "src", "whole.txt"), "whole")
+		close(begun)
+		<-ctx.Done()
+		time.Sleep(100 * time.Millisecond) // the part being written ends
+		ended.Store(true)
+		return ctx.Err()
+	}
+	useFileQueue(t, []string{"head", "next"}, map[string]model.FileOperate{
+		"head": {Type: "copy", Style: "overwrite", To: to, TotalSize: 2, Item: []model.FileItem{{From: filepath.Join(root, "src")}}},
+		"next": {Type: "copy", Style: "overwrite", To: to, TotalSize: 1, Item: []model.FileItem{{From: filepath.Join(root, "n.txt")}}},
+	})
+	ExecOpFile()
+	waitBegun(t, begun)
+
+	StopFileOperations(5 * time.Second)
+
+	if !ended.Load() {
+		t.Error("the core did not wait for the copy to end")
+	}
+	if !exists(filepath.Join(to, "src", "whole.txt")) {
+		t.Error("a file copied whole before the stop was removed")
+	}
+	waitFor(t, noOperationRuns, "every operation ends")
+	if exists(filepath.Join(to, "n.txt")) {
+		t.Error("the next task ran in a core that was stopping")
+	}
 }

@@ -30,7 +30,8 @@ func TestAFailedTaskIsToldByAShortCode(t *testing.T) {
 		{fmt.Errorf("x: %w", errSamePath), "same_path"},
 		{fmt.Errorf("x: %w", file.ErrHoldsMountPoint), "mount_point"},
 		{fmt.Errorf("/DATA/backups/02/latest: %w", file.ErrLinkBroken), "broken_link"},
-		{wrapped(syscall.EIO), "move_failed"},
+		{wrapped(syscall.EIO), "io_error"}, // the disk itself (CasaOS#364)
+		{wrapped(syscall.ENOTEMPTY), "move_failed"},
 	} {
 		if got := failureCode("move", c.err); got != c.want {
 			t.Errorf("failureCode(%v) = %q, want %q", c.err, got, c.want)

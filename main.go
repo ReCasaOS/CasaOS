@@ -580,8 +580,8 @@ var sigintIgnoredAtStart = signal.Ignored(syscall.SIGINT)
 // stopThePlanWhenTheCoreIsToldToStop cancels the plan that is being made when the core is told to stop (SIGTERM, and SIGINT
 // unless the core was started ignoring it), and waits a few seconds for it to remove the directory it made in /var/tmp; it ends
 // the loop that looks at an upgrade of the operating system first, and waits for the look that is being made, so that no unit is
-// started by a core that is going; then it lets the signal end the core as it would have: nothing else of how the core stops is
-// changed.
+// started by a core that is going; it stops the copy that runs, which removes its temporary file; then it lets the signal end
+// the core as it would have: nothing else of how the core stops is changed.
 func stopThePlanWhenTheCoreIsToldToStop() {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, service.OSPlanStopSignals(sigintIgnoredAtStart)...)
@@ -592,6 +592,7 @@ func stopThePlanWhenTheCoreIsToldToStop() {
 	if f := stopHostStats.Load(); f != nil {
 		(*f)()
 	}
+	service.StopFileOperations(service.FileOperationsStopWait)
 	// the default again, and the signal again
 	signal.Stop(signals)
 	if number, ok := received.(syscall.Signal); ok {
