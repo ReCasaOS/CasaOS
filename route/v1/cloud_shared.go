@@ -85,7 +85,17 @@ func PutCloudShared(ctx echo.Context) error {
 
 	if !request.Shown {
 		if remote[service.SharedMountPointKey] == "" {
-			return done()
+			// not asked for, but maybe left mounted by a show that could not save nor undo: taken down here,
+			// if it is this drive's view (rclone names a remote changed on the fly "<name>{…}")
+			leftOver := false
+			if mounts, err := storage.GetStorages(); err == nil {
+				for _, m := range mounts.MountPoints {
+					leftOver = leftOver || (m.MountPoint == sharedMountPoint && strings.HasPrefix(m.Fs, name+"{"))
+				}
+			}
+			if !leftOver {
+				return done()
+			}
 		}
 		if err := storage.UnmountStorage(sharedMountPoint); err != nil {
 			if mounted, listErr := service.IsCloudMounted(sharedMountPoint); mounted || listErr != nil {

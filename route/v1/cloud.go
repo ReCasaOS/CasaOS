@@ -95,8 +95,10 @@ func UmountStorage(ctx echo.Context) error {
 	if err != nil {
 		// the drive stays: so does its "Shared with me"
 		if sharedUnmounted {
-			if err := service.MyService.Storage().MountSharedWithMe(shared, name); err != nil {
-				logger.Error("the \"Shared with me\" of a drive still in use was not mounted again", zap.String("name", name), zap.Error(err))
+			if remountErr := service.MyService.Storage().MountSharedWithMe(shared, name); remountErr != nil {
+				logger.Error("the \"Shared with me\" of a drive still in use was not mounted again", zap.String("name", name), zap.Error(remountErr))
+				return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR),
+					Data: err.Error() + `; its "Shared with me" was taken down and not mounted again (` + remountErr.Error() + `): show it again`})
 			}
 		}
 		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: err.Error()})
