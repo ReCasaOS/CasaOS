@@ -63,20 +63,34 @@ func UmountStorage(ctx echo.Context) error {
 		return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.CLIENT_ERROR, Message: common_err.GetMsg(common_err.CLIENT_ERROR), Data: "mount_point is empty"})
 	}
 	name := strings.ReplaceAll(mountPoint, "/mnt/", "")
+	cloudSharedMu.Lock()
+	defer cloudSharedMu.Unlock()
 	// a "Shared with me" is hidden, not ejected: its drive would mount it again at the next start
 	if _, ok := sharedMountPoints()[mountPoint]; ok {
 		return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.CLIENT_ERROR, Message: common_err.GetMsg(common_err.CLIENT_ERROR), Data: "this is the \"Shared with me\" of a drive: hide it with PUT /v1/cloud/shared"})
 	}
 	// the "Shared with me" of the drive goes with it: without its remote, nothing could mount it again
 	remote, _ := service.MyService.Storage().GetConfigByName(name)
-	if shared := service.SharedMountPointOf(name, remote); shared != "" {
-		if err := service.MyService.Storage().UnmountStorage(shared); err != nil && service.IsCloudMounted(shared) {
-			// kept whole: a section taken away under a mount left in place is not mounted again, nor removed
-			return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: "\"Shared with me\" is in use: " + err.Error()})
+	shared := service.SharedMountPointOf(name, remote)
+	sharedUnmounted := false
+	if shared != "" {
+		if err := service.MyService.Storage().UnmountStorage(shared); err != nil {
+			if mounted, listErr := service.IsCloudMounted(shared); mounted || listErr != nil {
+				// kept whole: a section taken away under a mount left in place is not mounted again, nor removed
+				return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: "\"Shared with me\" is in use: " + err.Error()})
+			}
+		} else {
+			sharedUnmounted = true
 		}
 	}
 	err := service.MyService.Storage().UnmountStorage(mountPoint)
 	if err != nil {
+		// the drive stays: so does its "Shared with me"
+		if sharedUnmounted {
+			if err := service.MyService.Storage().MountSharedWithMe(shared, name); err != nil {
+				logger.Error("the \"Shared with me\" of a drive still in use was not mounted again", zap.String("name", name), zap.Error(err))
+			}
+		}
 		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: err.Error()})
 	}
 	service.MyService.Storage().DeleteConfigByName(name)

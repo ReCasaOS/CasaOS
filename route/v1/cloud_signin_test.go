@@ -19,6 +19,9 @@ type cloudStorage struct {
 	mounted   []string
 	unmounted []string
 	busy      bool
+	busyAt    string // the one mount point that is busy
+	nolist    bool   // rclone does not list its mounts
+	noupdate  bool   // rclone refuses to change a remote
 	refuse    bool
 	nosave    bool
 }

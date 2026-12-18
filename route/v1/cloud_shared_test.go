@@ -20,7 +20,7 @@ func (s *cloudStorage) MountSharedWithMe(mountPoint, name string) error {
 }
 
 func (s *cloudStorage) UpdateConfig(name string, parameters map[string]string) error {
-	if s.remotes[name] == nil {
+	if s.remotes[name] == nil || s.noupdate {
 		return errors.New("no such remote")
 	}
 	for k, v := range parameters {
@@ -30,7 +30,7 @@ func (s *cloudStorage) UpdateConfig(name string, parameters map[string]string) e
 }
 
 func (s *cloudStorage) UnmountStorage(mountPoint string) error {
-	if s.busy {
+	if s.busy || mountPoint == s.busyAt {
 		return errors.New("device or resource busy")
 	}
 	s.unmounted = append(s.unmounted, mountPoint)
@@ -47,6 +47,9 @@ func (s *cloudStorage) UnmountStorage(mountPoint string) error {
 // what is mounted: the mounts made, as rclone lists them (a remote changed on the fly under another name)
 func (s *cloudStorage) GetStorages() (httper.MountList, error) {
 	var list httper.MountList
+	if s.nolist {
+		return list, errors.New("rclone does not answer")
+	}
 	for _, m := range s.mounted {
 		mountPoint, fs, ok := strings.Cut(m, "=")
 		if !ok {
@@ -196,5 +199,42 @@ func TestASharedWithMeIsNotEjectedLikeADrive(t *testing.T) {
 	rec := call(t, UmountStorage, http.MethodDelete, "/v1/cloud", map[string]any{"mount_point": "/mnt/" + driveName + "_shared"})
 	if rec.Code == http.StatusOK || len(storage.unmounted) != 0 || storage.remotes[driveName] == nil {
 		t.Fatalf("%d %s %v %+v", rec.Code, rec.Body.String(), storage.unmounted, storage.remotes)
+	}
+}
+
+// a view that fails to hide, while rclone does not list its mounts, is not forgotten: it may still be mounted
+func TestASharedWithMeIsNotForgottenWhenItsMountIsNotKnown(t *testing.T) {
+	storage := addedDrive(t)
+	if rec := call(t, PutCloudShared, http.MethodPut, "/v1/cloud/shared", map[string]any{"mount_point": "/mnt/" + driveName, "shown": true}); rec.Code != http.StatusOK {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	storage.busy, storage.nolist = true, true
+	rec := call(t, PutCloudShared, http.MethodPut, "/v1/cloud/shared", map[string]any{"mount_point": "/mnt/" + driveName, "shown": false})
+	if rec.Code != http.StatusInternalServerError || storage.remotes[driveName]["shared_mount_point"] != "/mnt/"+driveName+"_shared" {
+		t.Fatalf("%d %s %+v", rec.Code, rec.Body.String(), storage.remotes)
+	}
+}
+
+// a view that mounted but could not be saved is not left mounted, unknown to the list and the next start
+func TestASharedWithMeThatIsNotSavedIsNotLeftMounted(t *testing.T) {
+	storage := addedDrive(t)
+	storage.noupdate = true
+	rec := call(t, PutCloudShared, http.MethodPut, "/v1/cloud/shared", map[string]any{"mount_point": "/mnt/" + driveName, "shown": true})
+	if rec.Code != http.StatusInternalServerError || strings.Join(storage.unmounted, ",") != "/mnt/"+driveName+"_shared" || storage.remotes[driveName]["shared_mount_point"] != "" {
+		t.Fatalf("%d %s %v %+v", rec.Code, rec.Body.String(), storage.unmounted, storage.remotes)
+	}
+}
+
+// the drive in use stays, and so does its view: it is mounted again after it was taken down first
+func TestADriveInUseKeepsItsSharedWithMe(t *testing.T) {
+	storage := addedDrive(t)
+	if rec := call(t, PutCloudShared, http.MethodPut, "/v1/cloud/shared", map[string]any{"mount_point": "/mnt/" + driveName, "shown": true}); rec.Code != http.StatusOK {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	storage.busyAt = "/mnt/" + driveName
+	rec := call(t, UmountStorage, http.MethodDelete, "/v1/cloud", map[string]any{"mount_point": "/mnt/" + driveName})
+	if rec.Code == http.StatusOK || storage.remotes[driveName] == nil ||
+		storage.mounted[len(storage.mounted)-1] != "/mnt/"+driveName+"_shared="+driveName+",shared_with_me:" {
+		t.Fatalf("%d %s %v %+v", rec.Code, rec.Body.String(), storage.mounted, storage.remotes)
 	}
 }

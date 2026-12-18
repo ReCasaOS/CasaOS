@@ -81,8 +81,8 @@ func PutCloudShared(ctx echo.Context) error {
 			return done()
 		}
 		if err := storage.UnmountStorage(sharedMountPoint); err != nil {
-			if service.IsCloudMounted(sharedMountPoint) {
-				// still mounted (a file open in it): the key stays, so it is still known and can be hidden again
+			if mounted, listErr := service.IsCloudMounted(sharedMountPoint); mounted || listErr != nil {
+				// still mounted (a file open in it), or not known: the key stays, so it is still known and can be hidden again
 				return failed("could not hide \"Shared with me\"", err)
 			}
 			// not mounted (a failed start): the key still goes, so it is not mounted again
@@ -111,16 +111,17 @@ func PutCloudShared(ctx echo.Context) error {
 			return bad(sharedMountPoint + " is already in use")
 		}
 	}
-	if err := storage.UpdateConfig(name, map[string]string{service.SharedMountPointKey: sharedMountPoint}); err != nil {
-		return failed("could not save the drive", err)
-	}
+	// mounted first, saved after: a view that did not mount is never asked for at the next start
 	if err := storage.MountSharedWithMe(sharedMountPoint, name); err != nil {
 		logger.Error("the \"Shared with me\" of a drive was not mounted", zap.String("name", name), zap.Error(err))
-		// not kept: it would be tried again at every start
-		if undo := storage.UpdateConfig(name, map[string]string{service.SharedMountPointKey: ""}); undo != nil {
-			logger.Error("the drive still asks for its \"Shared with me\"", zap.String("name", name), zap.Error(undo))
-		}
 		return failed("could not mount \"Shared with me\"", err)
+	}
+	if err := storage.UpdateConfig(name, map[string]string{service.SharedMountPointKey: sharedMountPoint}); err != nil {
+		// not saved: unknown to the list and to the next start, so not left mounted
+		if undo := storage.UnmountStorage(sharedMountPoint); undo != nil {
+			logger.Error("a \"Shared with me\" that was not saved is still mounted", zap.String("name", name), zap.Error(undo))
+		}
+		return failed("could not save the drive", err)
 	}
 	return done()
 }

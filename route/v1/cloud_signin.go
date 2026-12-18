@@ -172,6 +172,9 @@ func PostCloudDrive(ctx echo.Context) error {
 	if err != nil {
 		return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: "could not read the remotes: " + err.Error()})
 	}
+	// the copy of the "Shared with me" key below is not undone by a hide or a removal meanwhile
+	cloudSharedMu.Lock()
+	defer cloudSharedMu.Unlock()
 	// the same account added again keeps its remote, with the new token (the old one may be revoked: that is often why it is added again)
 	for _, name := range configs.Remotes {
 		cf, err := service.MyService.Storage().GetConfigByName(name)

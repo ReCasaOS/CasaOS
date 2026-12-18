@@ -66,18 +66,18 @@ func SharedMountPointOf(name string, remote map[string]string) string {
 	return remote[SharedMountPointKey]
 }
 
-// IsCloudMounted says whether something is mounted at mountPoint; false when rclone does not answer.
-func IsCloudMounted(mountPoint string) bool {
+// IsCloudMounted says whether something is mounted at mountPoint; an error when rclone does not answer.
+func IsCloudMounted(mountPoint string) (bool, error) {
 	storages, err := MyService.Storage().GetStorages()
 	if err != nil {
-		return false
+		return false, err
 	}
 	for _, v := range storages.MountPoints {
 		if v.MountPoint == mountPoint {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // mountSharedIfAsked mounts the "Shared with me" of the remote name when its section asks for it
