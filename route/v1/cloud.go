@@ -80,6 +80,16 @@ func UmountStorage(ctx echo.Context) error {
 		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: "could not read the drive: " + err.Error()})
 	}
 	shared := service.SharedMountPointOf(name, remote)
+	if shared == "" && remote["type"] == "drive" {
+		// a view left mounted without its key goes with its drive too
+		leftOver, err := leftOverView(name, "/mnt/"+name+"_shared")
+		if err != nil {
+			return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: "could not list the mounts: " + err.Error()})
+		}
+		if leftOver {
+			shared = "/mnt/" + name + "_shared"
+		}
+	}
 	sharedUnmounted := false
 	if shared != "" {
 		if err := service.MyService.Storage().UnmountStorage(shared); err != nil {

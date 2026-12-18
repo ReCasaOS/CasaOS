@@ -285,3 +285,24 @@ func TestARefusedRemovalSaysTheViewWasNotMountedAgain(t *testing.T) {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
 }
+
+// a view left mounted without its key goes with its drive; an unknown mount list stops both hide and removal
+func TestAViewLeftWithoutItsKeyGoesWithItsDrive(t *testing.T) {
+	storage := addedDrive(t)
+	storage.noupdate, storage.busy = true, true
+	if rec := call(t, PutCloudShared, http.MethodPut, "/v1/cloud/shared", map[string]any{"mount_point": "/mnt/" + driveName, "shown": true}); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	storage.noupdate, storage.busy, storage.nolist = false, false, true
+	if rec := call(t, PutCloudShared, http.MethodPut, "/v1/cloud/shared", map[string]any{"mount_point": "/mnt/" + driveName, "shown": false}); rec.Code == http.StatusOK {
+		t.Fatalf("hide with no list: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(t, UmountStorage, http.MethodDelete, "/v1/cloud", map[string]any{"mount_point": "/mnt/" + driveName}); rec.Code == http.StatusOK || len(storage.unmounted) != 0 {
+		t.Fatalf("delete with no list: %d %s %v", rec.Code, rec.Body.String(), storage.unmounted)
+	}
+	storage.nolist = false
+	rec := call(t, UmountStorage, http.MethodDelete, "/v1/cloud", map[string]any{"mount_point": "/mnt/" + driveName})
+	if rec.Code != http.StatusOK || strings.Join(storage.unmounted, ",") != "/mnt/"+driveName+"_shared,/mnt/"+driveName || len(storage.remotes) != 0 {
+		t.Fatalf("%d %s %v %+v", rec.Code, rec.Body.String(), storage.unmounted, storage.remotes)
+	}
+}

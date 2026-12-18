@@ -27,6 +27,22 @@ func checkAndMountLocked(name string) error {
 	return service.MyService.Storage().CheckAndMountByName(name)
 }
 
+// leftOverView says whether the view of the remote name is mounted at sharedMountPoint while its key is
+// empty: a show that could neither save the key nor unmount. rclone names a remote changed on the fly
+// "<name>{…}", so another remote's mount of that folder is not taken for it.
+func leftOverView(name, sharedMountPoint string) (bool, error) {
+	mounts, err := service.MyService.Storage().GetStorages()
+	if err != nil {
+		return false, err
+	}
+	for _, m := range mounts.MountPoints {
+		if m.MountPoint == sharedMountPoint && strings.HasPrefix(m.Fs, name+"{") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // sharedMountPoints are the folders the "Shared with me" of the Google Drives are mounted at, with their remote;
 // an error when a remote cannot be read, so which folders are views is not known.
 func sharedMountPoints() (map[string]map[string]string, error) {
@@ -85,13 +101,10 @@ func PutCloudShared(ctx echo.Context) error {
 
 	if !request.Shown {
 		if remote[service.SharedMountPointKey] == "" {
-			// not asked for, but maybe left mounted by a show that could not save nor undo: taken down here,
-			// if it is this drive's view (rclone names a remote changed on the fly "<name>{…}")
-			leftOver := false
-			if mounts, err := storage.GetStorages(); err == nil {
-				for _, m := range mounts.MountPoints {
-					leftOver = leftOver || (m.MountPoint == sharedMountPoint && strings.HasPrefix(m.Fs, name+"{"))
-				}
+			// not asked for, but maybe left mounted by a show that could not save nor undo: taken down here
+			leftOver, err := leftOverView(name, sharedMountPoint)
+			if err != nil {
+				return failed("could not list the mounts", err)
 			}
 			if !leftOver {
 				return done()
