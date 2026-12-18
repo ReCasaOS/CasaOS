@@ -15,10 +15,12 @@ import (
 // a storage that keeps the remotes it is given in memory, and mounts them unless told not to
 type cloudStorage struct {
 	service.StorageService
-	remotes map[string]map[string]string
-	mounted []string
-	refuse  bool
-	nosave  bool
+	remotes   map[string]map[string]string
+	mounted   []string
+	unmounted []string
+	busy      bool
+	refuse    bool
+	nosave    bool
 }
 
 func (s *cloudStorage) GetConfig() (httper.RemotesResult, error) {

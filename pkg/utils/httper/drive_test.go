@@ -139,3 +139,51 @@ func TestAMountKeepsTheListingOfAFolder72Hours(t *testing.T) {
 		t.Fatalf("%v %+v %v", got, vfs, err)
 	}
 }
+
+// The "Shared with me" of a Google Drive is the same remote with shared_with_me, mounted read only (CasaOS#372),
+// and a key of ours is set on a remote without a question and without a token refresh.
+func TestSharedWithMeIsMountedReadOnlyAndAKeyIsSetQuietly(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "rclone.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := make(chan map[string]string, 2)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		got := map[string]string{"path": r.URL.Path}
+		for k := range r.PostForm {
+			got[k] = r.PostForm.Get(k)
+		}
+		sent <- got
+	})}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+	previous := rcloneSocket
+	rcloneSocket = socket
+	t.Cleanup(func() { rcloneSocket = previous })
+
+	if err := MountSharedWithMe("/mnt/gd_shared", "gd"); err != nil {
+		t.Fatal(err)
+	}
+	got := <-sent
+	var vfs struct {
+		CacheMode    int
+		DirCacheTime string
+		ReadOnly     bool
+	}
+	if err := json.Unmarshal([]byte(got["vfsOpt"]), &vfs); err != nil || got["path"] != "/mount/mount" || got["fs"] != "gd,shared_with_me:" ||
+		got["mountPoint"] != "/mnt/gd_shared" || !vfs.ReadOnly || vfs.CacheMode != 3 || vfs.DirCacheTime != "72h" {
+		t.Fatalf("%v %+v %v", got, vfs, err)
+	}
+
+	if err := UpdateConfig("gd", map[string]string{"shared_mount_point": "/mnt/gd_shared"}); err != nil {
+		t.Fatal(err)
+	}
+	got = <-sent
+	var parameters, opt map[string]any
+	if json.Unmarshal([]byte(got["parameters"]), &parameters) != nil || json.Unmarshal([]byte(got["opt"]), &opt) != nil || got["path"] != "/config/update" || got["name"] != "gd" ||
+		parameters["shared_mount_point"] != "/mnt/gd_shared" || parameters["config_refresh_token"] != "false" || opt["nonInteractive"] != true {
+		t.Fatalf("%v", got)
+	}
+}

@@ -183,6 +183,10 @@ func PostCloudDrive(ctx echo.Context) error {
 			continue
 		}
 		dmap["mount_point"] = mountPoint
+		// the section is written again: its "Shared with me" stays shown (CasaOS#372)
+		if shared := cf[service.SharedMountPointKey]; shared != "" {
+			dmap[service.SharedMountPointKey] = shared
+		}
 		if err := service.MyService.Storage().CreateConfig(dmap, name, request.Backend); err != nil {
 			logger.Error("the remote of a cloud sign-in was not updated", zap.Error(err), zap.String("name", name))
 			return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: "could not save the new token: " + err.Error()})

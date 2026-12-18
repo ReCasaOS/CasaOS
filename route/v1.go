@@ -220,6 +220,7 @@ func InitV1Router() http.Handler {
 			v1CloudGroup.GET("", v1.ListStorages)
 			v1CloudGroup.POST("", v1.PostCloudDrive) // a drive signed in to with rclone authorize (CasaOS#176)
 			v1CloudGroup.DELETE("", v1.UmountStorage)
+			v1CloudGroup.PUT("/shared", v1.PutCloudShared) // a Google Drive's "Shared with me", shown or not (CasaOS#372)
 		}
 		v1DriverGroup := v1Group.Group("/driver")
 		v1DriverGroup.Use()

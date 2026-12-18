@@ -20,8 +20,15 @@ func ListStorages(ctx echo.Context) error {
 	if err != nil {
 		return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: err.Error()})
 	}
+	// the "Shared with me" of a Google Drive (CasaOS#372) is found by its folder, not by what
+	// rclone says it mounted there: a remote changed on the fly may carry another name
+	sharedOf := sharedMountPoints()
 
 	for i := 0; i < len(r.MountPoints); i++ {
+		if remote, ok := sharedOf[r.MountPoints[i].MountPoint]; ok {
+			r.MountPoints[i].Icon, r.MountPoints[i].Name, r.MountPoints[i].Backend, r.MountPoints[i].Shared = google_drive.ICONURL, remote["username"], "drive", true
+			continue
+		}
 		dataMap, err := service.MyService.Storage().GetConfigByName(r.MountPoints[i].Fs)
 		if err != nil {
 			logger.Error("GetConfigByName", zap.Any("err", err))
@@ -37,6 +44,7 @@ func ListStorages(ctx echo.Context) error {
 			r.MountPoints[i].Icon = onedrive.ICONURL
 		}
 		r.MountPoints[i].Name = dataMap["username"]
+		r.MountPoints[i].Backend = dataMap["type"]
 	}
 	list := []httper.MountPoint{}
 
@@ -54,11 +62,24 @@ func UmountStorage(ctx echo.Context) error {
 	if mountPoint == "" {
 		return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.CLIENT_ERROR, Message: common_err.GetMsg(common_err.CLIENT_ERROR), Data: "mount_point is empty"})
 	}
+	name := strings.ReplaceAll(mountPoint, "/mnt/", "")
+	// a "Shared with me" is hidden, not ejected: its drive would mount it again at the next start
+	if _, ok := sharedMountPoints()[mountPoint]; ok {
+		return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.CLIENT_ERROR, Message: common_err.GetMsg(common_err.CLIENT_ERROR), Data: "this is the \"Shared with me\" of a drive: hide it with PUT /v1/cloud/shared"})
+	}
+	// the "Shared with me" of the drive goes with it: without its remote, nothing could mount it again
+	remote, _ := service.MyService.Storage().GetConfigByName(name)
+	if shared := service.SharedMountPointOf(name, remote); shared != "" {
+		if err := service.MyService.Storage().UnmountStorage(shared); err != nil && service.IsCloudMounted(shared) {
+			// kept whole: a section taken away under a mount left in place is not mounted again, nor removed
+			return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: "\"Shared with me\" is in use: " + err.Error()})
+		}
+	}
 	err := service.MyService.Storage().UnmountStorage(mountPoint)
 	if err != nil {
 		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: err.Error()})
 	}
-	service.MyService.Storage().DeleteConfigByName(strings.ReplaceAll(mountPoint, "/mnt/", ""))
+	service.MyService.Storage().DeleteConfigByName(name)
 	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: "success"})
 }
 
