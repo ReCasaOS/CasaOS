@@ -77,7 +77,7 @@ func GetRecoverStorage(ctx echo.Context) error {
 				continue
 			}
 			if cf["type"] == "drive" && cf["username"] == dmap["username"] {
-				err := service.MyService.Storage().CheckAndMountByName(v)
+				err := checkAndMountLocked(v)
 				if err != nil {
 					logger.Error("check and mount by name error: ", zap.Error(err), zap.Any("name", cf["username"]))
 				}
@@ -146,7 +146,7 @@ func GetRecoverStorage(ctx echo.Context) error {
 				continue
 			}
 			if cf["type"] == "dropbox" && cf["username"] == dmap["username"] {
-				if err := service.MyService.Storage().CheckAndMountByName(v); err != nil {
+				if err := checkAndMountLocked(v); err != nil {
 					logger.Error("check and mount by name error: ", zap.Error(err), zap.Any("name", cf["username"]))
 				}
 
@@ -211,7 +211,7 @@ func GetRecoverStorage(ctx echo.Context) error {
 				continue
 			}
 			if cf["type"] == "onedrive" && cf["username"] == dmap["username"] {
-				if err := service.MyService.Storage().CheckAndMountByName(v); err != nil {
+				if err := checkAndMountLocked(v); err != nil {
 					logger.Error("check and mount by name error: ", zap.Error(err), zap.Any("name", cf["username"]))
 				}
 

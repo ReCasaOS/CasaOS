@@ -1,6 +1,8 @@
 package service
 
 import (
+	"sync"
+
 	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
 	"github.com/ReCasaOS/CasaOS/pkg/utils/file"
 	"github.com/ReCasaOS/CasaOS/pkg/utils/httper"
@@ -56,6 +58,11 @@ func (s *storageStruct) UpdateConfig(name string, parameters map[string]string) 
 // SharedMountPointKey is the key of a Google Drive's remote that says where its "Shared with
 // me" is mounted (CasaOS#372); absent or empty, it is not.
 const SharedMountPointKey = "shared_mount_point"
+
+// CloudSharedMu keeps the reads and changes of a "Shared with me" apart (show, hide, sign-in again,
+// removal, start): a stale copy of the key would mount again, or forget, a view. CheckAndMountByName
+// does not take it: its callers do.
+var CloudSharedMu sync.Mutex
 
 // SharedMountPointOf is where the "Shared with me" of the remote name is mounted when it is shown: the
 // folder is always this one, so a key edited by hand in rclone.conf cannot point elsewhere.
@@ -114,6 +121,8 @@ func (s *storageStruct) CheckAndMountByName(name string) error {
 	return mountSharedIfAsked(name, currentRemote, storages)
 }
 func (s *storageStruct) CheckAndMountAll() error {
+	CloudSharedMu.Lock()
+	defer CloudSharedMu.Unlock()
 	storages, err := MyService.Storage().GetStorages()
 	if err != nil {
 		return err

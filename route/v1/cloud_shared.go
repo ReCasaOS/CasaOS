@@ -3,7 +3,6 @@ package v1
 import (
 	"net/http"
 	"strings"
-	"sync"
 
 	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
 	"github.com/ReCasaOS/CasaOS/model"
@@ -18,26 +17,34 @@ import (
 // read only: its files belong to other people. The remote keeps where it is mounted
 // (service.SharedMountPointKey), so it is mounted again at start and after a sign-in.
 
-// cloudSharedMu keeps two changes of a "Shared with me" apart: the rollback of one would undo the other.
-var cloudSharedMu sync.Mutex
+// cloudSharedMu is the lock of the "Shared with me" views, shared with the start.
+var cloudSharedMu = &service.CloudSharedMu
 
-// sharedMountPoints are the folders the "Shared with me" of the Google Drives are mounted at, with their remote.
-func sharedMountPoints() map[string]map[string]string {
+// checkAndMountLocked mounts the remote name and its "Shared with me" again, as the start does.
+func checkAndMountLocked(name string) error {
+	cloudSharedMu.Lock()
+	defer cloudSharedMu.Unlock()
+	return service.MyService.Storage().CheckAndMountByName(name)
+}
+
+// sharedMountPoints are the folders the "Shared with me" of the Google Drives are mounted at, with their remote;
+// an error when a remote cannot be read, so which folders are views is not known.
+func sharedMountPoints() (map[string]map[string]string, error) {
 	shared := map[string]map[string]string{}
 	remotes, err := service.MyService.Storage().GetConfig()
 	if err != nil {
-		return shared
+		return shared, err
 	}
 	for _, name := range remotes.Remotes {
 		remote, err := service.MyService.Storage().GetConfigByName(name)
 		if err != nil {
-			continue
+			return shared, err
 		}
 		if mountPoint := service.SharedMountPointOf(name, remote); mountPoint != "" {
 			shared[mountPoint] = remote
 		}
 	}
-	return shared
+	return shared, nil
 }
 
 // PutCloudShared shows or hides the "Shared with me" of a Google Drive of Files:

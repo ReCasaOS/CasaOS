@@ -238,3 +238,18 @@ func TestADriveInUseKeepsItsSharedWithMe(t *testing.T) {
 		t.Fatalf("%d %s %v %+v", rec.Code, rec.Body.String(), storage.mounted, storage.remotes)
 	}
 }
+
+// remotes that cannot be read do not say which folder is a view, nor whether the drive has one: nothing is ejected
+func TestNothingIsEjectedWhenTheRemotesCannotBeRead(t *testing.T) {
+	storage := addedDrive(t)
+	if rec := call(t, PutCloudShared, http.MethodPut, "/v1/cloud/shared", map[string]any{"mount_point": "/mnt/" + driveName, "shown": true}); rec.Code != http.StatusOK {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	storage.noread = true
+	for _, mountPoint := range []string{"/mnt/" + driveName, "/mnt/" + driveName + "_shared"} {
+		rec := call(t, UmountStorage, http.MethodDelete, "/v1/cloud", map[string]any{"mount_point": mountPoint})
+		if rec.Code == http.StatusOK || len(storage.unmounted) != 0 || storage.remotes[driveName] == nil {
+			t.Fatalf("%s: %d %s %v", mountPoint, rec.Code, rec.Body.String(), storage.unmounted)
+		}
+	}
+}

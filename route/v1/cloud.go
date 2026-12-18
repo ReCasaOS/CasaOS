@@ -22,7 +22,7 @@ func ListStorages(ctx echo.Context) error {
 	}
 	// the "Shared with me" of a Google Drive (CasaOS#372) is found by its folder, not by what
 	// rclone says it mounted there: a remote changed on the fly may carry another name
-	sharedOf := sharedMountPoints()
+	sharedOf, _ := sharedMountPoints() // what could be read: the list is only shown
 
 	for i := 0; i < len(r.MountPoints); i++ {
 		if remote, ok := sharedOf[r.MountPoints[i].MountPoint]; ok {
@@ -66,11 +66,19 @@ func UmountStorage(ctx echo.Context) error {
 	cloudSharedMu.Lock()
 	defer cloudSharedMu.Unlock()
 	// a "Shared with me" is hidden, not ejected: its drive would mount it again at the next start
-	if _, ok := sharedMountPoints()[mountPoint]; ok {
+	sharedOf, err := sharedMountPoints()
+	if err != nil {
+		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: "could not read the drives: " + err.Error()})
+	}
+	if _, ok := sharedOf[mountPoint]; ok {
 		return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.CLIENT_ERROR, Message: common_err.GetMsg(common_err.CLIENT_ERROR), Data: "this is the \"Shared with me\" of a drive: hide it with PUT /v1/cloud/shared"})
 	}
 	// the "Shared with me" of the drive goes with it: without its remote, nothing could mount it again
-	remote, _ := service.MyService.Storage().GetConfigByName(name)
+	// unread, the drive may have a view that would be left mounted without its remote
+	remote, err := service.MyService.Storage().GetConfigByName(name)
+	if err != nil {
+		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: "could not read the drive: " + err.Error()})
+	}
 	shared := service.SharedMountPointOf(name, remote)
 	sharedUnmounted := false
 	if shared != "" {
@@ -83,7 +91,7 @@ func UmountStorage(ctx echo.Context) error {
 			sharedUnmounted = true
 		}
 	}
-	err := service.MyService.Storage().UnmountStorage(mountPoint)
+	err = service.MyService.Storage().UnmountStorage(mountPoint)
 	if err != nil {
 		// the drive stays: so does its "Shared with me"
 		if sharedUnmounted {
