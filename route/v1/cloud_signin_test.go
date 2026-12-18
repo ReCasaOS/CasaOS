@@ -15,14 +15,23 @@ import (
 // a storage that keeps the remotes it is given in memory, and mounts them unless told not to
 type cloudStorage struct {
 	service.StorageService
-	remotes map[string]map[string]string
-	mounted []string
-	refuse  bool
-	nosave  bool
+	remotes   map[string]map[string]string
+	mounted   []string
+	unmounted []string
+	busy      bool
+	busyAt    string // the one mount point that is busy
+	nolist    bool   // rclone does not list its mounts
+	noupdate  bool   // rclone refuses to change a remote
+	noread    bool   // rclone does not give its remotes
+	refuse    bool
+	nosave    bool
 }
 
 func (s *cloudStorage) GetConfig() (httper.RemotesResult, error) {
 	var r httper.RemotesResult
+	if s.noread {
+		return r, errors.New("rclone does not answer")
+	}
 	for name := range s.remotes {
 		r.Remotes = append(r.Remotes, name)
 	}
@@ -30,6 +39,9 @@ func (s *cloudStorage) GetConfig() (httper.RemotesResult, error) {
 }
 
 func (s *cloudStorage) GetConfigByName(name string) (map[string]string, error) {
+	if s.noread {
+		return nil, errors.New("rclone does not answer")
+	}
 	return s.remotes[name], nil
 }
 

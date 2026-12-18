@@ -172,6 +172,9 @@ func PostCloudDrive(ctx echo.Context) error {
 	if err != nil {
 		return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: "could not read the remotes: " + err.Error()})
 	}
+	// the copy of the "Shared with me" key below is not undone by a hide or a removal meanwhile
+	cloudSharedMu.Lock()
+	defer cloudSharedMu.Unlock()
 	// the same account added again keeps its remote, with the new token (the old one may be revoked: that is often why it is added again)
 	for _, name := range configs.Remotes {
 		cf, err := service.MyService.Storage().GetConfigByName(name)
@@ -183,6 +186,10 @@ func PostCloudDrive(ctx echo.Context) error {
 			continue
 		}
 		dmap["mount_point"] = mountPoint
+		// the section is written again: its "Shared with me" stays shown (CasaOS#372)
+		if shared := cf[service.SharedMountPointKey]; shared != "" {
+			dmap[service.SharedMountPointKey] = shared
+		}
 		if err := service.MyService.Storage().CreateConfig(dmap, name, request.Backend); err != nil {
 			logger.Error("the remote of a cloud sign-in was not updated", zap.Error(err), zap.String("name", name))
 			return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: "could not save the new token: " + err.Error()})

@@ -21,12 +21,18 @@ type MountPoints struct {
 	Fs         string `json:"Fs"`
 	Icon       string `json:"Icon"`
 	Name       string `json:"Name"`
+	Backend    string `json:"Backend"`
+	Shared     bool   `json:"Shared"`
 }
 type MountPoint struct {
 	MountPoint string `json:"mount_point"`
 	Fs         string `json:"fs"`
 	Icon       string `json:"icon"`
 	Name       string `json:"name"`
+	// the rclone backend: drive, dropbox or onedrive
+	Backend string `json:"backend,omitempty"`
+	// the "Shared with me" view of a Google Drive (CasaOS#372), read only
+	Shared bool `json:"shared,omitempty"`
 }
 type MountResult struct {
 	Error string `json:"error"`
@@ -87,13 +93,29 @@ func GetMountList() (MountList, error) {
 }
 
 func Mount(mountPoint string, fs string) error {
+	// a folder's listing is kept 72 hours, not rclone's 5 minutes: past those, every opening asked the provider again, slow on a big folder
+	// (CasaOS#176). Google Drive, Dropbox and OneDrive tell rclone of changes (it polls them each minute), so the listing stays up to date.
+	return mount(mountPoint, fs, `{"CacheMode": 3, "DirCacheTime": "72h"}`)
+}
+
+// SharedWithMe is the remote of a Google Drive's "Shared with me" (CasaOS#372): the same
+// section and token, with rclone's shared_with_me set for this mount only.
+func SharedWithMe(name string) string {
+	return name + ",shared_with_me:"
+}
+
+// MountSharedWithMe mounts the "Shared with me" of the Google Drive remote name, read only:
+// its files belong to other people.
+func MountSharedWithMe(mountPoint, name string) error {
+	return mount(mountPoint, SharedWithMe(name), `{"CacheMode": 3, "DirCacheTime": "72h", "ReadOnly": true}`)
+}
+
+func mount(mountPoint, fs, vfsOpt string) error {
 	res, err := NewRestyClient().R().SetFormData(map[string]string{
 		"mountPoint": mountPoint,
 		"fs":         fs,
 		"mountOpt":   `{"AllowOther": true}`,
-		// a folder's listing is kept 72 hours, not rclone's 5 minutes: past those, every opening asked the provider again, slow on a big folder
-		// (CasaOS#176). Google Drive, Dropbox and OneDrive tell rclone of changes (it polls them each minute), so the listing stays up to date.
-		"vfsOpt": `{"CacheMode": 3, "DirCacheTime": "72h"}`,
+		"vfsOpt":     vfsOpt,
 	}).Post("/mount/mount")
 	if err != nil {
 		return err
@@ -154,6 +176,27 @@ func CreateConfig(data map[string]string, name, t string) error {
 		return fmt.Errorf("create config failed")
 	}
 
+	return nil
+}
+
+// UpdateConfig sets keys of the remote name and keeps the others, its token among them.
+// An empty value is how a key of ours is taken away.
+func UpdateConfig(name string, parameters map[string]string) error {
+	// as AppManagement does for the destinations: never a question, never a token refresh
+	parameters["config_refresh_token"] = "false"
+	dataStr, _ := json.Marshal(parameters)
+	res, err := NewRestyClient().R().SetFormData(map[string]string{
+		"name":       name,
+		"parameters": string(dataStr),
+		"opt":        `{"nonInteractive": true}`,
+	}).Post("/config/update")
+	if err != nil {
+		return err
+	}
+	if res.StatusCode() != 200 {
+		logger.Info("when update config then", zap.Int("status", res.StatusCode()))
+		return fmt.Errorf("update config failed")
+	}
 	return nil
 }
 
