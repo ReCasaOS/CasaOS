@@ -9,6 +9,7 @@
 package fileaccess
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"syscall"
 
 	"github.com/ReCasaOS/CasaOS-Common/external"
+	"github.com/ReCasaOS/CasaOS-Common/utils/appdata"
 	"github.com/ReCasaOS/CasaOS/pkg/fileroots"
 )
 
@@ -117,6 +119,11 @@ func (s *Scope) Check(intent Intent, paths ...*string) error {
 	if err := fileroots.Default.CheckEach(paths...); err != nil {
 		return err
 	}
+	for _, path := range paths {
+		if err := appdata.CheckFilePath(context.Background(), *path, false); err != nil {
+			return err
+		}
+	}
 	if !s.user {
 		return nil
 	}
@@ -140,6 +147,11 @@ func (s *Scope) Check(intent Intent, paths ...*string) error {
 func (s *Scope) CheckEntries(paths ...*string) error {
 	if err := fileroots.Default.CheckEntries(paths...); err != nil {
 		return err
+	}
+	for _, path := range paths {
+		if err := appdata.CheckFilePath(context.Background(), *path, true); err != nil {
+			return err
+		}
 	}
 	if !s.user {
 		return nil
