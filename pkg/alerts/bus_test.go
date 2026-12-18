@@ -63,31 +63,31 @@ func TestEachEventsAlert(t *testing.T) {
 		{"app:git-deploy-error", with(immich), alert{"app:immich:git-deploy", Apps, "Deploying Immich failed."}, false},
 		{
 			"vuln:found", map[string]string{"apps": "immich, jellyfin", "count": "3"},
-			alert{"vuln:found:immich, jellyfin:3", Vulnerabilities, "Critical vulnerabilities are fixed by an update of immich, jellyfin. Update them from the dashboard."}, false,
+			alert{"vuln:found:immich, jellyfin:3", Vulnerabilities, "Critical vulnerabilities were found in immich, jellyfin, which have an update. Security, in the app's menu, can check whether the update fixes them."}, false,
 		},
 		{
 			"vuln:found", map[string]string{"apps": "vaultwarden", "count": "1"},
-			alert{"vuln:found:vaultwarden:1", Vulnerabilities, "A critical vulnerability is fixed by an update of vaultwarden. Update it from the dashboard."}, false,
+			alert{"vuln:found:vaultwarden:1", Vulnerabilities, "A critical vulnerability was found in vaultwarden, which has an update. Security, in the app's menu, can check whether the update fixes it."}, false,
 		},
 		{
 			"vuln:found", map[string]string{"apps": "vaultwarden", "count": "2"},
-			alert{"vuln:found:vaultwarden:2", Vulnerabilities, "Critical vulnerabilities are fixed by an update of vaultwarden. Update it from the dashboard."}, false,
+			alert{"vuln:found:vaultwarden:2", Vulnerabilities, "Critical vulnerabilities were found in vaultwarden, which has an update. Security, in the app's menu, can check whether the update fixes them."}, false,
 		},
 		{
 			"vuln:exploited", map[string]string{"apps": "immich, jellyfin", "count": "3"},
-			alert{"vuln:exploited:immich, jellyfin:3", Vulnerabilities, "Vulnerabilities that attackers already exploit are fixed by an update of immich, jellyfin. Update them from the dashboard."}, false,
+			alert{"vuln:exploited:immich, jellyfin:3", Vulnerabilities, "Vulnerabilities that attackers already exploit were found in immich, jellyfin, which have an update. Security, in the app's menu, can check whether the update fixes them."}, false,
 		},
 		{
 			"vuln:exploited", map[string]string{"apps": "vaultwarden", "count": "1"},
-			alert{"vuln:exploited:vaultwarden:1", Vulnerabilities, "A vulnerability that attackers already exploit is fixed by an update of vaultwarden. Update it from the dashboard."}, false,
+			alert{"vuln:exploited:vaultwarden:1", Vulnerabilities, "A vulnerability that attackers already exploit was found in vaultwarden, which has an update. Security, in the app's menu, can check whether the update fixes it."}, false,
 		},
 		{
 			"vuln:exploited", map[string]string{"apps": "vaultwarden", "count": "2"},
-			alert{"vuln:exploited:vaultwarden:2", Vulnerabilities, "Vulnerabilities that attackers already exploit are fixed by an update of vaultwarden. Update it from the dashboard."}, false,
+			alert{"vuln:exploited:vaultwarden:2", Vulnerabilities, "Vulnerabilities that attackers already exploit were found in vaultwarden, which has an update. Security, in the app's menu, can check whether the update fixes them."}, false,
 		},
 		{
 			"vuln:exploited", map[string]string{"apps": "immich, jellyfin", "count": "1"},
-			alert{"vuln:exploited:immich, jellyfin:1", Vulnerabilities, "A vulnerability that attackers already exploit is fixed by an update of immich, jellyfin. Update them from the dashboard."}, false,
+			alert{"vuln:exploited:immich, jellyfin:1", Vulnerabilities, "A vulnerability that attackers already exploit was found in immich, jellyfin, which have an update. Security, in the app's menu, can check whether the update fixes it."}, false,
 		},
 		{
 			"app:container-died", with(immich, "docker:container:name", "immich-server", "docker:container:exit-code", "1"),

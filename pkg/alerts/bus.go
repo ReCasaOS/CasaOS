@@ -34,7 +34,7 @@ const virtSource = "virt-management"
 
 // vulnSource is the scan module's SourceID on the message bus (common.ServiceName in
 // ReCasaOS-VulnScan), and vulnEvents its two events: at the end of a scan, the apps with a critical vulnerability not told yet that an
-// update of the app fixes, and those with a vulnerability attackers already exploit.
+// update is offered for, and those with a vulnerability attackers already exploit.
 const vulnSource = "vuln-scan"
 
 var vulnEvents = []string{"vuln:found", "vuln:exploited"}
@@ -393,7 +393,7 @@ func newerTagsAlert(p map[string]string) (alert, bool, bool) {
 }
 
 // vulnAlert is the apps in whose images the scan module found a critical vulnerability that an
-// update of the app fixes. The module tells each vulnerability once, so the sentence says what
+// update is offered for. The module tells each vulnerability once, so the sentence says what
 // to do and not how many there are: a vulnerability two apps share is counted for each.
 func vulnAlert(p map[string]string) (alert, bool, bool) {
 	apps := names(plain(p["apps"]))
@@ -402,14 +402,8 @@ func vulnAlert(p map[string]string) (alert, bool, bool) {
 	}
 	list := truncate(strings.Join(apps, ", "), 300)
 
-	sentence, them := "Critical vulnerabilities are fixed by an update of "+list, "them"
-	if p["count"] == "1" {
-		sentence = "A critical vulnerability is fixed by an update of " + list
-	}
-	if len(apps) == 1 {
-		them = "it"
-	}
-	return alert{key: "vuln:found:" + list + ":" + p["count"], category: Vulnerabilities, sentence: sentence + ". Update " + them + " from the dashboard."}, false, true
+	sentence := vulnSentence("Critical vulnerabilities were", "A critical vulnerability was", list, len(apps), p["count"])
+	return alert{key: "vuln:found:" + list + ":" + p["count"], category: Vulnerabilities, sentence: sentence}, false, true
 }
 
 // exploitedAlert is vulnAlert for the vulnerabilities attackers already exploit: same apps, same
@@ -421,14 +415,21 @@ func exploitedAlert(p map[string]string) (alert, bool, bool) {
 	}
 	list := truncate(strings.Join(apps, ", "), 300)
 
-	sentence, them := "Vulnerabilities that attackers already exploit are fixed by an update of "+list, "them"
-	if p["count"] == "1" {
-		sentence = "A vulnerability that attackers already exploit is fixed by an update of " + list
+	sentence := vulnSentence("Vulnerabilities that attackers already exploit were", "A vulnerability that attackers already exploit was", list, len(apps), p["count"])
+	return alert{key: "vuln:exploited:" + list + ":" + p["count"], category: Vulnerabilities, sentence: sentence}, false, true
+}
+
+// vulnSentence says what was found and that an update is offered, never that it fixes it: the
+// module has not looked at the update's image, the app's Security window does when asked.
+func vulnSentence(many, one, list string, apps int, count string) string {
+	found, them, have := many, "them", "have"
+	if count == "1" {
+		found, them = one, "it"
 	}
-	if len(apps) == 1 {
-		them = "it"
+	if apps == 1 {
+		have = "has"
 	}
-	return alert{key: "vuln:exploited:" + list + ":" + p["count"], category: Vulnerabilities, sentence: sentence + ". Update " + them + " from the dashboard."}, false, true
+	return found + " found in " + list + ", which " + have + " an update. Security, in the app's menu, can check whether the update fixes " + them + "."
 }
 
 // names is a comma-separated list, without its empty items.
