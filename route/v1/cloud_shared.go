@@ -131,20 +131,25 @@ func PutCloudShared(ctx echo.Context) error {
 		}
 		return done()
 	}
-	// a folder of another remote at that place is not taken over
-	mounts, err := storage.GetStorages()
+	// this drive's view, left mounted by a show that could not save nor undo, only needs its key
+	leftOver, err := leftOverView(name, sharedMountPoint)
 	if err != nil {
 		return failed("could not list the mounts", err)
 	}
-	for _, m := range mounts.MountPoints {
-		if m.MountPoint == sharedMountPoint {
+	if !leftOver {
+		// a folder of another remote at that place is not taken over
+		mounted, err := service.IsCloudMounted(sharedMountPoint)
+		if err != nil {
+			return failed("could not list the mounts", err)
+		}
+		if mounted {
 			return bad(sharedMountPoint + " is already in use")
 		}
-	}
-	// mounted first, saved after: a view that did not mount is never asked for at the next start
-	if err := storage.MountSharedWithMe(sharedMountPoint, name); err != nil {
-		logger.Error("the \"Shared with me\" of a drive was not mounted", zap.String("name", name), zap.Error(err))
-		return failed("could not mount \"Shared with me\"", err)
+		// mounted first, saved after: a view that did not mount is never asked for at the next start
+		if err := storage.MountSharedWithMe(sharedMountPoint, name); err != nil {
+			logger.Error("the \"Shared with me\" of a drive was not mounted", zap.String("name", name), zap.Error(err))
+			return failed("could not mount \"Shared with me\"", err)
+		}
 	}
 	if err := storage.UpdateConfig(name, map[string]string{service.SharedMountPointKey: sharedMountPoint}); err != nil {
 		// not saved: unknown to the list and to the next start, so not left mounted

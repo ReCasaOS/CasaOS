@@ -306,3 +306,35 @@ func TestAViewLeftWithoutItsKeyGoesWithItsDrive(t *testing.T) {
 		t.Fatalf("%d %s %v %+v", rec.Code, rec.Body.String(), storage.unmounted, storage.remotes)
 	}
 }
+
+// shown again, a view left mounted without its key gets its key back: it is not refused as another's folder, nor mounted twice
+func TestShowTakesBackAViewLeftMountedWithoutItsKey(t *testing.T) {
+	storage := addedDrive(t)
+	storage.noupdate, storage.busy = true, true
+	if rec := call(t, PutCloudShared, http.MethodPut, "/v1/cloud/shared", map[string]any{"mount_point": "/mnt/" + driveName, "shown": true}); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	storage.noupdate, storage.busy = false, false
+	before := len(storage.mounted)
+	rec := call(t, PutCloudShared, http.MethodPut, "/v1/cloud/shared", map[string]any{"mount_point": "/mnt/" + driveName, "shown": true})
+	if rec.Code != http.StatusOK || len(storage.mounted) != before || storage.remotes[driveName]["shared_mount_point"] != "/mnt/"+driveName+"_shared" {
+		t.Fatalf("%d %s %v %+v", rec.Code, rec.Body.String(), storage.mounted, storage.remotes)
+	}
+}
+
+// only a Google Drive has a view to look for: the others, and a folder whose remote is gone, go without the mount list
+func TestOtherStoragesAreRemovedWithoutTheMountList(t *testing.T) {
+	storage := addedDrive(t)
+	storage.remotes["jane_dropbox_1"] = map[string]string{"type": "dropbox", "mount_point": "/mnt/jane_dropbox_1"}
+	storage.nolist = true
+	for _, mountPoint := range []string{"/mnt/jane_dropbox_1", "/mnt/gone"} {
+		storage.unmounted = nil
+		rec := call(t, UmountStorage, http.MethodDelete, "/v1/cloud", map[string]any{"mount_point": mountPoint})
+		if rec.Code != http.StatusOK || strings.Join(storage.unmounted, ",") != mountPoint {
+			t.Errorf("%s: %d %s %v", mountPoint, rec.Code, rec.Body.String(), storage.unmounted)
+		}
+	}
+	if storage.remotes["jane_dropbox_1"] != nil || storage.remotes[driveName] == nil {
+		t.Errorf("%+v", storage.remotes)
+	}
+}
