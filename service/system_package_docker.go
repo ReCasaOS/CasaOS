@@ -11,6 +11,7 @@ import (
 	"github.com/ReCasaOS/CasaOS/pkg/dockerpkg"
 	"github.com/ReCasaOS/CasaOS/pkg/modulecmd"
 	"github.com/ReCasaOS/CasaOS/pkg/nvidiatoolkit"
+	"github.com/ReCasaOS/CasaOS/pkg/podmancmd"
 )
 
 // Docker is not part of the System packages update. Upgrading docker-ce or containerd.io
@@ -64,7 +65,7 @@ const systemDockerUpdateUnit = "casaos-docker-update.service" // reserved for an
 // holds dpkg's lock. The patterns are the units of the jobs of the modules, which install
 // and remove packages and files, and the installer's hand-off of the modules' updates (its
 // own unit, then one unit per module): systemd matches a pattern against the units it has.
-var systemMaintenanceUnits = []string{common.UPDATE_UNIT + ".service", systemPackageUpdateUnit, systemDockerUpdateUnit, systemOSUpgradeUnit, systemModuleUnits, installerModulesUnit, installerModulesUnits, nvidiatoolkit.Unit}
+var systemMaintenanceUnits = []string{common.UPDATE_UNIT + ".service", systemPackageUpdateUnit, systemDockerUpdateUnit, systemOSUpgradeUnit, systemModuleUnits, installerModulesUnit, installerModulesUnits, nvidiatoolkit.Unit, podmancmd.Unit}
 
 // the installer's hand-off of the modules' updates: casaos-update-modules.service, and
 // casaos-update-modules-<name>-<timestamp>.service for the update of each module

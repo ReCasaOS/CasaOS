@@ -315,6 +315,43 @@ func GetNvidiaToolkitStatus(ctx echo.Context) error {
 	})
 }
 
+// @Summary add Podman beside Docker: Docker restarts once, so the apps stop for a moment
+// @Produce application/json
+// @Tags sys
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Failure 409 {object} model.Result "refused: data.error_code says why"
+// @Failure 501 {object} model.Result "not on this system"
+// @Router /sys/podman/add [post]
+func StartPodman(ctx echo.Context) error {
+	status, refusal, err := service.MyService.System().StartPodman(ctx.Request().Context())
+	switch {
+	case refusal != "":
+		code := http.StatusConflict
+		if refusal == service.PodmanRefusalUnsupported {
+			code = http.StatusNotImplemented
+		}
+		return ctx.JSON(code, model.Result{Success: code, Message: "the Podman job did not start: " + refusal, Data: status})
+	case err != nil:
+		return ctx.JSON(http.StatusInternalServerError, model.Result{Success: http.StatusInternalServerError, Message: err.Error(), Data: status})
+	}
+	return ctx.JSON(http.StatusOK, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: status})
+}
+
+// @Summary whether Podman can be added beside Docker, whether it was, and how the last run went
+// @Produce application/json
+// @Tags sys
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Router /sys/podman/status [get]
+func GetPodmanStatus(ctx echo.Context) error {
+	return ctx.JSON(http.StatusOK, model.Result{
+		Success: common_err.SUCCESS,
+		Message: common_err.GetMsg(common_err.SUCCESS),
+		Data:    service.MyService.System().PodmanStatus(ctx.Request().Context()),
+	})
+}
+
 // @Summary the operating system, and how long its security updates last
 // @Produce application/json
 // @Tags sys

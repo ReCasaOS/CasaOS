@@ -17,6 +17,7 @@ import (
 	"github.com/ReCasaOS/CasaOS/pkg/osmodule"
 	"github.com/ReCasaOS/CasaOS/pkg/osplan"
 	"github.com/ReCasaOS/CasaOS/pkg/osreadiness"
+	"github.com/ReCasaOS/CasaOS/pkg/podmancmd"
 )
 
 // refusingDest is the file system of a host that cannot unpack: every operation says so, and nothing is written.
@@ -30,7 +31,7 @@ func (refusingDest) NewFile(string, fs.FileMode, bool) (osmodule.File, error) {
 func (refusingDest) Symlink(string, string, bool) error { return ErrUnsupported }
 
 // casaosUnits are the transient units that change the packages of the box or its ReCasaOS release; the units of the modules are not among them, since an install runs in one.
-var casaosUnits = []string{"casaos-update.service", "casaos-package-update.service", "casaos-docker-update.service", "casaos-os-upgrade.service", nvidiatoolkit.Unit}
+var casaosUnits = []string{"casaos-update.service", "casaos-package-update.service", "casaos-docker-update.service", "casaos-os-upgrade.service", nvidiatoolkit.Unit, podmancmd.Unit}
 
 // maintenanceUnits are all the units whose being active says that a package manager is at work: those, and the two that the readiness report of the upgrade of the operating system asks
 // about (the timers of apt that update and upgrade by themselves).
