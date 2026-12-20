@@ -31,8 +31,9 @@ const (
 	FailContainers   = "containers"    // Podman still has containers
 	FailState        = "state"         // a file of ours cannot be written
 
-	statePath    = "/var/lib/casaos/podman.json"
-	scriptPath   = "/var/lib/casaos/podman-firewall.sh"
+	// not in /var/lib/casaos, which a backup of the box takes to another machine
+	statePath    = "/var/lib/casaos-podman/state.json"
+	scriptPath   = "/var/lib/casaos-podman/firewall.sh"
 	firewallUnit = "casaos-podman-firewall.service"
 	unitPath     = "/etc/systemd/system/" + firewallUnit
 	orderPath    = "/etc/systemd/system/podman-restart.service.d/casaos.conf"
@@ -41,7 +42,8 @@ const (
 // firewallScript opens the ports Podman publishes, and those only, in the chain Docker leaves to the person.
 // Docker closes forwarding, so nothing outside the box would reach them; the last rule keeps the others closed
 // whatever the policy is. It is a file and not a command of the core: an older core, put back, would take the
-// command for a start. The jump goes after the person's own rules, and before the RETURN older Dockers end with.
+// command for a start. The jump goes after the person's own rules, and before the RETURN of older Dockers.
+// What goes to a network of Docker is left to Docker's own rules, which keep its containers apart.
 const firewallScript = `#!/bin/sh
 # Written by ReCasaOS (casaos podman add): the ports of Podman beside Docker.
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -54,14 +56,18 @@ for t in iptables ip6tables; do
 		continue
 	fi
 	$t -w -N CASAOS-PODMAN 2>/dev/null
+	$t -w -A CASAOS-PODMAN -i podman+ -o docker0 -j RETURN || exit 1
+	$t -w -A CASAOS-PODMAN -i podman+ -o br-+ -j RETURN || exit 1
 	$t -w -A CASAOS-PODMAN -i podman+ -j ACCEPT || exit 1
 	$t -w -A CASAOS-PODMAN -o podman+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || exit 1
 	$t -w -A CASAOS-PODMAN -o podman+ -m conntrack --ctstate DNAT -j ACCEPT || exit 1
 	$t -w -A CASAOS-PODMAN -o podman+ -j DROP || exit 1
-	back=
-	$t -w -D DOCKER-USER -j RETURN 2>/dev/null && back=1
-	$t -w -A DOCKER-USER -j CASAOS-PODMAN || exit 1
-	[ -z "$back" ] || $t -w -A DOCKER-USER -j RETURN
+	n=$($t -w -S DOCKER-USER | grep '^-A' | grep -nx -e '-A DOCKER-USER -j RETURN' | head -n 1 | cut -d: -f1)
+	if [ -n "$n" ]; then
+		$t -w -I DOCKER-USER "$n" -j CASAOS-PODMAN || exit 1
+	else
+		$t -w -A DOCKER-USER -j CASAOS-PODMAN || exit 1
+	fi
 done
 exit 0
 `
@@ -108,7 +114,7 @@ type job struct {
 	ctx  context.Context
 	root string // "" but in the tests
 	out  io.Writer
-	run  func(ctx context.Context, name string, args ...string) (string, error) // LC_ALL=C, stdout and stderr together
+	run  func(ctx context.Context, name string, args ...string) (string, error) // LC_ALL=C; stderr with it when it fails
 }
 
 // Dispatch says whether a command line is `casaos podman ...`, and gives what follows.
@@ -129,6 +135,8 @@ func Run(args []string) int {
 		fmt.Fprintln(os.Stderr, "run this as root")
 		return 2
 	}
+	// a root shell opened with su may not have them
+	os.Setenv("PATH", os.Getenv("PATH")+":/usr/sbin:/sbin")
 	j := &job{ctx: context.Background(), out: os.Stdout, run: command}
 	return j.finish(map[string]func() error{"add": j.add, "remove": j.remove}[args[0]]())
 }
@@ -136,7 +144,12 @@ func Run(args []string) int {
 func command(ctx context.Context, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_SUSPEND=1")
-	out, err := cmd.CombinedOutput()
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		out = append(out, stderr.String()...)
+	}
 	return strings.TrimSpace(string(out)), err
 }
 
@@ -177,6 +190,9 @@ func (j *job) load() (s state) {
 }
 
 func (j *job) save(s state) error {
+	if err := os.MkdirAll(filepath.Dir(j.path(statePath)), 0o755); err != nil {
+		return err
+	}
 	raw, _ := json.Marshal(s)
 	return writeFile(j.path(statePath), raw, 0o600)
 }
@@ -237,11 +253,19 @@ func (j *job) add() error {
 			out, err := j.run(j.ctx, "apt-get", args...)
 			j.say("%s", out)
 			if err != nil {
+				if !j.installed("podman") {
+					s.Installed = false // one the person installs later is theirs
+					err = errors.Join(err, j.save(s))
+				}
 				return fail(FailInstall, "apt-get could not install Podman: %v", err)
 			}
 		}
 	}
 
+	// written first: remove undoes what is written here, also after an add that failed
+	if err := j.save(s); err != nil {
+		return err
+	}
 	if err := j.installFirewall(); err != nil {
 		return err
 	}
@@ -313,7 +337,7 @@ func (j *job) remove() error {
 		return nil
 	}
 	s := j.load()
-	if j.installed("podman") {
+	if s.Installed && j.installed("podman") {
 		ids, err := j.run(j.ctx, "podman", "ps", "-aq")
 		if err != nil {
 			return fail(FailContainers, "Podman does not say which containers it has: %s", ids)
@@ -330,8 +354,9 @@ func (j *job) remove() error {
 	if s.Installed && j.installed("podman") {
 		// what else apt would take away belongs to the person
 		sim, err := j.run(j.ctx, "apt-get", "-s", "remove", "podman")
-		if err != nil || strings.Count("\n"+sim, "\nRemv ") != 1 {
-			j.say("Other packages need Podman: it stays installed.")
+		rootless, _ := filepath.Glob(j.path("/home/*/.local/share/containers/storage"))
+		if err != nil || strings.Count("\n"+sim, "\nRemv ") != 1 || len(rootless) > 0 {
+			j.say("Other packages or other users need Podman: it stays installed.")
 		} else if out, err := j.run(j.ctx, "apt-get", "-y", "-o", "DPkg::Lock::Timeout=120", "-o", "Dpkg::Use-Pty=0", "remove", "podman"); err != nil {
 			return fail(FailInstall, "apt-get could not remove Podman: %s", out)
 		}
@@ -340,7 +365,7 @@ func (j *job) remove() error {
 	if err := j.removeFirewall(); err != nil {
 		return err
 	}
-	if err := os.Remove(j.path(statePath)); err != nil {
+	if err := os.RemoveAll(filepath.Dir(j.path(statePath))); err != nil {
 		return err
 	}
 	j.say("Podman is taken away. Its images, if any, stay in /var/lib/containers.")

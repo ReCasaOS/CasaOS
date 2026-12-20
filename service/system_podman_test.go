@@ -95,6 +95,16 @@ func TestPodmanStatusReadsTheLog(t *testing.T) {
 		}
 	}
 
+	added := podmanAdded
+	t.Cleanup(func() { podmanAdded = added })
+	podmanAdded = func() bool { return true }
+	late := newPodmanBox(t)
+	late.log = "a\n" + podmancmd.ResultPrefix + "failed install\n"
+	if got := late.PodmanStatus(); got.State != "succeeded" || got.ErrorCode != "" {
+		t.Errorf("added from a terminal after a failure: %+v", got)
+	}
+	podmanAdded = added
+
 	b := newPodmanBox(t)
 	b.startEr = errors.New("no bus")
 	if status, _, err := b.StartPodman(context.Background()); err == nil || status.State != "failed" || status.ErrorCode != "start" {

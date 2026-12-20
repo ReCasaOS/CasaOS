@@ -56,10 +56,8 @@ func newBox(t *testing.T) *box {
 		}
 		return "", nil
 	}
-	for _, dir := range []string{"/etc", "/var/lib/casaos"} {
-		if err := os.MkdirAll(b.path(dir), 0o755); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.MkdirAll(b.path("/etc"), 0o755); err != nil {
+		t.Fatal(err)
 	}
 	b.write(t, "/etc/os-release", "ID=debian\nVERSION_ID=\"13\"\n")
 	return b
@@ -151,6 +149,30 @@ func TestAddRefusesBeforeItChangesAnything(t *testing.T) {
 				t.Errorf("the box was changed: %v", b.calls)
 			}
 		})
+	}
+}
+
+func TestRemoveUndoesAnAddThatFailed(t *testing.T) {
+	// Podman was there, and the rules are refused
+	b := newBox(t)
+	b.podman = true
+	b.fails["systemctl restart"] = true
+	if code := codeOf(b.add()); code != FailFirewall {
+		t.Errorf("code = %q", code)
+	}
+	if err := b.remove(); err != nil || b.has(unitPath) || b.has(scriptPath) || !b.podman {
+		t.Errorf("err = %v, calls = %v", err, b.calls)
+	}
+
+	// apt failed, then the person installed Podman
+	b = newBox(t)
+	b.fails["apt-get -y"] = true
+	if code := codeOf(b.add()); code != FailInstall || b.load().Installed {
+		t.Errorf("code = %q, state = %+v", code, b.load())
+	}
+	b.podman = true
+	if err := b.remove(); err != nil || !b.podman {
+		t.Errorf("err = %v, or the person's Podman is gone", err)
 	}
 }
 

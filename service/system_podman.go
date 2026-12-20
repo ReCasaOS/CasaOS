@@ -31,6 +31,9 @@ type PodmanStatus struct {
 	Log       string `json:"log"`
 }
 
+// podmanAdded is a var for the test.
+var podmanAdded = podmancmd.Added
+
 func (s *systemService) StartPodman(ctx context.Context) (PodmanStatus, string, error) {
 	return s.systemPackageUpdater().StartPodman(ctx)
 }
@@ -89,16 +92,18 @@ func (u *systemPackageUpdater) StartPodman(ctx context.Context) (PodmanStatus, s
 }
 
 func (u *systemPackageUpdater) PodmanStatus() PodmanStatus {
-	status := PodmanStatus{Supported: u.podmanSupported(), Added: podmancmd.Added(), State: "idle"}
+	// the unit first, then what it wrote: a job that ends in between is not taken for one that said nothing
+	active, answered := u.unitState(podmancmd.Unit)
+	status := PodmanStatus{Supported: u.podmanSupported(), State: "idle"}
 	log, err := u.readLog(u.podmanLogPath(), systemPackageLogMaxBytes)
+	status.Added = podmanAdded()
 	if err != nil || strings.TrimSpace(log) == "" {
 		return status
 	}
 	ok, code, rest := podmancmd.Result(log)
 	status.Log = rest
-	active, answered := u.unitState(podmancmd.Unit)
 	switch {
-	case ok:
+	case ok || status.Added && !active: // added from a terminal after a run that failed here
 		status.State = "succeeded"
 	case code != "":
 		status.State, status.ErrorCode = "failed", code
