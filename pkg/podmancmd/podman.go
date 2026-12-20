@@ -43,7 +43,7 @@ const (
 // Docker closes forwarding, so nothing outside the box would reach them; the last rule keeps the others closed
 // whatever the policy is. It is a file and not a command of the core: an older core, put back, would take the
 // command for a start. The jump goes after the person's own rules, and before the RETURN of older Dockers.
-// What goes to a network of Docker is left to Docker's own rules, which keep its containers apart.
+// What goes to a network of Docker or of the virtual machines is left to their own rules.
 const firewallScript = `#!/bin/sh
 # Written by ReCasaOS (casaos podman add): the ports of Podman beside Docker.
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -58,6 +58,7 @@ for t in iptables ip6tables; do
 	$t -w -N CASAOS-PODMAN 2>/dev/null
 	$t -w -A CASAOS-PODMAN -i podman+ -o docker0 -j RETURN || exit 1
 	$t -w -A CASAOS-PODMAN -i podman+ -o br-+ -j RETURN || exit 1
+	$t -w -A CASAOS-PODMAN -i podman+ -o virbr+ -j RETURN || exit 1
 	$t -w -A CASAOS-PODMAN -i podman+ -j ACCEPT || exit 1
 	$t -w -A CASAOS-PODMAN -o podman+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || exit 1
 	$t -w -A CASAOS-PODMAN -o podman+ -m conntrack --ctstate DNAT -j ACCEPT || exit 1
