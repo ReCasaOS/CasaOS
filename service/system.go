@@ -87,6 +87,11 @@ type SystemService interface {
 	StartNvidiaToolkit(ctx context.Context) (NvidiaToolkitStatus, *NvidiaToolkitRefusal, error)
 	// NvidiaToolkitStatus says how the toolkit's job is going, or how it went.
 	NvidiaToolkitStatus(ctx context.Context) NvidiaToolkitStatus
+	// StartPodman starts the job that adds Podman beside Docker, and returns the code of the refusal when it
+	// did not; an error is the box failing to start it. The status comes with both.
+	StartPodman(ctx context.Context) (PodmanStatus, string, error)
+	// PodmanStatus says whether Podman can be added, whether it was, and how the last run went.
+	PodmanStatus(ctx context.Context) PodmanStatus
 	// GetSystemOS is the operating system and how long its security updates last: it only reads.
 	GetSystemOS() ossupport.Report
 	// GetSystemOSReadiness is the report of whether the box could be upgraded to the next release of

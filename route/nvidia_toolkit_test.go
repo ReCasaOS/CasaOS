@@ -30,6 +30,15 @@ func (f *fakeNvidiaSystem) NvidiaToolkitStatus(context.Context) service.NvidiaTo
 	return service.NvidiaToolkitStatus{Run: nvidiatoolkit.Run{State: "idle"}}
 }
 
+func (f *fakeNvidiaSystem) StartPodman(context.Context) (service.PodmanStatus, string, error) {
+	f.started++
+	return service.PodmanStatus{State: "running"}, "", nil
+}
+
+func (f *fakeNvidiaSystem) PodmanStatus(context.Context) service.PodmanStatus {
+	return service.PodmanStatus{State: "idle"}
+}
+
 // The install starts only for the access token in the header, as the update of Docker; the status asks
 // what the rest of the group asks.
 func TestTheNvidiaToolkitRoutesAreSysRoutesAndTheInstallTakesTheHeaderToken(t *testing.T) {
@@ -78,6 +87,11 @@ func TestTheNvidiaToolkitRoutesAreSysRoutesAndTheInstallTakesTheHeaderToken(t *t
 		{"install, nothing", http.MethodPost, install, "", http.StatusUnauthorized, 0},
 		{"status, the access token", http.MethodGet, status, access, http.StatusOK, 0},
 		{"status, nothing", http.MethodGet, status, "", http.StatusUnauthorized, 0},
+		{"Podman, the access token in the header", http.MethodPost, "/v1/sys/podman/add", access, http.StatusOK, 1},
+		{"Podman, the refresh token", http.MethodPost, "/v1/sys/podman/add", refresh, http.StatusUnauthorized, 0},
+		{"Podman, the access token in the query", http.MethodPost, "/v1/sys/podman/add?token=" + access, "", http.StatusUnauthorized, 0},
+		{"Podman's status, the access token", http.MethodGet, "/v1/sys/podman/status", access, http.StatusOK, 0},
+		{"Podman's status, nothing", http.MethodGet, "/v1/sys/podman/status", "", http.StatusUnauthorized, 0},
 	} {
 		system.started = 0
 		if got := call(c.method, c.target, c.auth); got != c.want || system.started != c.started {

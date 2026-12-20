@@ -30,6 +30,7 @@ import (
 	"github.com/ReCasaOS/CasaOS/pkg/nvidiatoolkit"
 	"github.com/ReCasaOS/CasaOS/pkg/osreadiness"
 	"github.com/ReCasaOS/CasaOS/pkg/osrun"
+	"github.com/ReCasaOS/CasaOS/pkg/podmancmd"
 )
 
 // The facts that can be unknown (Facts.Unknown names them).
@@ -498,7 +499,7 @@ var casaosUnit = regexp.MustCompile(`^casaos[A-Za-z0-9@._:-]{0,100}\.(service|so
 
 // transientUnits are the units that the core starts for one job and that are gone when it ends: they have no file, and one
 // that was running when the state was written down is no unit that was lost.
-var transientUnits = []string{"casaos-os-upgrade.service", "casaos-update.service", "casaos-package-update.service", "casaos-docker-update.service", nvidiatoolkit.Unit}
+var transientUnits = []string{"casaos-os-upgrade.service", "casaos-update.service", "casaos-package-update.service", "casaos-docker-update.service", nvidiatoolkit.Unit, podmancmd.Unit}
 
 var unitStates = []string{"active", "reloading", "inactive", "failed", "activating", "deactivating", "maintenance"}
 

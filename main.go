@@ -41,6 +41,7 @@ import (
 	"github.com/ReCasaOS/CasaOS/pkg/hoststats"
 	"github.com/ReCasaOS/CasaOS/pkg/modulecmd"
 	"github.com/ReCasaOS/CasaOS/pkg/monitors"
+	"github.com/ReCasaOS/CasaOS/pkg/podmancmd"
 	"github.com/ReCasaOS/CasaOS/pkg/share"
 	"github.com/ReCasaOS/CasaOS/pkg/sqlite"
 	"github.com/ReCasaOS/CasaOS/pkg/telemetry"
@@ -81,6 +82,10 @@ func init() {
 	// "casaos module ..." is the module assistant: it runs and ends the process before the core reads a flag, opens a log or a database
 	if rest, ok := modulecmd.Dispatch(os.Args); ok {
 		os.Exit(modulecmd.Run(rest, modulecmd.Production()))
+	}
+	// and so is "casaos podman ...", which adds Podman beside Docker or takes it away
+	if rest, ok := podmancmd.Dispatch(os.Args); ok {
+		os.Exit(podmancmd.Run(rest))
 	}
 	flag.Parse()
 	if *versionFlag {
