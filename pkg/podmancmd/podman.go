@@ -32,6 +32,7 @@ const (
 	FailState        = "state"         // a file of ours cannot be written
 
 	// not in /var/lib/casaos, which a backup of the box takes to another machine
+	lockPath     = "/run/casaos-podman.lock"
 	statePath    = "/var/lib/casaos-podman/state.json"
 	scriptPath   = "/var/lib/casaos-podman/firewall.sh"
 	firewallUnit = "casaos-podman-firewall.service"
@@ -43,7 +44,8 @@ const (
 // Docker closes forwarding, so nothing outside the box would reach them; the last rule keeps the others closed
 // whatever the policy is. It is a file and not a command of the core: an older core, put back, would take the
 // command for a start. The jump goes after the person's own rules, and before the RETURN of older Dockers.
-// What goes to a network of Docker or of the virtual machines is left to their own rules.
+// What goes to a network of Docker or of the virtual machines is left to their own rules: the
+// bridges with a name of their own are read in Docker's rules, each time it starts.
 const firewallScript = `#!/bin/sh
 # Written by ReCasaOS (casaos podman add): the ports of Podman beside Docker.
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -52,13 +54,13 @@ for t in iptables ip6tables; do
 	while $t -w -D DOCKER-USER -j CASAOS-PODMAN 2>/dev/null; do :; done
 	$t -w -F CASAOS-PODMAN 2>/dev/null
 	if [ "$1" = off ]; then
-		$t -w -X CASAOS-PODMAN 2>/dev/null
+		! $t -w -S CASAOS-PODMAN >/dev/null 2>&1 || $t -w -X CASAOS-PODMAN || exit 1
 		continue
 	fi
 	$t -w -N CASAOS-PODMAN 2>/dev/null
-	$t -w -A CASAOS-PODMAN -i podman+ -o docker0 -j RETURN || exit 1
-	$t -w -A CASAOS-PODMAN -i podman+ -o br-+ -j RETURN || exit 1
-	$t -w -A CASAOS-PODMAN -i podman+ -o virbr+ -j RETURN || exit 1
+	for bridge in docker0 br-+ virbr+ $($t -w -S | sed -n 's/^-A [^ ]* -o \([^ ]*\) -j DOCKER$/\1/p' | sort -u); do
+		$t -w -A CASAOS-PODMAN -i podman+ -o "$bridge" -j RETURN || exit 1
+	done
 	$t -w -A CASAOS-PODMAN -i podman+ -j ACCEPT || exit 1
 	$t -w -A CASAOS-PODMAN -o podman+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || exit 1
 	$t -w -A CASAOS-PODMAN -o podman+ -m conntrack --ctstate DNAT -j ACCEPT || exit 1
@@ -139,6 +141,11 @@ func Run(args []string) int {
 	// a root shell opened with su may not have them
 	os.Setenv("PATH", os.Getenv("PATH")+":/usr/sbin:/sbin")
 	j := &job{ctx: context.Background(), out: os.Stdout, run: command}
+	unlock, err := lock(lockPath)
+	if err != nil {
+		return j.finish(fail(FailState, "another casaos podman command is running: %v", err))
+	}
+	defer unlock()
 	return j.finish(map[string]func() error{"add": j.add, "remove": j.remove}[args[0]]())
 }
 
@@ -176,18 +183,24 @@ func Supported(release map[string]string) bool {
 }
 
 // Added says whether add went to its end on this box.
-func Added() bool { return (&job{}).load().Done }
+func Added() bool {
+	s, _ := (&job{}).load()
+	return s.Done
+}
 
 func (j *job) path(p string) string { return filepath.Join(j.root, p) }
 
 func (j *job) say(format string, args ...any) { fmt.Fprintf(j.out, format+"\n", args...) }
 
-func (j *job) load() (s state) {
+func (j *job) load() (s state, err error) {
 	raw, err := os.ReadFile(j.path(statePath))
-	if err == nil {
-		_ = json.Unmarshal(raw, &s)
+	if errors.Is(err, os.ErrNotExist) {
+		return s, nil
 	}
-	return s
+	if err == nil {
+		err = json.Unmarshal(raw, &s)
+	}
+	return s, err
 }
 
 func (j *job) save(s state) error {
@@ -218,6 +231,12 @@ func (j *job) installed(pkg string) bool {
 	return err == nil && out == "installed"
 }
 
+// onBox also counts a package that apt left half installed.
+func (j *job) onBox(pkg string) bool {
+	out, err := j.run(j.ctx, "dpkg-query", "-W", "-f=${db:Status-Status}", pkg)
+	return err == nil && out != "not-installed" && out != "config-files"
+}
+
 func (j *job) add() error {
 	release, err := osRelease(j.path("/etc/os-release"))
 	if err != nil || !Supported(release) {
@@ -239,7 +258,10 @@ func (j *job) add() error {
 		return fail(FailFirewall, "Docker does not keep its iptables chain DOCKER-USER here, which Podman's ports need: %s", out)
 	}
 
-	s := j.load()
+	s, err := j.load()
+	if err != nil {
+		return err
+	}
 	s.Done = false
 	if !j.installed("podman") {
 		s.Installed = true
@@ -254,7 +276,7 @@ func (j *job) add() error {
 			out, err := j.run(j.ctx, "apt-get", args...)
 			j.say("%s", out)
 			if err != nil {
-				if !j.installed("podman") {
+				if !j.onBox("podman") {
 					s.Installed = false // one the person installs later is theirs
 					err = errors.Join(err, j.save(s))
 				}
@@ -319,8 +341,10 @@ func (j *job) installFirewall() error {
 
 func (j *job) removeFirewall() error {
 	_, _ = j.run(j.ctx, "systemctl", "disable", "--now", firewallUnit)
-	if out, err := j.run(j.ctx, "/bin/sh", j.path(scriptPath), "off"); err != nil {
-		j.say("%s", out)
+	if _, err := os.Stat(j.path(scriptPath)); err == nil {
+		if out, err := j.run(j.ctx, "/bin/sh", j.path(scriptPath), "off"); err != nil {
+			return fail(FailFirewall, "the rules of Podman's ports could not be taken away: %s", out)
+		}
 	}
 	for _, path := range []string{scriptPath, unitPath, orderPath} {
 		if err := os.Remove(j.path(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -337,7 +361,10 @@ func (j *job) remove() error {
 		j.say("ReCasaOS did not add Podman to this box: nothing to take away.")
 		return nil
 	}
-	s := j.load()
+	s, err := j.load()
+	if err != nil {
+		return err
+	}
 	if s.Installed && j.installed("podman") {
 		ids, err := j.run(j.ctx, "podman", "ps", "-aq")
 		if err != nil {
@@ -352,7 +379,7 @@ func (j *job) remove() error {
 			j.say("%s", out)
 		}
 	}
-	if s.Installed && j.installed("podman") {
+	if s.Installed && j.onBox("podman") {
 		// what else apt would take away belongs to the person
 		sim, err := j.run(j.ctx, "apt-get", "-s", "remove", "podman")
 		rootless, _ := filepath.Glob(j.path("/home/*/.local/share/containers/storage"))

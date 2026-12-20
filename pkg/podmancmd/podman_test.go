@@ -70,6 +70,11 @@ func (b *box) write(t *testing.T, path, text string) {
 	}
 }
 
+func (b *box) saved() state {
+	s, _ := b.load()
+	return s
+}
+
 func (b *box) has(path string) bool {
 	_, err := os.Stat(b.path(path))
 	return err == nil
@@ -97,7 +102,7 @@ func TestAddThenRemoveLeavesNothing(t *testing.T) {
 			t.Errorf("not called: %s", call)
 		}
 	}
-	if b.called("systemctl restart docker") || !b.load().Done || !b.has(scriptPath) || !b.has(unitPath) || !b.has(orderPath) {
+	if b.called("systemctl restart docker") || !b.saved().Done || !b.has(scriptPath) || !b.has(unitPath) || !b.has(orderPath) {
 		t.Errorf("calls = %v", b.calls)
 	}
 	if err := b.remove(); err != nil {
@@ -124,7 +129,7 @@ func TestAddAgainChangesNothing(t *testing.T) {
 	if b.called("apt-get") {
 		t.Errorf("a second add changed the box: %v", b.calls)
 	}
-	if s := b.load(); !s.Installed || len(s.Units) != 2 {
+	if s := b.saved(); !s.Installed || len(s.Units) != 2 {
 		t.Errorf("a second add forgot what the first did: %+v", s)
 	}
 }
@@ -167,12 +172,29 @@ func TestRemoveUndoesAnAddThatFailed(t *testing.T) {
 	// apt failed, then the person installed Podman
 	b = newBox(t)
 	b.fails["apt-get -y"] = true
-	if code := codeOf(b.add()); code != FailInstall || b.load().Installed {
-		t.Errorf("code = %q, state = %+v", code, b.load())
+	if code := codeOf(b.add()); code != FailInstall || b.saved().Installed {
+		t.Errorf("code = %q, state = %+v", code, b.saved())
 	}
 	b.podman = true
 	if err := b.remove(); err != nil || !b.podman {
 		t.Errorf("err = %v, or the person's Podman is gone", err)
+	}
+}
+
+func TestRemoveKeepsTheRecordWhenItCannotFinish(t *testing.T) {
+	b := newBox(t)
+	if err := b.add(); err != nil {
+		t.Fatal(err)
+	}
+	b.fails["/bin/sh"] = true
+	if code := codeOf(b.remove()); code != FailFirewall || !b.has(statePath) || !b.has(scriptPath) {
+		t.Errorf("code = %q, or a retry has nothing to go by", code)
+	}
+
+	b.write(t, statePath, "{")
+	calls := len(b.calls)
+	if b.add() == nil || b.remove() == nil || b.called("apt-get -y remove") || len(b.calls) == calls {
+		t.Error("a record that cannot be read was taken for an empty one")
 	}
 }
 
