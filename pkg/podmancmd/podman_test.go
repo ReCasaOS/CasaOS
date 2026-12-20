@@ -192,9 +192,13 @@ func TestRemoveKeepsTheRecordWhenItCannotFinish(t *testing.T) {
 	}
 
 	b.write(t, statePath, "{")
+	delete(b.fails, "/bin/sh")
+	if b.add() == nil {
+		t.Error("add took a record it cannot read for an empty one")
+	}
 	calls := len(b.calls)
-	if b.add() == nil || b.remove() == nil || b.called("apt-get -y remove") || len(b.calls) == calls {
-		t.Error("a record that cannot be read was taken for an empty one")
+	if b.remove() == nil || len(b.calls) != calls {
+		t.Errorf("remove took a record it cannot read for an empty one: %v", b.calls[calls:])
 	}
 }
 

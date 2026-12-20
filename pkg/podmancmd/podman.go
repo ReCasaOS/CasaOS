@@ -264,7 +264,7 @@ func (j *job) add() error {
 	}
 	s.Done = false
 	if !j.installed("podman") {
-		s.Installed = true
+		s.Installed = s.Installed || !j.onBox("podman") // half installed before: the person's
 		if err := j.save(s); err != nil {
 			return err
 		}
