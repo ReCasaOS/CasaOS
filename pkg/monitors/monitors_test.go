@@ -216,9 +216,15 @@ func TestAFailedReadSoonAfterTheStartIsShownButMakesNoOutage(t *testing.T) {
 	var code atomic.Int32
 	code.Store(503)
 	put(t, h, Monitor{ID: "ab12cd34", Name: "NAS", URL: server(t, &code).URL})
-	// read at once, not five minutes later: Run is stopped before its first tick
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	// read at once, not five minutes later: Run is stopped as soon as that read is recorded, before its first tick
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	go func() {
+		for only(t, h).Checked == nil {
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel()
+	}()
 	h.Run(ctx)
 	if v := only(t, h); v.Status != Pending || v.Code != 503 || v.Checked == nil {
 		t.Fatalf("%+v", v)
