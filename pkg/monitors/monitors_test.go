@@ -217,10 +217,11 @@ func TestAFailedReadSoonAfterTheStartIsShownButMakesNoOutage(t *testing.T) {
 	code.Store(503)
 	put(t, h, Monitor{ID: "ab12cd34", Name: "NAS", URL: server(t, &code).URL})
 	// read at once, not five minutes later: Run is stopped as soon as that read is recorded, before its first tick
-	ctx, cancel := context.WithCancel(context.Background())
+	// (a Run that waited for its tick ends at the deadline with nothing read)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	go func() {
-		for only(t, h).Checked == nil {
+		for ctx.Err() == nil && only(t, h).Checked == nil {
 			time.Sleep(5 * time.Millisecond)
 		}
 		cancel()
