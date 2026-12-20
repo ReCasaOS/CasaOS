@@ -443,7 +443,7 @@ func registerHostManagement(v1SysGroup *echo.Group) {
 	// of Docker. Owner only, as every route the Gateway's table does not open.
 	v1SysGroup.POST("/nvidia-toolkit/install", v1.StartNvidiaToolkit, headerTokenOnly)
 	v1SysGroup.GET("/nvidia-toolkit/status", v1.GetNvidiaToolkitStatus)
-	// Podman beside Docker (CasaOS#328): the start restarts Docker, so it takes the token as Docker's update does
+	// Podman beside Docker (CasaOS#328): the start installs packages: it takes the token as Docker's update does
 	v1SysGroup.POST("/podman/add", v1.StartPodman, headerTokenOnly)
 	v1SysGroup.GET("/podman/status", v1.GetPodmanStatus)
 

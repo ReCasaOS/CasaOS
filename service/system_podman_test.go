@@ -16,7 +16,6 @@ type podmanBox struct {
 	*systemPackageUpdater
 	log     string
 	active  string // the unit that runs
-	apps    []string
 	startEr error
 	args    []string
 }
@@ -34,7 +33,6 @@ func newPodmanBox(t *testing.T) *podmanBox {
 		return []byte("inactive\n"), nil
 	}
 	b.lookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
-	b.appOperations = func(context.Context) ([]string, error) { return b.apps, nil }
 	b.mkdirAll = func(string, os.FileMode) error { return nil }
 	b.writeFile = func(_ string, data []byte, _ os.FileMode) error { b.log = string(data); return nil }
 	b.readLog = func(string, int64) (string, error) { return b.log, nil }
@@ -72,7 +70,6 @@ func TestStartPodmanRefuses(t *testing.T) {
 				return map[string]string{"ID": "debian", "VERSION_ID": "12"}, nil
 			}
 		},
-		PodmanRefusalApps:        func(b *podmanBox) { b.apps = []string{"immich"} },
 		PodmanRefusalMaintenance: func(b *podmanBox) { b.active = systemDockerUpdateUnit },
 	} {
 		b := newPodmanBox(t)

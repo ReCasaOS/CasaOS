@@ -20,7 +20,6 @@ const (
 
 	PodmanRefusalUnsupported = "unsupported"
 	PodmanRefusalMaintenance = "maintenance" // this job, another update or a package manager runs
-	PodmanRefusalApps        = "apps"        // an app operation is in progress, or AppManagement cannot say
 )
 
 // PodmanStatus is whether Podman can be added here, whether it was, and how the last run went.
@@ -60,14 +59,6 @@ func (u *systemPackageUpdater) StartPodman(ctx context.Context) (PodmanStatus, s
 	if !u.podmanSupported() {
 		return u.podmanRefused(PodmanRefusalUnsupported)
 	}
-	// Docker is restarted: not in the middle of an app's install. Asked without the lock, AppManagement is slow.
-	ask, cancel := context.WithTimeout(ctx, systemDockerStartTimeout)
-	apps, err := appOperationNames(ask, u.appOperations)
-	cancel()
-	if err != nil || len(apps) > 0 {
-		return u.podmanRefused(PodmanRefusalApps)
-	}
-
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if _, busy := u.maintenanceBusy(ctx, ""); busy {

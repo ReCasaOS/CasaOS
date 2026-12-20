@@ -315,7 +315,7 @@ func GetNvidiaToolkitStatus(ctx echo.Context) error {
 	})
 }
 
-// @Summary add Podman beside Docker: Docker restarts once, so the apps stop for a moment
+// @Summary add Podman beside Docker
 // @Produce application/json
 // @Tags sys
 // @Security ApiKeyAuth
