@@ -38,7 +38,7 @@ const (
 	maxName     = 60
 	maxURL      = 2048
 	every       = time.Minute
-	// the first reads wait for the apps of the box, which start with it: a reboot is not an outage
+	// the apps of the box start with it: a failed read this soon after the start is no outage, nor its beginning
 	startGrace = 5 * time.Minute
 	// downAfter failed reads in a row make an address down: one slow answer is not an outage
 	downAfter = 3
@@ -126,6 +126,8 @@ type Hub struct {
 
 	mu     sync.Mutex
 	states map[string]*state
+	// failed reads before it are shown but not counted (startGrace after Run)
+	graceUntil time.Time
 }
 
 // Default is the box's own.
@@ -300,13 +302,12 @@ func (h *Hub) Delete(id string) error {
 	return nil
 }
 
-// Run reads every address each minute, the first time five minutes after the start.
+// Run reads every address at once, then each minute. For five minutes a failed read is shown but makes no outage.
 func (h *Hub) Run(ctx context.Context) {
-	select {
-	case <-time.After(startGrace - every):
-	case <-ctx.Done():
-		return
-	}
+	h.mu.Lock()
+	h.graceUntil = h.Now().Add(startGrace)
+	h.mu.Unlock()
+	h.pass(ctx)
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
@@ -394,6 +395,8 @@ func (h *Hub) record(m Monitor, code int, millis int64, reason string) {
 		if was != Up {
 			s.status, s.since = Up, now
 		}
+	} else if now.Before(h.graceUntil) {
+		// the address may be an app of the box still starting
 	} else {
 		if s.failures == 0 {
 			s.failing = now
