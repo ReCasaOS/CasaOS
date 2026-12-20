@@ -211,6 +211,41 @@ func TestAnAddressThatNeverAnsweredGoesDownToo(t *testing.T) {
 	}
 }
 
+func TestAFailedReadSoonAfterTheStartIsShownButMakesNoOutage(t *testing.T) {
+	h, now, told := newHub(t)
+	var code atomic.Int32
+	code.Store(503)
+	put(t, h, Monitor{ID: "ab12cd34", Name: "NAS", URL: server(t, &code).URL})
+	// read at once, not five minutes later: Run is stopped before its first tick
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	h.Run(ctx)
+	if v := only(t, h); v.Status != Pending || v.Code != 503 || v.Checked == nil {
+		t.Fatalf("%+v", v)
+	}
+	for range downAfter {
+		h.pass(context.Background())
+	}
+	if v := only(t, h); v.Status != Pending || len(*told) != 0 {
+		t.Fatalf("%+v %v", v, *told)
+	}
+	// an address that answers says so at once
+	code.Store(200)
+	h.pass(context.Background())
+	if v := only(t, h); v.Status != Up {
+		t.Fatalf("%+v", v)
+	}
+	// after the grace, failures count again
+	code.Store(503)
+	*now = now.Add(startGrace)
+	for range downAfter {
+		h.pass(context.Background())
+	}
+	if v := only(t, h); v.Status != Down || len(*told) != 1 {
+		t.Fatalf("%+v %v", v, *told)
+	}
+}
+
 func TestNothingIsReadWhilePaused(t *testing.T) {
 	h, _, _ := newHub(t)
 	var code atomic.Int32
