@@ -28,6 +28,8 @@ type fake struct {
 	answers map[string]func() (string, error)
 	addrs   map[string][]netip.Prefix
 	taken   bool
+	// failPrefix fails every command that starts with it
+	failPrefix string
 }
 
 func newFake(t *testing.T) *fake {
@@ -46,7 +48,11 @@ func (f *fake) run(_ context.Context, name string, args ...string) (string, erro
 	f.mu.Lock()
 	f.calls = append(f.calls, line)
 	h, ok := f.answers[line]
+	fail := f.failPrefix != "" && strings.HasPrefix(line, f.failPrefix)
 	f.mu.Unlock()
+	if fail {
+		return "", errors.New(name + ": exit status 1")
+	}
 	if ok {
 		return h()
 	}
@@ -174,8 +180,9 @@ func nmBox(t *testing.T) *fake {
 	f.write(nmRunDir+"/Wired connection 1.nmconnection", "[connection]\nid=Wired connection 1\nuuid=d6e7\n")
 	f.answer("systemctl is-active NetworkManager", "active\n")
 	f.answer("nmcli -t -f UUID,DEVICE connection show --active", "d6e7:ens3\n70811b48:br-17519b879fc2\nea20:docker0\n")
-	f.answer("nmcli -t -f connection.uuid,connection.filename,connection.interface-name,ipv4.method,ipv4.addresses,ipv4.gateway,ipv4.dns,ipv4.routes connection show d6e7",
-		"connection.uuid:d6e7\nconnection.filename:"+nmRunDir+"/Wired connection 1.nmconnection\nconnection.interface-name:ens3\nipv4.method:auto\nipv4.addresses:\nipv4.gateway:--\nipv4.dns:\nipv4.routes:\n")
+	f.answer("nmcli -t -f connection.uuid,connection.interface-name,ipv4.method,ipv4.addresses,ipv4.gateway,ipv4.dns,ipv4.routes connection show d6e7",
+		"connection.uuid:d6e7\nconnection.interface-name:ens3\nipv4.method:auto\nipv4.addresses:\nipv4.gateway:--\nipv4.dns:\nipv4.routes:\n")
+	f.answer("nmcli -t -f UUID,FILENAME connection show", "70811b48:/run/NetworkManager/system-connections/br-17519b879fc2.nmconnection\nd6e7:"+nmRunDir+"/Wired connection 1.nmconnection\n")
 	f.answer("nmcli -t -f IP4.DNS device show ens3", "IP4.DNS[1]:10.0.2.3\n")
 	f.answer("nmcli -t -f RUNNING general", "running\n")
 	// the first modify writes the profile to /etc, as NetworkManager does
@@ -376,8 +383,8 @@ func TestDetectRefusals(t *testing.T) {
 	t.Run("NetworkManager profile not bound to the card", func(t *testing.T) {
 		f := nmBox(t)
 		f.card("ens4", "52:54:00:12:34:57")
-		f.answer("nmcli -t -f connection.uuid,connection.filename,connection.interface-name,ipv4.method,ipv4.addresses,ipv4.gateway,ipv4.dns,ipv4.routes connection show d6e7",
-			"connection.filename:"+nmRunDir+"/Wired connection 1.nmconnection\nconnection.interface-name:\nipv4.method:auto\n")
+		f.answer("nmcli -t -f connection.uuid,connection.interface-name,ipv4.method,ipv4.addresses,ipv4.gateway,ipv4.dns,ipv4.routes connection show d6e7",
+			"connection.interface-name:\nipv4.method:auto\n")
 		m, _ := f.manager()
 		if it := card(t, m, "ens3"); it.Editable || it.Reason != ReasonProfileNotBound {
 			t.Errorf("%+v", it)
@@ -385,8 +392,9 @@ func TestDetectRefusals(t *testing.T) {
 	})
 	t.Run("NetworkManager profile from another netplan file", func(t *testing.T) {
 		f := nmBox(t)
-		f.answer("nmcli -t -f connection.uuid,connection.filename,connection.interface-name,ipv4.method,ipv4.addresses,ipv4.gateway,ipv4.dns,ipv4.routes connection show d6e7",
-			"connection.filename:"+nmRunDir+"/netplan-ens3.nmconnection\nconnection.interface-name:ens3\nipv4.method:auto\n")
+		f.answer("nmcli -t -f connection.uuid,connection.interface-name,ipv4.method,ipv4.addresses,ipv4.gateway,ipv4.dns,ipv4.routes connection show d6e7",
+			"connection.interface-name:ens3\nipv4.method:auto\n")
+		f.answer("nmcli -t -f UUID,FILENAME connection show", "d6e7:"+nmRunDir+"/netplan-ens3.nmconnection\n")
 		m, _ := f.manager()
 		if it := card(t, m, "ens3"); it.Editable || it.Reason != ReasonNetplanNMProfile {
 			t.Errorf("%+v", it)
@@ -422,7 +430,7 @@ func TestNetplanTrialRevertsAtTheDeadline(t *testing.T) {
 		t.Errorf("mode: %v %v", info, err)
 	}
 	cmds := strings.Join(f.commands(), "\n")
-	for _, want := range []string{"systemd-run --unit=casaos-network-revert-" + started.ID + " --on-active=210s --timer-property=AccuracySec=1s /usr/bin/casaos network revert " + started.ID, "netplan generate", "netplan apply"} {
+	for _, want := range []string{"systemd-run --unit=casaos-network-revert-" + started.ID + " --on-active=120s --timer-property=AccuracySec=1s /usr/bin/casaos network revert-at " + started.ID, "netplan generate", "netplan apply"} {
 		if !strings.Contains(cmds, want) {
 			t.Errorf("missing %q in\n%s", want, cmds)
 		}
@@ -826,5 +834,146 @@ func TestAsyncApplyAnswersFirst(t *testing.T) {
 	}
 	if m.Open() || m.LastTrial() == nil || m.LastTrial().Reason != EndTimeout {
 		t.Errorf("reverted at the deadline: %+v", m.LastTrial())
+	}
+}
+
+// asyncHeld starts a dashboard trial whose apply waits for release; done waits for the trial to end.
+func asyncHeld(t *testing.T, f *fake, m *Manager) (*Started, func()) {
+	t.Helper()
+	release := make(chan struct{})
+	f.answers["netplan generate"] = func() (string, error) { <-release; return "", nil }
+	started, err := m.Apply(context.Background(), "ens3", []byte(staticBody), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return started, func() {
+		close(release)
+		for deadline := time.Now().Add(5 * time.Second); m.Open(); {
+			if time.Now().After(deadline) {
+				t.Fatal("the trial ended")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
+func TestTheAsyncApplysTimerIsABackupBehindTheWatch(t *testing.T) {
+	f := netplanBox(t)
+	m, _ := f.manager()
+	started, done := asyncHeld(t, f, m)
+	defer done()
+	want := "systemd-run --unit=casaos-network-revert-" + started.ID + " --on-active=210s --timer-property=AccuracySec=1s /usr/bin/casaos network revert-at " + started.ID
+	if !strings.Contains(strings.Join(f.commands(), "\n"), want) {
+		t.Errorf("missing %q", want)
+	}
+}
+
+func TestKeepIsRefusedUntilTheSettingIsApplied(t *testing.T) {
+	f := netplanBox(t)
+	m, _ := f.manager()
+	started, done := asyncHeld(t, f, m)
+	defer done()
+	if _, err := m.Keep(context.Background(), started.ID, started.Code); refusal(t, err).Code != "applying" {
+		t.Fatalf("keep before the apply: %v", err)
+	}
+	if !m.Open() {
+		t.Error("the trial is still open")
+	}
+}
+
+func TestATimerThatCannotStartAppliesNothing(t *testing.T) {
+	f := netplanBox(t)
+	m, _ := f.manager()
+	f.failPrefix = "systemd-run"
+	if _, err := m.Apply(context.Background(), "ens3", []byte(staticBody), false); refusal(t, err).Code != "apply_failed" {
+		t.Fatalf("%v", err)
+	}
+	if _, ok := f.readFile("/etc/netplan/90-recasaos-ens3.yaml"); ok {
+		t.Error("our file is gone again")
+	}
+	if m.Open() {
+		t.Error("nothing is left open")
+	}
+}
+
+func TestARevertThatCannotPutAFileBackKeepsTheJournal(t *testing.T) {
+	f := netplanBox(t)
+	m, _ := f.manager()
+	started, err := m.Apply(context.Background(), "ens3", []byte(staticBody), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := m.readJournal(pendingFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j.Copies = append(j.Copies, copied{Path: "/etc/netplan/gone.yaml", Mode: 0o600, Backup: "no-such-backup"})
+	if err := m.writeJournal(pendingFile, j); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Revert(context.Background(), started.ID, EndAsked, nil); err == nil {
+		t.Fatal("the revert says it could not put a file back")
+	}
+	if _, err := os.Stat(m.file(revertingFile)); err != nil {
+		t.Error("the journal stays for the next try")
+	}
+	if _, err := os.Stat(m.file(started.ID)); err != nil {
+		t.Error("the copies stay for the next try")
+	}
+}
+
+func TestTheDefaultCardIsTheLowestMetric(t *testing.T) {
+	f := netplanBox(t)
+	f.card("ens4", "52:54:00:12:34:57")
+	f.addrs["ens4"] = []netip.Prefix{netip.MustParsePrefix("192.168.1.5/24")}
+	f.write("/proc/net/route", "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"+
+		"ens3\t00000000\t0202000A\t0003\t0\t0\t600\t00000000\t0\t0\t0\n"+
+		"ens4\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n")
+	m, _ := f.manager()
+	if card(t, m, "ens3").Default || !card(t, m, "ens4").Default {
+		t.Error("ens4, metric 100, is the default")
+	}
+}
+
+func TestNetplanDHCPWithAFixedAddressIsNotEditable(t *testing.T) {
+	f := netplanBox(t)
+	f.write("/etc/netplan/50-cloud-init.yaml", "network:\n  version: 2\n  ethernets:\n    ens3:\n      match:\n        macaddress: \"52:54:00:12:34:56\"\n      dhcp4: true\n      addresses: [10.0.2.40/24]\n      set-name: \"ens3\"\n")
+	f.answer("netplan get ethernets.ens3", "match:\n  macaddress: \"52:54:00:12:34:56\"\ndhcp4: true\naddresses:\n- 10.0.2.40/24\nset-name: \"ens3\"\n")
+	m, _ := f.manager()
+	if it := card(t, m, "ens3"); it.Editable || it.Reason != ReasonMultipleAddresses {
+		t.Errorf("%+v", it)
+	}
+}
+
+func TestNMProfileFileWithEscapes(t *testing.T) {
+	if got := unescapeTerse(`/etc/NetworkManager/system-connections/a\:b\\c.nmconnection`); got != `/etc/NetworkManager/system-connections/a:b\c.nmconnection` {
+		t.Errorf("%q", got)
+	}
+}
+
+func TestRequestsEndAtTheirObject(t *testing.T) {
+	for _, body := range []string{`{"method":"dhcp"}]`, `{"method":"dhcp"}}`, `{"method":"dhcp"} {}`} {
+		if _, _, err := ParseRequest([]byte(body)); err == nil {
+			t.Errorf("%s was taken", body)
+		}
+	}
+	if _, _, err := ParseRequest([]byte("{\"method\":\"dhcp\"}\n  ")); err != nil {
+		t.Errorf("white space after the object: %v", err)
+	}
+}
+
+func TestRevertWithAnIDGoesBackNow(t *testing.T) {
+	f := netplanBox(t)
+	m, _ := f.manager()
+	started, err := m.Apply(context.Background(), "ens3", []byte(staticBody), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut strings.Builder
+	if code := m.run(context.Background(), []string{"revert", started.ID}, &out, &errOut); code != 0 {
+		t.Fatalf("%d %s", code, errOut.String())
+	}
+	if m.Open() || m.LastTrial().Reason != EndAsked {
+		t.Errorf("reverted at once, as asked: %+v", m.LastTrial())
 	}
 }

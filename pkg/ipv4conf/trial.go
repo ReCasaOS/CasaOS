@@ -48,6 +48,8 @@ type journal struct {
 	Started   time.Time `json:"started"`
 	Deadline  time.Time `json:"deadline"`
 	CodeHash  string    `json:"code_hash"`
+	// Applied is set once the manager applied the new setting: keep is refused before
+	Applied bool `json:"applied,omitempty"`
 }
 
 // copied is a file the change touches, copied byte for byte before.
@@ -150,7 +152,7 @@ func (m *Manager) LastTrial() *Last {
 // written and the journal is on disk, and applies a second later in the background, so that the
 // answer reaches the browser before the address changes. Without (the command line), it applies first.
 func (m *Manager) Apply(ctx context.Context, iface string, body []byte, async bool) (*Started, error) {
-	started, err := m.begin(ctx, iface, body)
+	started, err := m.begin(ctx, iface, body, async)
 	if err != nil {
 		return nil, err
 	}
@@ -174,7 +176,7 @@ func (m *Manager) Apply(ctx context.Context, iface string, body []byte, async bo
 
 // begin checks the request, writes the journal and the new files, and starts the backup timer: all
 // that comes before the manager applies, under the lock.
-func (m *Manager) begin(ctx context.Context, iface string, body []byte) (*Started, error) {
+func (m *Manager) begin(ctx context.Context, iface string, body []byte, async bool) (*Started, error) {
 	setting, st, err := ParseRequest(body)
 	if err != nil {
 		return nil, err
@@ -237,7 +239,13 @@ func (m *Manager) begin(ctx context.Context, iface string, body []byte) (*Starte
 	if err := m.write(ctx, card, j, st); err != nil {
 		var refusal *Refusal
 		if errors.As(err, &refusal) && refusal.Code == "merge_mismatch" {
-			m.restoreFiles(j)
+			if _, rerr := m.restoreFiles(j); rerr != nil {
+				// the journal stays: the next start puts the files back
+				_ = os.Rename(m.file(pendingFile), m.file(revertingFile))
+				r := conflict("apply_failed")
+				r.Detail = rerr.Error()
+				return nil, r
+			}
 			m.dropJournal(j, pendingFile)
 			return nil, refusal
 		}
@@ -246,7 +254,12 @@ func (m *Manager) begin(ctx context.Context, iface string, body []byte) (*Starte
 		r.Detail = err.Error()
 		return nil, r
 	}
-	m.startTimer(ctx, j)
+	if err := m.startTimer(ctx, j, async); err != nil {
+		m.revertLocked(context.Background(), j, pendingFile, EndApplyFailed, err)
+		r := conflict("apply_failed")
+		r.Detail = err.Error()
+		return nil, r
+	}
 	return &Started{ID: j.ID, Code: code, Deadline: j.Deadline, Seconds: TrialSeconds, Iface: iface, Old: j.Old, New: j.New, AddressChecked: checked}, nil
 }
 
@@ -432,9 +445,15 @@ func (m *Manager) applyNow(ctx context.Context, id string) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	unlock, err := m.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if j, rerr := m.readJournal(pendingFile); rerr == nil && j.ID == id {
 		j.Deadline = m.clock().Add(TrialSeconds * time.Second)
-		_ = m.writeJournal(pendingFile, j)
+		j.Applied = true
+		return m.writeJournal(pendingFile, j)
 	}
 	return nil
 }
@@ -486,6 +505,9 @@ func (m *Manager) Keep(ctx context.Context, id, code string) (*Status, error) {
 			return nil, r
 		}
 		return nil, errNoTrial
+	}
+	if !j.Applied {
+		return nil, conflict("applying")
 	}
 	if err := os.Rename(m.file(pendingFile), m.file(keptFile)); err != nil {
 		return nil, err
@@ -556,8 +578,9 @@ func (m *Manager) revertLocked(ctx context.Context, j *journal, from, reason str
 	return nil
 }
 
-// restoreFiles puts the copies back byte for byte and removes what the change made.
-func (m *Manager) restoreFiles(j *journal) []string {
+// restoreFiles puts the copies back byte for byte and removes what the change made; it goes on past a
+// failure and returns them all, so that the journal stays for the next try.
+func (m *Manager) restoreFiles(j *journal) ([]string, error) {
 	var created []string
 	created = append(created, j.Created...)
 	if j.Manager == ManagerNetworkManager {
@@ -571,18 +594,25 @@ func (m *Manager) restoreFiles(j *journal) []string {
 			}
 		}
 	}
+	var errs []error
 	for _, c := range j.Copies {
-		if b, err := os.ReadFile(filepath.Join(m.file(j.ID), c.Backup)); err == nil {
-			_ = writeAtomic(m.sys.path(c.Path), b, c.Mode)
+		b, err := os.ReadFile(filepath.Join(m.file(j.ID), c.Backup))
+		if err == nil {
+			err = writeAtomic(m.sys.path(c.Path), b, c.Mode)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("putting back %s: %w", c.Path, err))
 		}
 	}
 	var removed []string
 	for _, p := range created {
 		if err := os.Remove(m.sys.path(p)); err == nil || errors.Is(err, os.ErrNotExist) {
 			removed = append(removed, p)
+		} else {
+			errs = append(errs, fmt.Errorf("removing %s: %w", p, err))
 		}
 	}
-	return removed
+	return removed, errors.Join(errs...)
 }
 
 // madeForProfile says whether a file that appeared during the trial is the profile's: NetworkManager's
@@ -600,7 +630,10 @@ func (m *Manager) madeForProfile(p, uuid string) bool {
 
 // restore is the revert proper, by manager.
 func (m *Manager) restore(ctx context.Context, j *journal) error {
-	removed := m.restoreFiles(j)
+	removed, err := m.restoreFiles(j)
+	if err != nil {
+		return err
+	}
 	switch j.Manager {
 	case ManagerNetplan:
 		if _, err := m.sys.run(ctx, "netplan", "generate"); err != nil {
@@ -747,14 +780,20 @@ func (m *Manager) writeJournal(name string, j *journal) error {
 // timerUnit is the name of the backup timer of a trial.
 func timerUnit(id string) string { return "casaos-network-revert-" + id }
 
-// startTimer has systemd start "<Self> network revert <id>" a while after the deadline, in a process of
-// its own, should the core be stuck by then.
-func (m *Manager) startTimer(ctx context.Context, j *journal) {
+// startTimer has systemd start "<Self> network revert-at <id>" in a process of its own, which waits for the
+// deadline and goes back. Behind the core's own watch it starts 90 seconds after the deadline, should the
+// core be stuck by then; when nothing else watches (the shell's apply), at the deadline.
+func (m *Manager) startTimer(ctx context.Context, j *journal, backup bool) error {
 	if m.Self == "" {
-		return
+		return nil
 	}
-	_, _ = m.sys.run(ctx, "systemd-run", "--unit="+timerUnit(j.ID), "--on-active="+strconv.Itoa(TrialSeconds+90)+"s",
-		"--timer-property=AccuracySec=1s", m.Self, "network", "revert", j.ID)
+	after := TrialSeconds
+	if backup {
+		after += 90
+	}
+	_, err := m.sys.run(ctx, "systemd-run", "--unit="+timerUnit(j.ID), "--on-active="+strconv.Itoa(after)+"s",
+		"--timer-property=AccuracySec=1s", m.Self, "network", "revert-at", j.ID)
+	return err
 }
 
 func (m *Manager) stopTimer(ctx context.Context, id string) {

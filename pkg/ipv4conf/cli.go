@@ -23,7 +23,8 @@ const usage = `usage:
   casaos network list                 the wired cards, their manager and the trial that is open
   casaos network apply <card> <json>  start a trial: {"method":"static","address":...} or {"method":"dhcp"}
   casaos network keep <id> <code>     keep the new setting
-  casaos network revert [<id>]        go back to the old setting now (the backup timer runs this)
+  casaos network revert [<id>]        go back to the old setting now
+  casaos network revert-at <id>       wait for the trial's deadline, then go back unless it was kept (the timer runs this)
   casaos network recover              go back if a trial was left open (the core does this at its start)`
 
 // Run runs the command and returns its exit status.
@@ -49,6 +50,9 @@ func (m *Manager) run(ctx context.Context, args []string, stdout, stderr io.Writ
 	case args[0] == "keep" && len(args) == 3:
 		out, err = m.Keep(ctx, args[1], args[2])
 	case args[0] == "revert" && len(args) == 2:
+		err = m.Revert(ctx, args[1], EndAsked, nil)
+		out = m.LastTrial()
+	case args[0] == "revert-at" && len(args) == 2:
 		err = m.ReverterRun(ctx, args[1])
 		out = m.LastTrial()
 	case args[0] == "revert" && len(args) == 1:

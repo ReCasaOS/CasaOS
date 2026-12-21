@@ -163,12 +163,7 @@ func main() {
 
 	// A trial of a card's IPv4 address that is still open when the core starts was never kept: the core or the machine
 	// restarted during it. The old setting comes back now, before anything waits on the network (CasaOS#387).
-	ipv4conf.Default.Busy = func() (string, bool) {
-		if service.MyService.System().MaintenanceBusy() {
-			return "another job is changing this box", true
-		}
-		return "", false
-	}
+	ipv4conf.Default.Busy = func() (string, bool) { return service.MyService.System().MaintenanceReason() }
 	go ipv4conf.Default.RecoverAtStart(context.Background())
 
 	// The plan of the upgrade of the operating system makes a directory in /var/tmp and removes it when it ends. The one that a

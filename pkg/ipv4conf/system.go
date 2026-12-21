@@ -103,12 +103,14 @@ func arpProbe(root string) func(ctx context.Context, iface string, addr netip.Ad
 		if !inNetwork {
 			return false, false
 		}
-		d := net.Dialer{}
+		// the datagram leaves by this card, or the answer would say nothing of its network
+		d := net.Dialer{Control: bindToDevice(iface)}
 		conn, err := d.DialContext(ctx, "udp4", netip.AddrPortFrom(addr, 9).String())
-		if err == nil {
-			_, _ = conn.Write([]byte{0})
-			_ = conn.Close()
+		if err != nil {
+			return false, false
 		}
+		_, _ = conn.Write([]byte{0})
+		_ = conn.Close()
 		select {
 		case <-ctx.Done():
 			return false, false

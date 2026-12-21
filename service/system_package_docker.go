@@ -157,6 +157,10 @@ func (s *systemService) MaintenanceBusy() bool {
 	return busy
 }
 
+func (s *systemService) MaintenanceReason() (string, bool) {
+	return s.systemPackageUpdater().maintenanceBusy(context.Background(), "")
+}
+
 // engineInstalled says whether this box has a Docker engine at all: docker-ce, the
 // distribution's docker.io, or the snap.
 func (u *systemPackageUpdater) engineInstalled(ctx context.Context) bool {

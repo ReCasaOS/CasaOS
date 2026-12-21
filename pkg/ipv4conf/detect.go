@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	yaml "go.yaml.in/yaml/v3"
@@ -81,9 +82,15 @@ func hasAnyPrefix(name string, prefixes []string) bool {
 	return false
 }
 
-// defaultRoute reads /proc/net/route: the card the default route leaves by, and its gateway.
-func (s *system) defaultRoute() map[string]netip.Addr {
-	out := map[string]netip.Addr{}
+// defaultRoute reads /proc/net/route: the cards a default route leaves by, with its gateway and metric
+// (the lowest metric of each card).
+type defaultVia struct {
+	gateway netip.Addr
+	metric  int
+}
+
+func (s *system) defaultRoute() map[string]defaultVia {
+	out := map[string]defaultVia{}
 	f, err := os.Open(s.path("/proc/net/route"))
 	if err != nil {
 		return out
@@ -99,8 +106,12 @@ func (s *system) defaultRoute() map[string]netip.Addr {
 		if err != nil || len(b) != 4 {
 			continue
 		}
-		if _, seen := out[fields[0]]; !seen {
-			out[fields[0]] = netip.AddrFrom4([4]byte{b[3], b[2], b[1], b[0]})
+		metric, err := strconv.Atoi(fields[6])
+		if err != nil {
+			continue
+		}
+		if seen, ok := out[fields[0]]; !ok || metric < seen.metric {
+			out[fields[0]] = defaultVia{gateway: netip.AddrFrom4([4]byte{b[3], b[2], b[1], b[0]}), metric: metric}
 		}
 	}
 	return out
@@ -125,11 +136,11 @@ func (s *system) otherNetworks() map[string][]netip.Prefix {
 func (s *system) list(ctx context.Context) []Iface {
 	cards := s.wiredCards()
 	routes := s.defaultRoute()
+	// the kernel takes the default route of the lowest metric
 	defaultCard := ""
 	for _, c := range cards {
-		if _, ok := routes[c]; ok {
+		if r, ok := routes[c]; ok && (defaultCard == "" || r.metric < routes[defaultCard].metric) {
 			defaultCard = c
-			break
 		}
 	}
 	nmActive := s.active(ctx, "NetworkManager")
@@ -150,7 +161,8 @@ func (s *system) list(ctx context.Context) []Iface {
 		if p := s.addrs(name); len(p) > 0 {
 			it.Address, it.Prefix = p[0].Addr().String(), p[0].Bits()
 		}
-		if gw, ok := routes[name]; ok {
+		if r, ok := routes[name]; ok {
+			gw := r.gateway
 			it.Gateway = gw.String()
 		}
 		s.manage(ctx, &it, len(cards), nmDevices, networkdActive)
@@ -236,7 +248,7 @@ func (s *system) ifupdownStanza(name string) bool {
 }
 
 func (s *system) nmProfile(ctx context.Context, uuid string) (*nmProfile, error) {
-	out, err := s.run(ctx, "nmcli", "-t", "-f", "connection.uuid,connection.filename,connection.interface-name,ipv4.method,ipv4.addresses,ipv4.gateway,ipv4.dns,ipv4.routes", "connection", "show", uuid)
+	out, err := s.run(ctx, "nmcli", "-t", "-f", "connection.uuid,connection.interface-name,ipv4.method,ipv4.addresses,ipv4.gateway,ipv4.dns,ipv4.routes", "connection", "show", uuid)
 	if err != nil {
 		return nil, err
 	}
@@ -247,8 +259,6 @@ func (s *system) nmProfile(ctx context.Context, uuid string) (*nmProfile, error)
 			continue
 		}
 		switch key {
-		case "connection.filename":
-			p.File = value
 		case "connection.interface-name":
 			p.IfaceName = value
 		case "ipv4.method":
@@ -267,7 +277,29 @@ func (s *system) nmProfile(ctx context.Context, uuid string) (*nmProfile, error)
 			}
 		}
 	}
+	// the file of a profile is a column of the list of profiles, not a setting of one
+	list, err := s.run(ctx, "nmcli", "-t", "-f", "UUID,FILENAME", "connection", "show")
+	if err != nil {
+		return nil, err
+	}
+	for _, line := range strings.Split(list, "\n") {
+		if id, file, ok := strings.Cut(line, ":"); ok && id == uuid {
+			p.File = unescapeTerse(file)
+		}
+	}
 	return p, nil
+}
+
+// unescapeTerse undoes the escapes of nmcli's terse output: "\:" and "\\".
+func unescapeTerse(v string) string {
+	var b strings.Builder
+	for i := 0; i < len(v); i++ {
+		if v[i] == '\\' && i+1 < len(v) {
+			i++
+		}
+		b.WriteByte(v[i])
+	}
+	return b.String()
 }
 
 func splitList(value string) []string {
@@ -507,6 +539,11 @@ func (s *system) manageNetplan(ctx context.Context, it *Iface, id string) {
 	ours, oursErr := s.readOurs(it.Name, id)
 	it.ours = oursErr == nil && it.Method == MethodStatic && equalStrings(addresses, ours.v4Addresses())
 	it.CanDHCP = it.Method == MethodDHCP || it.ours
+	if it.Method == MethodDHCP && len(addresses) > 0 {
+		// DHCP and a fixed address together: more than the form shows
+		it.Reason = ReasonMultipleAddresses
+		return
+	}
 	if reason := representable(it.Method == MethodStatic, addresses, gateway, extra); reason != "" {
 		it.Reason = reason
 		return

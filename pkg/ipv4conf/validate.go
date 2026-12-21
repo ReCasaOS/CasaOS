@@ -3,6 +3,7 @@ package ipv4conf
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/netip"
 	"regexp"
 	"sort"
@@ -31,7 +32,7 @@ func ParseRequest(body []byte) (Setting, *static, error) {
 	var req request
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil || dec.More() {
+	if err := dec.Decode(&req); err != nil || !AtEOF(dec) {
 		return Setting{}, nil, badRequest("body")
 	}
 	switch req.Method {
@@ -163,4 +164,10 @@ func overlap(network netip.Prefix, others map[string][]netip.Prefix) string {
 		}
 	}
 	return ""
+}
+
+// AtEOF says whether the decoder has nothing left but white space after the value it decoded.
+func AtEOF(dec *json.Decoder) bool {
+	var rest json.RawMessage
+	return dec.Decode(&rest) == io.EOF
 }

@@ -110,9 +110,10 @@ type trialRequest struct {
 	Code string `json:"code"`
 }
 
-// trialLimit counts the refused requests of the two public trial routes: past ten a second, a refusal is answered 429.
-// A request with the trial's id and code is never counted nor refused for it, so a flood of wrong ones cannot keep
-// the confirm page from keeping the new address. The code is 32 random bytes: the limit is about load, not guessing.
+// trialLimit counts the requests of the two public trial routes that name no trial (a wrong id or code, or a body
+// that is not one): past ten a second, those are answered 429. A request with the trial's id and code is never
+// counted nor answered 429, whatever its answer, so a flood of wrong ones cannot keep the confirm page from keeping
+// the new address. The code is 32 random bytes: the limit is about load, not guessing.
 var trialLimit = struct {
 	sync.Mutex
 	window time.Time
@@ -139,7 +140,8 @@ func trialAnswer(ctx echo.Context, do func(trialRequest) (*ipv4conf.Status, erro
 			return networkResult(ctx, http.StatusOK, status)
 		}
 	}
-	if !trialRefusalAllowed() {
+	var refusal *ipv4conf.Refusal
+	if errors.As(err, &refusal) && (refusal.Code == "no_trial" || refusal.Code == "bad_request") && !trialRefusalAllowed() {
 		return networkRefusal(ctx, &ipv4conf.Refusal{Status: http.StatusTooManyRequests, Code: "too_many"})
 	}
 	return networkRefusal(ctx, err)
@@ -149,7 +151,7 @@ func readTrialRequest(ctx echo.Context) (trialRequest, error) {
 	var req trialRequest
 	dec := json.NewDecoder(io.LimitReader(ctx.Request().Body, 1024))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil || dec.More() {
+	if err := dec.Decode(&req); err != nil || !ipv4conf.AtEOF(dec) {
 		return req, &ipv4conf.Refusal{Status: http.StatusBadRequest, Code: "bad_request", Field: "body"}
 	}
 	return req, nil
