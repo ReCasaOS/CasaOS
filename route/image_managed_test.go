@@ -19,6 +19,12 @@ var hostManagementRoutes = [][2]string{
 	{http.MethodPost, "/v1/sys/stop"},
 	{http.MethodGet, "/v1/sys/autoupdate"},
 	{http.MethodPut, "/v1/sys/autoupdate"},
+	{http.MethodGet, "/v1/sys/network/ipv4"},
+	{http.MethodPost, "/v1/sys/network/ipv4/:iface/apply"},
+	{http.MethodPost, "/v1/sys/network/ipv4/revert"},
+	{http.MethodGet, "/v1/sys/network/ipv4/last"},
+	{http.MethodPost, "/v1/sys/network/ipv4/trial/status"},
+	{http.MethodPost, "/v1/sys/network/ipv4/trial/keep"},
 }
 
 func registeredRoutes(t *testing.T) map[string]bool {

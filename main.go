@@ -39,6 +39,7 @@ import (
 	"github.com/ReCasaOS/CasaOS/pkg/fleet"
 	"github.com/ReCasaOS/CasaOS/pkg/gpustats"
 	"github.com/ReCasaOS/CasaOS/pkg/hoststats"
+	"github.com/ReCasaOS/CasaOS/pkg/ipv4conf"
 	"github.com/ReCasaOS/CasaOS/pkg/modulecmd"
 	"github.com/ReCasaOS/CasaOS/pkg/monitors"
 	"github.com/ReCasaOS/CasaOS/pkg/podmancmd"
@@ -86,6 +87,10 @@ func init() {
 	// and so is "casaos podman ...", which adds Podman beside Docker or takes it away
 	if rest, ok := podmancmd.Dispatch(os.Args); ok {
 		os.Exit(podmancmd.Run(rest))
+	}
+	// and "casaos network ...", the trial of a card's IPv4 address: the backup timer of a trial runs "casaos network revert <id>"
+	if rest, ok := ipv4conf.Dispatch(os.Args); ok {
+		os.Exit(ipv4conf.Run(rest))
 	}
 	flag.Parse()
 	if *versionFlag {
@@ -155,6 +160,16 @@ func main() {
 	if *versionFlag {
 		return
 	}
+
+	// A trial of a card's IPv4 address that is still open when the core starts was never kept: the core or the machine
+	// restarted during it. The old setting comes back now, before anything waits on the network (CasaOS#387).
+	ipv4conf.Default.Busy = func() (string, bool) {
+		if service.MyService.System().MaintenanceBusy() {
+			return "another job is changing this box", true
+		}
+		return "", false
+	}
+	go ipv4conf.Default.RecoverAtStart(context.Background())
 
 	// The plan of the upgrade of the operating system makes a directory in /var/tmp and removes it when it ends. The one that a
 	// core did not live to end left its directory behind: those older than ten minutes are removed now, and the end of this

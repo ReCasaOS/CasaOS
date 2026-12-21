@@ -9,6 +9,7 @@ import (
 
 	"github.com/ReCasaOS/CasaOS/common"
 	"github.com/ReCasaOS/CasaOS/pkg/dockerpkg"
+	"github.com/ReCasaOS/CasaOS/pkg/ipv4conf"
 	"github.com/ReCasaOS/CasaOS/pkg/modulecmd"
 	"github.com/ReCasaOS/CasaOS/pkg/nvidiatoolkit"
 	"github.com/ReCasaOS/CasaOS/pkg/podmancmd"
@@ -118,6 +119,10 @@ func (u *systemPackageUpdater) maintenanceState(ctx context.Context, except stri
 	// an operating system upgrade that is open (its flag, read fail closed) keeps every caller away but its own
 	if reason, busy := osUpgradeBusyReason(except); busy {
 		return reason, true, nil
+	}
+	// and so does the trial of a new IPv4 address, until it is kept or the old one is back
+	if ipv4conf.Default.Open() {
+		return "a new IP address is being tried", true, nil
 	}
 	// the lock is dpkg's: a host that has no dpkg has none to hold
 	state := u.dpkgLockState
