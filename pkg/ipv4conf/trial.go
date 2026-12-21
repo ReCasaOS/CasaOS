@@ -489,10 +489,12 @@ func (m *Manager) watch(ctx context.Context, id string) {
 // Keep keeps the new setting: the code of the trial is the proof.
 func (m *Manager) Keep(ctx context.Context, id, code string) (*Status, error) {
 	// a request that names no open trial is answered from the files alone, without the lock
-	if j, err := m.readJournal(pendingFile); err != nil || !m.matches(j.ID, j.CodeHash, id, code) {
-		if last := m.LastTrial(); last == nil || !m.matches(last.ID, last.CodeHash, id, code) {
-			return nil, errNoTrial
-		}
+	st, err := m.TrialStatus(id, code)
+	if err != nil {
+		return nil, err
+	}
+	if st.State == "reverted" {
+		return nil, tooLate(st)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -503,15 +505,14 @@ func (m *Manager) Keep(ctx context.Context, id, code string) (*Status, error) {
 	defer unlock()
 	j, err := m.readJournal(pendingFile)
 	if err != nil || !m.matches(j.ID, j.CodeHash, id, code) {
-		if last := m.LastTrial(); last != nil && m.matches(last.ID, last.CodeHash, id, code) {
-			if last.State == "kept" {
-				return &Status{State: "kept"}, nil
-			}
-			r := conflict("reverted")
-			r.Reason = last.Reason
-			return nil, r
+		st, err := m.TrialStatus(id, code)
+		if err != nil {
+			return nil, err
 		}
-		return nil, errNoTrial
+		if st.State == "kept" {
+			return &Status{State: "kept"}, nil
+		}
+		return nil, tooLate(st)
 	}
 	if !j.Applied {
 		return nil, conflict("applying")
@@ -525,6 +526,13 @@ func (m *Manager) Keep(ctx context.Context, id, code string) (*Status, error) {
 	return &Status{State: "kept"}, nil
 }
 
+// tooLate is the answer to a keep once the trial went back, or is going back.
+func tooLate(st *Status) *Refusal {
+	r := conflict("reverted")
+	r.Reason = st.Reason
+	return r
+}
+
 // matches compares an id and a code with a trial's, the code in constant time.
 func (m *Manager) matches(trialID, trialHash, id, code string) bool {
 	hashOK := subtle.ConstantTimeCompare([]byte(trialHash), []byte(hashCode(code))) == 1
@@ -532,10 +540,17 @@ func (m *Manager) matches(trialID, trialHash, id, code string) bool {
 	return hashOK && idOK && id != "" && code != ""
 }
 
-// TrialStatus is what the confirm page reads.
+// TrialStatus is what the confirm page reads. A trial that keep or a revert has claimed is told as ended at once:
+// nothing can win it back, and the page may not reach the box once the old setting is in place.
 func (m *Manager) TrialStatus(id, code string) (*Status, error) {
 	if j, err := m.readJournal(pendingFile); err == nil && m.matches(j.ID, j.CodeHash, id, code) {
 		return &Status{State: "open", SecondsLeft: m.secondsLeft(j), Iface: j.Iface, OldAddress: j.Old.Address, NewAddress: j.New.Address}, nil
+	}
+	if j, err := m.readJournal(revertingFile); err == nil && m.matches(j.ID, j.CodeHash, id, code) {
+		return &Status{State: "reverted", Iface: j.Iface}, nil
+	}
+	if j, err := m.readJournal(keptFile); err == nil && m.matches(j.ID, j.CodeHash, id, code) {
+		return &Status{State: "kept", Iface: j.Iface}, nil
 	}
 	if last := m.LastTrial(); last != nil && m.matches(last.ID, last.CodeHash, id, code) {
 		return &Status{State: last.State, Reason: last.Reason, Iface: last.Iface}, nil

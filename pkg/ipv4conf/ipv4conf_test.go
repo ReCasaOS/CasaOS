@@ -694,8 +694,18 @@ func TestARevertThatFailsKeepsTheJournal(t *testing.T) {
 	if _, view := m.List(context.Background()); view == nil || view.ID != started.ID || view.SecondsLeft != 0 {
 		t.Errorf("a trial going back is still shown until its setting is back: %+v", view)
 	}
-	if _, err := m.Keep(context.Background(), started.ID, started.Code); err != errNoTrial {
+	if _, err := m.Keep(context.Background(), started.ID, started.Code); refusal(t, err).Code != "reverted" {
 		t.Errorf("keep cannot win after the revert claimed the trial: %v", err)
+	}
+	// the confirm page is told while the old setting comes back: the new address is about to stop answering
+	if st, err := m.TrialStatus(started.ID, started.Code); err != nil || st.State != "reverted" {
+		t.Errorf("status of a trial going back: %+v %v", st, err)
+	}
+	if _, err := m.TrialStatus(started.ID, "wrong"); err != errNoTrial {
+		t.Errorf("a wrong code of a trial going back: %v", err)
+	}
+	if _, err := m.Keep(context.Background(), started.ID, "wrong"); err != errNoTrial {
+		t.Errorf("keep with a wrong code of a trial going back: %v", err)
 	}
 	f.answer("netplan apply", "")
 	if err := m.ReverterRun(context.Background(), started.ID); err != nil {
