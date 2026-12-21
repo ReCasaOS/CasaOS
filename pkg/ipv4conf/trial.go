@@ -341,7 +341,7 @@ func hashCode(code string) string {
 // nmListing is the files of NetworkManager's and netplan's folders now.
 func (m *Manager) nmListing() []string {
 	var out []string
-	for _, dir := range []string{nmEtcDir, netplanDir} {
+	for _, dir := range []string{nmEtcDir, nmRunDir, netplanDir} {
 		entries, _ := os.ReadDir(m.sys.path(dir))
 		for _, e := range entries {
 			if !e.IsDir() {
@@ -617,8 +617,9 @@ func (m *Manager) restoreFiles(j *journal) ([]string, error) {
 
 // madeForProfile says whether a file that appeared during the trial is the profile's: NetworkManager's
 // own file of it, or the netplan file NetworkManager writes for it.
+// NetworkManager's netplan plugin writes both a 90-NM yaml and, through netplan, a netplan-NM profile in /run.
 func (m *Manager) madeForProfile(p, uuid string) bool {
-	if strings.HasSuffix(p, "/90-NM-"+uuid+".yaml") {
+	if p == netplanDir+"/90-NM-"+uuid+".yaml" || p == nmRunDir+"/netplan-NM-"+uuid+".nmconnection" {
 		return true
 	}
 	if strings.HasPrefix(p, nmEtcDir+"/") {
@@ -649,7 +650,12 @@ func (m *Manager) restore(ctx context.Context, j *journal) error {
 		for _, p := range removed {
 			_, _ = m.sys.run(ctx, "nmcli", "connection", "load", p)
 		}
-		if j.NMYAML != "" {
+		rendered := j.NMYAML != ""
+		for _, p := range removed {
+			rendered = rendered || strings.HasPrefix(p, netplanDir+"/90-NM-")
+		}
+		// netplan renders the profile again (or no more), then NetworkManager reads what it rendered
+		if rendered {
 			if _, err := m.sys.run(ctx, "netplan", "generate"); err != nil {
 				return err
 			}

@@ -977,3 +977,40 @@ func TestRevertWithAnIDGoesBackNow(t *testing.T) {
 		t.Errorf("reverted at once, as asked: %+v", m.LastTrial())
 	}
 }
+
+// On Ubuntu desktop, NetworkManager's netplan plugin turns a /run profile that the modify changes into a
+// 90-NM yaml and a netplan-NM profile in /run: going back removes both, and netplan renders again.
+func TestNetworkManagerNetplanPluginFilesGoAway(t *testing.T) {
+	f := nmBox(t)
+	f.write(netplanDir+"/01-network-manager-all.yaml", "network:\n  version: 2\n  renderer: NetworkManager\n")
+	yaml := netplanDir + "/90-NM-d6e7.yaml"
+	rendered := nmRunDir + "/netplan-NM-d6e7.nmconnection"
+	f.answers["nmcli connection modify d6e7 ipv4.method manual ipv4.addresses 10.0.2.50/24 ipv4.gateway 10.0.2.2 ipv4.dns 10.0.2.3,9.9.9.9"] = func() (string, error) {
+		f.write(yaml, "network:\n  version: 2\n  nm-devices:\n    NM-d6e7: {}\n")
+		f.write(rendered, "[connection]\nuuid=d6e7\n")
+		return "", nil
+	}
+	m, _ := f.manager()
+	started, err := m.Apply(context.Background(), "ens3", []byte(staticBody), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.resetCalls()
+	if err := m.Revert(context.Background(), started.ID, EndAsked, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{yaml, rendered} {
+		if _, ok := f.readFile(p); ok {
+			t.Errorf("%s is removed", p)
+		}
+	}
+	if _, ok := f.readFile(netplanDir + "/01-network-manager-all.yaml"); !ok {
+		t.Error("the distribution's netplan file stays")
+	}
+	cmds := strings.Join(f.commands(), "\n")
+	for _, want := range []string{"netplan generate", "nmcli connection reload", "nmcli connection load " + rendered, "nmcli connection up d6e7"} {
+		if !strings.Contains(cmds, want) {
+			t.Errorf("missing %q in\n%s", want, cmds)
+		}
+	}
+}
