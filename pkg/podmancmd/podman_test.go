@@ -157,6 +157,19 @@ func TestAddRefusesBeforeItChangesAnything(t *testing.T) {
 	}
 }
 
+func TestSupported(t *testing.T) {
+	for release, want := range map[string]bool{
+		"debian 12": false, "debian 13": true, "debian 14": true,
+		"ubuntu 22.04": false, "ubuntu 24.04": true, "ubuntu 24.10": false, "ubuntu 25.10": false, "ubuntu 26.04": true, "ubuntu 26.10": true,
+		"raspbian 13": false, "ubuntu ": false,
+	} {
+		id, version, _ := strings.Cut(release, " ")
+		if got := Supported(map[string]string{"ID": id, "VERSION_ID": version}); got != want {
+			t.Errorf("Supported(%s) = %v, want %v", release, got, want)
+		}
+	}
+}
+
 func TestRemoveUndoesAnAddThatFailed(t *testing.T) {
 	// Podman was there, and the rules are refused
 	b := newBox(t)

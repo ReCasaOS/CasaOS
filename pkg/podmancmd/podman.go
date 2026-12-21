@@ -176,10 +176,11 @@ func (j *job) finish(err error) int {
 	return 1
 }
 
-// Supported says whether the distribution's own Podman is one that was measured beside Docker.
+// Supported says whether the distribution's own Podman is one that was measured beside Docker:
+// Ubuntu's interim releases between the two LTS were not.
 func Supported(release map[string]string) bool {
 	version, err := strconv.ParseFloat(release["VERSION_ID"], 64)
-	return err == nil && (release["ID"] == "debian" && version >= 13 || release["ID"] == "ubuntu" && version >= 26.04)
+	return err == nil && (release["ID"] == "debian" && version >= 13 || release["ID"] == "ubuntu" && (version == 24.04 || version >= 26.04))
 }
 
 // Added says whether add went to its end on this box.
@@ -240,7 +241,7 @@ func (j *job) onBox(pkg string) bool {
 func (j *job) add() error {
 	release, err := osRelease(j.path("/etc/os-release"))
 	if err != nil || !Supported(release) {
-		return fail(FailUnsupported, "Podman is added on Debian 13 and later and Ubuntu 26.04 and later only")
+		return fail(FailUnsupported, "Podman is added on Debian 13 and later, Ubuntu 24.04, and Ubuntu 26.04 and later only")
 	}
 	if j.installed("podman-docker") {
 		return fail(FailPodmanDocker, "the package podman-docker takes the place of Docker's command: remove it first")
