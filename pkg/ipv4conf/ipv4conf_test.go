@@ -683,6 +683,9 @@ func TestARevertThatFailsKeepsTheJournal(t *testing.T) {
 	if _, err := os.Stat(m.file(revertingFile)); err != nil || !m.Open() {
 		t.Fatal("the journal stays for the next try")
 	}
+	if _, view := m.List(context.Background()); view == nil || view.ID != started.ID || view.SecondsLeft != 0 {
+		t.Errorf("a trial going back is still shown until its setting is back: %+v", view)
+	}
 	if _, err := m.Keep(context.Background(), started.ID, started.Code); err != errNoTrial {
 		t.Errorf("keep cannot win after the revert claimed the trial: %v", err)
 	}
@@ -692,6 +695,9 @@ func TestARevertThatFailsKeepsTheJournal(t *testing.T) {
 	}
 	if m.Open() || m.LastTrial().State != "reverted" {
 		t.Error("the backup timer finished it")
+	}
+	if _, view := m.List(context.Background()); view != nil {
+		t.Errorf("no trial once the old setting is back: %+v", view)
 	}
 }
 

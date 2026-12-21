@@ -108,8 +108,15 @@ func (m *Manager) Open() bool {
 func (m *Manager) List(ctx context.Context) ([]Iface, *TrialView) {
 	list := m.sys.list(ctx)
 	var view *TrialView
-	if j, err := m.readJournal(pendingFile); err == nil {
-		view = &TrialView{ID: j.ID, Iface: j.Iface, Deadline: j.Deadline, SecondsLeft: m.secondsLeft(j), Old: j.Old, New: j.New}
+	// a trial being kept or going back is still shown, until its setting is in place
+	for _, name := range []string{pendingFile, revertingFile, keptFile} {
+		if j, err := m.readJournal(name); err == nil {
+			view = &TrialView{ID: j.ID, Iface: j.Iface, Deadline: j.Deadline, SecondsLeft: m.secondsLeft(j), Old: j.Old, New: j.New}
+			if name != pendingFile {
+				view.SecondsLeft = 0
+			}
+			break
+		}
 	}
 	if m.Open() {
 		for i := range list {
