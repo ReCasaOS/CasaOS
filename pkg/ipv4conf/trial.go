@@ -120,7 +120,8 @@ func (m *Manager) List(ctx context.Context) ([]Iface, *TrialView) {
 			break
 		}
 	}
-	if m.Open() {
+	// the trial shown decides; a journal that cannot be read still keeps the cards from a change
+	if view != nil || m.Open() {
 		for i := range list {
 			if list[i].Editable {
 				list[i].Editable, list[i].Reason = false, ReasonTrialOpen
