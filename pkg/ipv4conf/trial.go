@@ -488,6 +488,12 @@ func (m *Manager) watch(ctx context.Context, id string) {
 
 // Keep keeps the new setting: the code of the trial is the proof.
 func (m *Manager) Keep(ctx context.Context, id, code string) (*Status, error) {
+	// a request that names no open trial is answered from the files alone, without the lock
+	if j, err := m.readJournal(pendingFile); err != nil || !m.matches(j.ID, j.CodeHash, id, code) {
+		if last := m.LastTrial(); last == nil || !m.matches(last.ID, last.CodeHash, id, code) {
+			return nil, errNoTrial
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	unlock, err := m.lock()
