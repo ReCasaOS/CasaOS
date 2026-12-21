@@ -110,14 +110,16 @@ type trialRequest struct {
 	Code string `json:"code"`
 }
 
-// trialLimit lets the two public trial routes answer ten requests a second, for everybody together.
+// trialLimit counts the refused requests of the two public trial routes: past ten a second, a refusal is answered 429.
+// A request with the trial's id and code is never counted nor refused for it, so a flood of wrong ones cannot keep
+// the confirm page from keeping the new address. The code is 32 random bytes: the limit is about load, not guessing.
 var trialLimit = struct {
 	sync.Mutex
 	window time.Time
 	count  int
 }{}
 
-func trialAllowed() bool {
+func trialRefusalAllowed() bool {
 	trialLimit.Lock()
 	defer trialLimit.Unlock()
 	now := time.Now()
@@ -126,6 +128,21 @@ func trialAllowed() bool {
 	}
 	trialLimit.count++
 	return trialLimit.count <= 10
+}
+
+// trialAnswer reads the body, runs do, and answers; a refusal counts toward the limit.
+func trialAnswer(ctx echo.Context, do func(trialRequest) (*ipv4conf.Status, error)) error {
+	req, err := readTrialRequest(ctx)
+	if err == nil {
+		var status *ipv4conf.Status
+		if status, err = do(req); err == nil {
+			return networkResult(ctx, http.StatusOK, status)
+		}
+	}
+	if !trialRefusalAllowed() {
+		return networkRefusal(ctx, &ipv4conf.Refusal{Status: http.StatusTooManyRequests, Code: "too_many"})
+	}
+	return networkRefusal(ctx, err)
 }
 
 func readTrialRequest(ctx echo.Context) (trialRequest, error) {
@@ -147,18 +164,9 @@ func readTrialRequest(ctx echo.Context) (trialRequest, error) {
 // @Success 200 {object} model.Result
 // @Router /sys/network/ipv4/trial/status [post]
 func PostNetworkIPv4TrialStatus(ctx echo.Context) error {
-	if !trialAllowed() {
-		return networkRefusal(ctx, &ipv4conf.Refusal{Status: http.StatusTooManyRequests, Code: "too_many"})
-	}
-	req, err := readTrialRequest(ctx)
-	if err != nil {
-		return networkRefusal(ctx, err)
-	}
-	status, err := networkIPv4.TrialStatus(req.ID, req.Code)
-	if err != nil {
-		return networkRefusal(ctx, err)
-	}
-	return networkResult(ctx, http.StatusOK, status)
+	return trialAnswer(ctx, func(req trialRequest) (*ipv4conf.Status, error) {
+		return networkIPv4.TrialStatus(req.ID, req.Code)
+	})
 }
 
 // PostNetworkIPv4TrialKeep godoc
@@ -170,16 +178,7 @@ func PostNetworkIPv4TrialStatus(ctx echo.Context) error {
 // @Success 200 {object} model.Result
 // @Router /sys/network/ipv4/trial/keep [post]
 func PostNetworkIPv4TrialKeep(ctx echo.Context) error {
-	if !trialAllowed() {
-		return networkRefusal(ctx, &ipv4conf.Refusal{Status: http.StatusTooManyRequests, Code: "too_many"})
-	}
-	req, err := readTrialRequest(ctx)
-	if err != nil {
-		return networkRefusal(ctx, err)
-	}
-	status, err := networkIPv4.Keep(context.Background(), req.ID, req.Code)
-	if err != nil {
-		return networkRefusal(ctx, err)
-	}
-	return networkResult(ctx, http.StatusOK, status)
+	return trialAnswer(ctx, func(req trialRequest) (*ipv4conf.Status, error) {
+		return networkIPv4.Keep(context.Background(), req.ID, req.Code)
+	})
 }
