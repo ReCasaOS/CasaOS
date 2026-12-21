@@ -77,6 +77,7 @@ func InitV1Router() http.Handler {
 		return ctx.String(200, "pong")
 	})
 	e.GET("/v1/recover/:type", v1.GetRecoverStorage)
+	registerNetworkTrial(e)
 	v1Group := e.Group("/v1")
 	//	e.Any("/v1/test", v1.CheckNetwork)
 	v1Group.Use(echojwt.WithConfig(echojwt.Config{
@@ -449,6 +450,14 @@ func registerHostManagement(v1SysGroup *echo.Group) {
 
 	v1SysGroup.POST("/stop", v1.PostKillCasaOS)
 
+	// The IPv4 address of a wired card (CasaOS#387): what each card has and who manages it, and a trial
+	// of a new setting that goes back by itself unless it is kept. Owner only, as every route the
+	// Gateway's table does not open; the apply and the revert take the access token in the header.
+	v1SysGroup.GET("/network/ipv4", v1.GetNetworkIPv4)
+	v1SysGroup.POST("/network/ipv4/:iface/apply", v1.PostNetworkIPv4Apply, headerTokenOnly)
+	v1SysGroup.POST("/network/ipv4/revert", v1.PostNetworkIPv4Revert, headerTokenOnly)
+	v1SysGroup.GET("/network/ipv4/last", v1.GetNetworkIPv4Last)
+
 	// Automatic updates: their switch, window and state (settings).
 	v1SysGroup.GET("/autoupdate", v1.GetAutoUpdate)
 	v1SysGroup.PUT("/autoupdate", v1.PutAutoUpdate, headerTokenOnly)
@@ -456,3 +465,15 @@ func registerHostManagement(v1SysGroup *echo.Group) {
 
 // ApplyPowerTuning writes the power savings chosen in the dashboard again, at the start of the box.
 func ApplyPowerTuning() { v1.ApplyPowerTuning() }
+
+// registerNetworkTrial registers the two routes the confirm page at a card's new address calls. That
+// page has no session (a new address is a new origin): the trial's id and its code, given once to the
+// owner who started it, are the proof, so they sit outside the JWT group, and the Gateway's table opens
+// them. Not on a host whose image manages it, as the rest of the trial.
+func registerNetworkTrial(e *echo.Echo) {
+	if config.ServerInfo.ImageManaged {
+		return
+	}
+	e.POST("/v1/sys/network/ipv4/trial/status", v1.PostNetworkIPv4TrialStatus)
+	e.POST("/v1/sys/network/ipv4/trial/keep", v1.PostNetworkIPv4TrialKeep)
+}

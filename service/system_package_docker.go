@@ -9,6 +9,7 @@ import (
 
 	"github.com/ReCasaOS/CasaOS/common"
 	"github.com/ReCasaOS/CasaOS/pkg/dockerpkg"
+	"github.com/ReCasaOS/CasaOS/pkg/ipv4conf"
 	"github.com/ReCasaOS/CasaOS/pkg/modulecmd"
 	"github.com/ReCasaOS/CasaOS/pkg/nvidiatoolkit"
 	"github.com/ReCasaOS/CasaOS/pkg/podmancmd"
@@ -119,6 +120,10 @@ func (u *systemPackageUpdater) maintenanceState(ctx context.Context, except stri
 	if reason, busy := osUpgradeBusyReason(except); busy {
 		return reason, true, nil
 	}
+	// and so does the trial of a new IPv4 address, until it is kept or the old one is back
+	if ipv4conf.Default.Open() {
+		return "a new IP address is being tried", true, nil
+	}
 	// the lock is dpkg's: a host that has no dpkg has none to hold
 	state := u.dpkgLockState
 	if state == nil && u.dpkgLocked != nil {
@@ -150,6 +155,10 @@ func (u *systemPackageUpdater) maintenanceState(ctx context.Context, except stri
 func (s *systemService) MaintenanceBusy() bool {
 	_, busy := s.systemPackageUpdater().maintenanceBusy(context.Background(), common.UPDATE_UNIT+".service")
 	return busy
+}
+
+func (s *systemService) MaintenanceReason() (string, bool) {
+	return s.systemPackageUpdater().maintenanceBusy(context.Background(), "")
 }
 
 // engineInstalled says whether this box has a Docker engine at all: docker-ce, the

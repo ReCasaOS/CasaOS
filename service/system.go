@@ -59,6 +59,8 @@ type SystemService interface {
 	// MaintenanceBusy says whether a package update, an update of Docker or a package
 	// manager is changing the box now.
 	MaintenanceBusy() bool
+	// MaintenanceReason is MaintenanceBusy with the core's own update counted too, and what the job is.
+	MaintenanceReason() (string, bool)
 	GetSystemPackageUpdates() (SystemPackageUpdates, error)
 	StartSystemPackageUpdate() (SystemPackageUpdateStatus, error)
 	GetSystemPackageUpdateStatus() SystemPackageUpdateStatus
