@@ -817,3 +817,61 @@ func TestExecRunnerLimits(t *testing.T) {
 		t.Errorf("a daemon that keeps the output is no failure: %q %v", out, err)
 	}
 }
+
+// failingIfup makes the first n ifup of the old fixed setting fail, and records when each was tried.
+func failingIfup(f *fake, clock *fakeClock, fixed string, n int) *[]time.Time {
+	var tries []time.Time
+	dynamic := f.dynamic
+	f.dynamic = func(line string) (string, error, bool) {
+		if got, _ := f.readFile("/etc/network/interfaces"); strings.HasPrefix(line, "systemd-run --scope") && got == fixed {
+			tries = append(tries, clock.Now())
+			if len(tries) <= n {
+				return "", errors.New("ifup: exit status 1"), true
+			}
+		}
+		return dynamic(line)
+	}
+	return &tries
+}
+
+// the shell's command stays until the old setting is back, tries again at once, and says so
+func TestTheCommandSaysThatItIsTryingAgain(t *testing.T) {
+	fixed := "auto ens3\niface ens3 inet static\n  address 10.0.2.15/24\n  gateway 10.0.2.2\n"
+	for failures, says := range map[int]bool{0: false, 2: true} {
+		f := ifupdownBox(t)
+		f.write("/etc/network/interfaces", fixed)
+		f.client, f.silentDHCP = false, true
+		m, clock := f.manager()
+		tries := failingIfup(f, clock, fixed, failures)
+		var out, errOut strings.Builder
+		if code := m.run(context.Background(), []string{"apply", "ens3", `{"method":"dhcp"}`}, &out, &errOut); code != 1 || m.Open() {
+			t.Errorf("exit %d, open %v", code, m.Open())
+		}
+		if got := strings.Contains(errOut.String(), "trying again"); got != says || !strings.Contains(errOut.String(), "apply_failed") {
+			t.Errorf("%d failures: %s", failures, errOut.String())
+		}
+		if len(*tries) != failures+1 {
+			t.Fatalf("%d tries", len(*tries))
+		}
+		for i := 1; i < len(*tries); i++ { // 45 s for the address that does not come, then at most 20
+			if gap := (*tries)[i].Sub((*tries)[i-1]); gap > 70*time.Second {
+				t.Errorf("%s between two tries: the deadline is not waited for", gap)
+			}
+		}
+	}
+}
+
+// the revert could not even claim the journal: after an apply that failed there is no deadline to wait for
+func TestAFailedApplyDoesNotWaitForTheDeadline(t *testing.T) {
+	f := ifupdownBox(t)
+	m, clock := f.manager()
+	started, err := m.begin(context.Background(), "ens3", []byte(staticBody), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := clock.Now()
+	m.watch(context.Background(), started.ID, EndApplyFailed)
+	if m.Open() || clock.Now().Sub(from) > time.Minute {
+		t.Errorf("open %v after %s", m.Open(), clock.Now().Sub(from))
+	}
+}

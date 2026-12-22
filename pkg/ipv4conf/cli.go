@@ -46,6 +46,7 @@ func (m *Manager) run(ctx context.Context, args []string, stdout, stderr io.Writ
 		list, trial := m.List(ctx)
 		out = map[string]any{"interfaces": list, "trial": trial, "last": m.LastTrial()}
 	case args[0] == "apply" && len(args) == 3:
+		m.say = func(text string) { fmt.Fprintln(stderr, text) }
 		out, err = m.Apply(ctx, args[1], []byte(args[2]), false)
 	case args[0] == "keep" && len(args) == 3:
 		out, err = m.Keep(ctx, args[1], args[2])

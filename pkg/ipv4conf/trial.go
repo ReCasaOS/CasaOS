@@ -77,6 +77,8 @@ type Manager struct {
 	now   func() time.Time
 	after func(d time.Duration) <-chan time.Time
 	mu    sync.Mutex
+	// say tells the person at the shell what a long wait is for; nil when nobody reads it
+	say func(string)
 }
 
 // Default is the machine's manager.
@@ -171,7 +173,12 @@ func (m *Manager) Apply(ctx context.Context, iface string, body []byte, async bo
 		return started, nil
 	}
 	if err := m.applyNow(ctx, started.ID); err != nil {
-		m.watch(ctx, started.ID, EndApplyFailed) // the revert may have failed too
+		if m.Open() { // the revert failed too
+			if m.say != nil {
+				m.say("the change failed and the old setting is not back yet: trying again, which can take ten minutes or more. If you stop this command, the backup timer goes on.")
+			}
+			m.watch(ctx, started.ID, EndApplyFailed)
+		}
 		r := conflict("apply_failed")
 		r.Detail = err.Error()
 		return nil, r
@@ -487,7 +494,8 @@ func (m *Manager) applyAndWatch(ctx context.Context, id string) {
 	m.watch(ctx, id, reason)
 }
 
-// watch waits for the deadline of the trial that is open and reverts it; a revert that fails is tried again.
+// watch waits for the deadline of the trial that is open and reverts it; a revert that fails is tried again. After an
+// apply that failed (EndApplyFailed) there is no deadline to wait for.
 func (m *Manager) watch(ctx context.Context, id, reason string) {
 	for attempt := 0; attempt < 30; attempt++ {
 		j, err := m.readJournal(pendingFile)
@@ -495,7 +503,7 @@ func (m *Manager) watch(ctx context.Context, id, reason string) {
 			if _, err := os.Stat(m.file(revertingFile)); err != nil {
 				return // kept, or reverted
 			}
-		} else if left := j.Deadline.Sub(m.clock()); left > 0 {
+		} else if left := j.Deadline.Sub(m.clock()); left > 0 && reason == EndTimeout {
 			<-m.wait(left)
 			continue
 		}
