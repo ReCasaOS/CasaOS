@@ -54,7 +54,7 @@ type journal struct {
 	// Touched is set just before ifupdown takes the card down: until then there is nothing to put back
 	Touched bool `json:"touched,omitempty"`
 	// Note goes in the record of the trial's end
-	Note string `json:"-"`
+	Note string `json:"note,omitempty"`
 }
 
 // copied is a file the change touches, copied byte for byte before.

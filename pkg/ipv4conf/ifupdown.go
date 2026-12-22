@@ -35,6 +35,7 @@ const (
 // ifupCard is what the writer needs of a card ifupdown holds.
 type ifupCard struct {
 	file       string
+	text       string // of the file, when the stanza was read
 	stanza     stanza
 	client     string // the DHCP client ifupdown starts, or ""
 	resolvconf bool   // the resolvconf package reads dns-nameservers; otherwise /etc/resolv.conf is a plain file
@@ -373,12 +374,16 @@ func (s *system) manageIfupdown(ctx context.Context, it *Iface) {
 			return // the file was changed since the card came up
 		}
 	}
+	text, err := os.ReadFile(s.path(st.file))
+	if err != nil {
+		return
+	}
 	// ifupdown's own reading of the files is the authority on ours
 	if got, err := s.ifquery(ctx, it.Name); err != nil || !got.is(want) {
 		return
 	}
 
-	card := &ifupCard{file: st.file, stanza: st, client: client}
+	card := &ifupCard{file: st.file, text: string(text), stanza: st, client: client}
 	info, err := os.Lstat(s.path(resolvConf))
 	switch {
 	case s.active(ctx, "systemd-resolved") || err != nil:
@@ -544,6 +549,9 @@ func (m *Manager) writeIfupdown(ctx context.Context, card *Iface, j *journal, st
 	if err != nil {
 		return err
 	}
+	if string(old) != card.ifup.text {
+		return fmt.Errorf("%s changed meanwhile", card.ifup.file)
+	}
 	if err := stage(0, editStanza(string(old), card.ifup.stanza, st, card.ifup.resolvconf)); err != nil {
 		return err
 	}
@@ -634,12 +642,13 @@ func (m *Manager) restoreIfupdown(ctx context.Context, j *journal) error {
 	if !j.Touched {
 		return nil // the card and its files are as they were
 	}
-	if err := m.canReplace(j); err != nil {
-		return err // before the card goes down: the box stays where it can be reached
+	_, up := m.sys.ifstate(j.Iface)
+	if err := m.canReplace(j); err != nil && up {
+		return err // the card is up: the box stays where it can be reached
 	}
 	m.settle(ctx, j.Iface)
 	var force []string
-	if _, up := m.sys.ifstate(j.Iface); !up || m.ifdown(ctx, j.Iface) != nil {
+	if _, up = m.sys.ifstate(j.Iface); !up || m.ifdown(ctx, j.Iface) != nil {
 		// ifup failed or never ran: ifdown has nothing to go by. None of these may be possible, the card gone included
 		switch j.Client {
 		case "dhclient":
@@ -705,6 +714,7 @@ func (m *Manager) saveEdited(j *journal) {
 	to := m.file("edited-" + path.Base(c.Path))
 	if writeAtomic(to, now, 0o600) == nil {
 		j.Note = "what " + c.Path + " had when the old setting came back is kept in " + to
+		_ = m.writeJournal(revertingFile, j) // for the next try, if this one fails
 	}
 }
 

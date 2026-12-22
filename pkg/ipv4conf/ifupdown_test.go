@@ -594,6 +594,52 @@ func TestIfupdownAFileThatCannotBeReplacedNeverLeavesTheCardDown(t *testing.T) {
 	}
 }
 
+// the disk fills up once the card is down: it comes up again all the same, and the trial stays for the next try
+func TestIfupdownACardThatIsDownComesUpEvenIfItsFilesCannotBeWritten(t *testing.T) {
+	skipRoot(t)
+	f := ifupdownBox(t)
+	t.Cleanup(func() { f.locked(false) })
+	m, _ := f.manager()
+	started, err := m.begin(context.Background(), "ens3", []byte(staticBody), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dynamic := f.dynamic
+	f.dynamic = func(line string) (string, error, bool) {
+		out, err, ok := dynamic(line)
+		if line == "ifdown ens3" {
+			f.locked(true)
+		}
+		return out, err, ok
+	}
+	if err := m.applyNow(context.Background(), started.ID); err == nil {
+		t.Error("the apply failed")
+	}
+	if len(f.addrs["ens3"]) != 1 || !m.Open() {
+		t.Errorf("the card is up, the trial open: %+v %v", f.addrs, m.Open())
+	}
+	f.dynamic = dynamic
+	f.locked(false)
+	if err := m.ReverterRun(context.Background(), started.ID); err != nil || m.Open() || f.addrs["ens3"][0].String() != "10.0.2.15/24" {
+		t.Errorf("%v %+v", err, f.addrs)
+	}
+}
+
+func TestIfupdownFileChangedSinceItWasRead(t *testing.T) {
+	f := ifupdownBox(t)
+	m, _ := f.manager()
+	it := card(t, m, "ens3")
+	setting, st, _ := ParseRequest([]byte(staticBody))
+	f.write("/etc/network/interfaces", "auto lo\n")
+	_, j, err := m.prepare(context.Background(), &it, setting)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.writeIfupdown(context.Background(), &it, j, st); err == nil || !strings.Contains(err.Error(), "changed meanwhile") {
+		t.Errorf("%v", err)
+	}
+}
+
 // a script of if-up.d that fails the second time it runs: ifup fails, the card is fine
 func TestIfupdownAScriptThatFailsDoesNotKeepTheTrialOpen(t *testing.T) {
 	for name, interfaces := range map[string]string{
@@ -665,6 +711,17 @@ func TestIfupdownKeepsWhatAPersonWroteDuringTheTrial(t *testing.T) {
 	started := mustApply(t, m, staticBody)
 	now, _ := f.readFile("/etc/network/interfaces")
 	f.write("/etc/network/interfaces", now+"# mine\n")
+	dynamic := f.dynamic
+	f.dynamic = func(line string) (string, error, bool) {
+		if strings.HasPrefix(line, "systemd-run --scope") {
+			return "", errors.New("ifup: exit status 1"), true
+		}
+		return dynamic(line)
+	}
+	if err := m.Revert(context.Background(), started.ID, EndAsked, nil); err == nil {
+		t.Error("the first try fails")
+	}
+	f.dynamic = dynamic
 	if err := m.Revert(context.Background(), started.ID, EndAsked, nil); err != nil {
 		t.Fatal(err)
 	}
