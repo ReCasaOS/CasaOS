@@ -310,6 +310,13 @@ func (s *system) manageIfupdown(ctx context.Context, it *Iface) {
 	tree := s.interfaces()
 	it.Reason = ReasonInterfacesComplex
 	mine := tree.inet(it.Name)
+	for _, st := range mine {
+		// Debian's cloud images declare the card twice: cloud-init's file, and one made for it under /run
+		if b, _ := os.ReadFile(s.path(st.file)); strings.Contains(string(b), "cloud-init") || strings.HasPrefix(path.Base(st.file), "50-cloud-init") {
+			it.CloudInit, it.Reason = true, ReasonInterfacesCloudInit
+			return
+		}
+	}
 	logical, _ := s.ifstate(it.Name)
 	if len(mine) != 1 || logical != it.Name {
 		return
@@ -326,14 +333,6 @@ func (s *system) manageIfupdown(ctx context.Context, it *Iface) {
 	}
 	it.CanDHCP = it.Method == MethodDHCP || client != ""
 
-	text, err := os.ReadFile(s.path(st.file))
-	if err != nil {
-		return
-	}
-	if strings.Contains(string(text), "cloud-init") || strings.HasPrefix(path.Base(st.file), "50-cloud-init") {
-		it.CloudInit, it.Reason = true, ReasonInterfacesCloudInit
-		return
-	}
 	if info, err := os.Lstat(s.path(st.file)); err != nil || !info.Mode().IsRegular() || !strings.HasPrefix(st.file, "/etc/network/") {
 		return
 	}

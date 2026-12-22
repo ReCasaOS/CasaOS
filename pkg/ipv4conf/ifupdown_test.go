@@ -229,6 +229,11 @@ func TestIfupdownRefusals(t *testing.T) {
 		f.write("/run/systemd/resolve/stub-resolv.conf", "nameserver 127.0.0.53\n")
 		f.link("/etc/resolv.conf", "../run/systemd/resolve/stub-resolv.conf")
 	})
+	other("Debian 11's cloud image", ReasonInterfacesCloudInit, ManagerIfupdown, func(f *fake) {
+		f.write("/etc/network/interfaces", "source-directory /etc/network/interfaces.d\nsource-directory /run/network/interfaces.d\n")
+		f.write("/etc/network/interfaces.d/50-cloud-init", "# This file is generated from information provided by the datasource.\nauto lo\niface lo inet loopback\n\nauto ens3\niface ens3 inet dhcp\n")
+		f.write("/run/network/interfaces.d/ens3", "auto ens3\niface ens3 inet dhcp\n")
+	})
 	other("ifupdown2", ReasonIfupdownVariant, ManagerIfupdown, func(f *fake) {
 		_ = os.Remove(filepath.Join(f.root, "run/network/ifstate"))
 		f.write("/usr/share/ifupdown2/__main__.py", "")
