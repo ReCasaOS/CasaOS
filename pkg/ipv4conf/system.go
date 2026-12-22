@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -19,15 +20,21 @@ import (
 // output; when it fails, the error carries its standard error.
 type Runner func(ctx context.Context, name string, args ...string) (string, error)
 
-// ExecRunner is the Runner of the real machine: LC_ALL=C, at most 30 seconds a command.
+// ExecRunner is the Runner of the real machine: LC_ALL=C, at most 30 seconds a command unless ctx has its own limit.
 func ExecRunner(ctx context.Context, name string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	if _, own := ctx.Deadline(); !own {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
+	// past the limit, a program is asked to end; one it left behind does not hold its output open
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 5 * time.Second
+	if err := cmd.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) { // that one: it succeeded, a daemon kept the output
 		return stdout.String(), fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.String(), nil
@@ -141,7 +148,8 @@ func arpComplete(file, iface string, addr netip.Addr) bool {
 	return false
 }
 
-// writeAtomic writes a file through a temporary file in its directory, synced, then renamed.
+// writeAtomic writes a file through a temporary file in its directory, synced, then renamed. A file that was there
+// keeps its owner.
 func writeAtomic(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -156,6 +164,12 @@ func writeAtomic(path string, data []byte, mode os.FileMode) error {
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		return err
+	}
+	if uid, gid, ok := ownerOf(path); ok {
+		if err := tmp.Chown(uid, gid); err != nil {
+			tmp.Close()
+			return err
+		}
 	}
 	if err := tmp.Chmod(mode); err != nil {
 		tmp.Close()

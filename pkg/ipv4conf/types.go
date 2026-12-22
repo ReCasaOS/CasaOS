@@ -1,5 +1,5 @@
 // Package ipv4conf sets the IPv4 address of a wired card of the host (CasaOS#387): it finds which
-// network manager holds the card (NetworkManager, or netplan rendered by systemd-networkd), writes the
+// network manager holds the card (NetworkManager, netplan rendered by systemd-networkd, or ifupdown), writes the
 // new setting with that manager's own files and commands, and runs it as a trial. Before anything is
 // applied, the files the change touches are copied byte for byte into a journal on disk; if nobody keeps
 // the new setting before the deadline, or the core or the machine restarts during the trial, the files
@@ -40,6 +40,11 @@ const (
 	ReasonSeveralNetplanIDs  = "several_netplan_ids"
 	ReasonNetplanNMProfile   = "netplan_nm_profile"
 	ReasonTrialOpen          = "trial_open"
+	// ifupdown
+	ReasonIfupdownVariant     = "ifupdown_variant"      // ifupdown2 or ifupdown-ng
+	ReasonInterfacesComplex   = "interfaces_complex"    // more in /etc/network/interfaces than the form can keep
+	ReasonInterfacesCloudInit = "interfaces_cloud_init" // cloud-init may write the file again
+	ReasonDNSTool             = "dns_tool"              // systemd-resolved or openresolv holds /etc/resolv.conf
 )
 
 // Ends of a trial (Last.Reason, Status.Reason).
@@ -82,6 +87,7 @@ type Iface struct {
 	// what the writers need, never sent
 	netplanID string
 	nm        *nmProfile
+	ifup      *ifupCard
 	ours      bool // netplan: our own file holds the static setting
 }
 

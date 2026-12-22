@@ -40,6 +40,7 @@ type journal struct {
 	NMUUID    string    `json:"nm_uuid,omitempty"`
 	NMFile    string    `json:"nm_file,omitempty"`
 	NMYAML    string    `json:"nm_yaml,omitempty"`
+	Client    string    `json:"client,omitempty"` // ifupdown: the DHCP client it starts
 	Copies    []copied  `json:"copies"`
 	Created   []string  `json:"created"`
 	Listing   []string  `json:"listing,omitempty"`
@@ -50,6 +51,8 @@ type journal struct {
 	CodeHash  string    `json:"code_hash"`
 	// Applied is set once the manager applied the new setting: keep is refused before
 	Applied bool `json:"applied,omitempty"`
+	// Touched is set just before ifupdown takes the card down: until then there is nothing to put back
+	Touched bool `json:"touched,omitempty"`
 }
 
 // copied is a file the change touches, copied byte for byte before.
@@ -57,6 +60,7 @@ type copied struct {
 	Path   string      `json:"path"`
 	Mode   os.FileMode `json:"mode"`
 	Backup string      `json:"backup"`
+	New    string      `json:"new,omitempty"` // ifupdown: the new text, put in place once the card is down
 }
 
 // Manager runs the trials of the machine. One trial at a time.
@@ -298,6 +302,12 @@ func (m *Manager) prepare(ctx context.Context, card *Iface, setting Setting) (st
 			touch = append(touch, card.nm.NetplanYAML)
 		}
 		j.Listing = m.nmListing()
+	case ManagerIfupdown:
+		j.Client = card.ifup.client
+		touch = append(touch, card.ifup.file)
+		if !card.ifup.resolvconf {
+			touch = append(touch, resolvConf) // a DHCP client that stops empties it
+		}
 	default:
 		return "", nil, conflict("not_editable")
 	}
@@ -394,6 +404,8 @@ func (m *Manager) write(ctx context.Context, card *Iface, j *journal, st *static
 		}
 		_, err := m.sys.run(ctx, "nmcli", args...)
 		return err
+	case ManagerIfupdown:
+		return m.writeIfupdown(ctx, card, j, st)
 	}
 	return conflict("not_editable")
 }
@@ -439,6 +451,8 @@ func (m *Manager) applyNow(ctx context.Context, id string) error {
 		}
 	case ManagerNetworkManager:
 		_, err = m.sys.run(ctx, "nmcli", "connection", "up", j.NMUUID)
+	case ManagerIfupdown:
+		err = m.applyIfupdown(ctx, id)
 	}
 	if err != nil {
 		_ = m.Revert(context.Background(), id, EndApplyFailed, err)
@@ -653,6 +667,9 @@ func (m *Manager) madeForProfile(p, uuid string) bool {
 
 // restore is the revert proper, by manager.
 func (m *Manager) restore(ctx context.Context, j *journal) error {
+	if j.Manager == ManagerIfupdown { // the card goes down before its files change
+		return m.restoreIfupdown(ctx, j)
+	}
 	removed, err := m.restoreFiles(j)
 	if err != nil {
 		return err

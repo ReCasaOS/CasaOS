@@ -30,6 +30,9 @@ type fake struct {
 	taken   bool
 	// failPrefix fails every command that starts with it
 	failPrefix string
+	// ifupdown: a program that acts on the files, the DHCP client running, a DHCP server that does not answer
+	dynamic            func(line string) (string, error, bool)
+	client, silentDHCP bool
 }
 
 func newFake(t *testing.T) *fake {
@@ -55,6 +58,11 @@ func (f *fake) run(_ context.Context, name string, args ...string) (string, erro
 	}
 	if ok {
 		return h()
+	}
+	if f.dynamic != nil {
+		if out, err, ok := f.dynamic(line); ok {
+			return out, err
+		}
 	}
 	return "", nil
 }
@@ -333,16 +341,6 @@ func TestDetectRefusals(t *testing.T) {
 			}
 		})
 	}
-	t.Run("ifupdown", func(t *testing.T) {
-		f := newFake(t)
-		f.card("enp1s0", "aa:bb:cc:dd:ee:ff")
-		f.write("/etc/network/interfaces", "auto enp1s0\niface enp1s0 inet dhcp\n")
-		f.write("/run/network/ifstate", "lo=lo\nenp1s0=enp1s0\n")
-		m, _ := f.manager()
-		if it := card(t, m, "enp1s0"); it.Editable || it.Manager != ManagerIfupdown || it.Reason != ReasonManagerUnsupported {
-			t.Errorf("%+v", it)
-		}
-	})
 	t.Run("no manager", func(t *testing.T) {
 		f := newFake(t)
 		f.card("enp1s0", "aa:bb:cc:dd:ee:ff")

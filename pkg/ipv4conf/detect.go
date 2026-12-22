@@ -198,7 +198,7 @@ func (s *system) manage(ctx context.Context, it *Iface, wired int, nmDevices map
 			networkFile = file
 		}
 	}
-	if s.ifupdownStanza(it.Name) && strings.Contains(" "+strings.Join(strings.Fields(s.read("/run/network/ifstate")), " ")+" ", " "+it.Name+"=") {
+	if s.ifupdownClaims(it.Name, len(claims) > 0) {
 		claims = append(claims, ManagerIfupdown)
 	}
 	switch {
@@ -223,28 +223,8 @@ func (s *system) manage(ctx context.Context, it *Iface, wired int, nmDevices map
 		it.Manager = ManagerNetplan
 		s.manageNetplan(ctx, it, id)
 	default:
-		it.Manager, it.Reason = ManagerIfupdown, ReasonManagerUnsupported
+		s.manageIfupdown(ctx, it)
 	}
-}
-
-// ifupdownStanza says whether /etc/network/interfaces or a file of interfaces.d has "iface <card> inet".
-func (s *system) ifupdownStanza(name string) bool {
-	files := []string{s.path("/etc/network/interfaces")}
-	more, _ := filepath.Glob(s.path("/etc/network/interfaces.d/*"))
-	files = append(files, more...)
-	for _, f := range files {
-		b, err := os.ReadFile(f)
-		if err != nil {
-			continue
-		}
-		for _, line := range strings.Split(string(b), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) >= 3 && fields[0] == "iface" && fields[1] == name && fields[2] == "inet" {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (s *system) nmProfile(ctx context.Context, uuid string) (*nmProfile, error) {
