@@ -20,6 +20,9 @@ import (
 // output; when it fails, the error carries its standard error.
 type Runner func(ctx context.Context, name string, args ...string) (string, error)
 
+// outputGrace is how long a command that ended may still have its output held open.
+var outputGrace = 5 * time.Second
+
 // ExecRunner is the Runner of the real machine: LC_ALL=C, at most 30 seconds a command unless ctx has its own limit.
 func ExecRunner(ctx context.Context, name string, args ...string) (string, error) {
 	if _, own := ctx.Deadline(); !own {
@@ -33,7 +36,7 @@ func ExecRunner(ctx context.Context, name string, args ...string) (string, error
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	// past the limit, a program is asked to end; one it left behind does not hold its output open
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	cmd.WaitDelay = 5 * time.Second
+	cmd.WaitDelay = outputGrace
 	if err := cmd.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) { // that one: it succeeded, a daemon kept the output
 		return stdout.String(), fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}

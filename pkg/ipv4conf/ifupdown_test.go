@@ -6,9 +6,11 @@ import (
 	"math/rand"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const debianInterfaces = `# This file describes the network interfaces available on your system
@@ -385,7 +387,7 @@ func TestIfupdownRevertToASilentDHCPEnds(t *testing.T) {
 	m, _ := f.manager()
 	started := mustApply(t, m, staticBody)
 	f.silentDHCP = true
-	if err := m.Revert(context.Background(), started.ID, EndTimeout, nil); err != nil || m.Open() || !f.client {
+	if err := m.Revert(context.Background(), started.ID, EndAsked, nil); err != nil || m.Open() || !f.client {
 		t.Errorf("%v open %v client %v", err, m.Open(), f.client)
 	}
 }
@@ -479,7 +481,7 @@ func TestIfupdownRevertRetriesUntilTheFixedAddressIsBack(t *testing.T) {
 		}
 		return dynamic(line)
 	}
-	if err := m.Revert(context.Background(), started.ID, EndTimeout, nil); err == nil || !m.Open() {
+	if err := m.Revert(context.Background(), started.ID, EndAsked, nil); err == nil || !m.Open() {
 		t.Error("the journal stays for the next try")
 	}
 	f.dynamic = dynamic
@@ -533,5 +535,223 @@ func TestResolvText(t *testing.T) {
 		if got := resolvText(in, servers); got != want {
 			t.Errorf("%q: %q, want %q", in, got, want)
 		}
+	}
+}
+
+func skipRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes in a read-only folder")
+	}
+}
+
+// locked makes /etc/resolv.conf impossible to replace, as chattr +i does.
+func (f *fake) locked(on bool) {
+	mode := os.FileMode(0o755)
+	if on {
+		mode = 0o555
+	}
+	if err := os.Chmod(filepath.Join(f.root, "etc"), mode); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *fake) count(prefix string) int {
+	n := 0
+	for _, c := range f.commands() {
+		if strings.HasPrefix(c, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestIfupdownAFileThatCannotBeReplacedNeverLeavesTheCardDown(t *testing.T) {
+	skipRoot(t)
+	f := ifupdownBox(t)
+	t.Cleanup(func() { f.locked(false) })
+	m, _ := f.manager()
+	f.locked(true)
+	_, err := m.Apply(context.Background(), "ens3", []byte(staticBody), false)
+	if r := refusal(t, err); r.Code != "apply_failed" || !strings.Contains(r.Detail, "resolv.conf") || f.count("ifdown") != 0 || m.Open() {
+		t.Errorf("found before the card goes down: %+v", r)
+	}
+	// it becomes so during the trial
+	f.locked(false)
+	started := mustApply(t, m, staticBody)
+	f.locked(true)
+	f.resetCalls()
+	if err := m.Revert(context.Background(), started.ID, EndAsked, nil); err == nil || f.count("ifdown") != 0 || len(f.addrs["ens3"]) != 1 || !m.Open() {
+		t.Errorf("the box stays reachable and the trial open: %v %+v", err, f.addrs)
+	}
+	f.locked(false)
+	if err := m.Revert(context.Background(), started.ID, EndAsked, nil); err != nil || m.Open() {
+		t.Error(err)
+	}
+}
+
+// a script of if-up.d that fails the second time it runs: ifup fails, the card is fine
+func TestIfupdownAScriptThatFailsDoesNotKeepTheTrialOpen(t *testing.T) {
+	for name, interfaces := range map[string]string{
+		"DHCP":                    debianInterfaces,
+		"fixed":                   "auto ens3\niface ens3 inet static\n  address 10.0.2.15/24\n  gateway 10.0.2.2\n",
+		"fixed without a gateway": "auto ens3\niface ens3 inet static\n  address 10.0.2.15/24\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := ifupdownBox(t)
+			f.write("/etc/network/interfaces", interfaces)
+			m, _ := f.manager()
+			started := mustApply(t, m, staticBody)
+			dynamic := f.dynamic
+			f.dynamic = func(line string) (string, error, bool) {
+				out, err, ok := dynamic(line)
+				if strings.HasPrefix(line, "systemd-run --scope") {
+					err = errors.New("run-parts: exit status 1")
+				}
+				return out, err, ok
+			}
+			if err := m.Revert(context.Background(), started.ID, EndAsked, nil); err != nil || m.Open() {
+				t.Errorf("%v, open %v", err, m.Open())
+			}
+			if got, _ := f.readFile("/etc/network/interfaces"); got != interfaces || f.addrs["ens3"][0].String() != "10.0.2.15/24" {
+				t.Errorf("%s %+v", got, f.addrs)
+			}
+		})
+	}
+}
+
+// the apply fails and so do the first reverts: the core goes on by itself
+func TestAnApplyThatFailsIsRevertedUntilItWorks(t *testing.T) {
+	f := ifupdownBox(t)
+	fixed := "auto ens3\niface ens3 inet static\n  address 10.0.2.15/24\n  gateway 10.0.2.2\n"
+	f.write("/etc/network/interfaces", fixed)
+	f.client, f.silentDHCP = false, true
+	m, _ := f.manager()
+	dynamic, failures := f.dynamic, 5
+	f.dynamic = func(line string) (string, error, bool) {
+		if got, _ := f.readFile("/etc/network/interfaces"); strings.HasPrefix(line, "systemd-run --scope") && got == fixed && failures > 0 {
+			failures--
+			return "", errors.New("ifup: exit status 1"), true
+		}
+		return dynamic(line)
+	}
+	_, err := m.Apply(context.Background(), "ens3", []byte(`{"method":"dhcp"}`), false)
+	if r := refusal(t, err); r.Code != "apply_failed" || failures != 0 || m.Open() || m.LastTrial().Reason != EndApplyFailed || f.addrs["ens3"][0].String() != "10.0.2.15/24" {
+		t.Errorf("%+v, %d failures left, %+v, %+v", r, failures, m.LastTrial(), f.addrs)
+	}
+}
+
+// the card was unplugged: its files are put back all the same
+func TestIfupdownTheCardIsGone(t *testing.T) {
+	f := ifupdownBox(t)
+	m, _ := f.manager()
+	started := mustApply(t, m, staticBody)
+	f.write("/run/network/ifstate", "lo=lo\n")
+	delete(f.addrs, "ens3")
+	f.dynamic = func(string) (string, error, bool) { return "", errors.New("Cannot find device"), true }
+	_ = m.Revert(context.Background(), started.ID, EndAsked, nil)
+	if got, _ := f.readFile("/etc/network/interfaces"); got != debianInterfaces {
+		t.Errorf("%s", got)
+	}
+}
+
+func TestIfupdownKeepsWhatAPersonWroteDuringTheTrial(t *testing.T) {
+	f := ifupdownBox(t)
+	m, _ := f.manager()
+	started := mustApply(t, m, staticBody)
+	now, _ := f.readFile("/etc/network/interfaces")
+	f.write("/etc/network/interfaces", now+"# mine\n")
+	if err := m.Revert(context.Background(), started.ID, EndAsked, nil); err != nil {
+		t.Fatal(err)
+	}
+	saved, _ := os.ReadFile(m.file("edited-interfaces"))
+	if got, _ := f.readFile("/etc/network/interfaces"); got != debianInterfaces || string(saved) != now+"# mine\n" || !strings.Contains(m.LastTrial().Error, "edited-interfaces") {
+		t.Errorf("%s\nsaved: %s\n%+v", got, saved, m.LastTrial())
+	}
+}
+
+// the backup timer waited for the lock while a slow apply ended: the trial has its two minutes from then
+func TestTheTimerDoesNotCutATrialThatJustBegan(t *testing.T) {
+	f := ifupdownBox(t)
+	m, clock := f.manager()
+	started := mustApply(t, m, staticBody)
+	if err := m.Revert(context.Background(), started.ID, EndTimeout, nil); !errors.Is(err, errNotDue) || !m.Open() {
+		t.Errorf("%v", err)
+	}
+	from := clock.Now()
+	if err := m.ReverterRun(context.Background(), started.ID); err != nil || m.Open() || clock.Now().Sub(from) < TrialSeconds*time.Second {
+		t.Errorf("%v after %s", err, clock.Now().Sub(from))
+	}
+}
+
+// the core or the machine stops at each step of the change and of the way back
+func TestIfupdownCutAtEveryStep(t *testing.T) {
+	fixed := "auto ens3\niface ens3 inet static\n  address 10.0.2.15/24\n  gateway 10.0.2.2\n"
+	for name, c := range map[string]struct{ interfaces, body string }{"to fixed": {debianInterfaces, staticBody}, "to DHCP": {fixed, `{"method":"dhcp"}`}} {
+		for _, restart := range []bool{false, true} {
+			for step := 0; step < 8; step++ {
+				f := ifupdownBox(t)
+				f.write("/etc/network/interfaces", c.interfaces)
+				f.client = c.interfaces == debianInterfaces
+				m, _ := f.manager()
+				started, err := m.begin(context.Background(), "ens3", []byte(c.body), true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dynamic, n := f.dynamic, 0
+				cut := func() { // each command that acts on the card is cut before it runs, then after
+					if n == step {
+						n++
+						panic("cut")
+					}
+					n++
+				}
+				f.dynamic = func(line string) (string, error, bool) {
+					if line != "ifdown ens3" && !strings.HasPrefix(line, "systemd-run --scope") {
+						return dynamic(line)
+					}
+					cut()
+					out, err, ok := dynamic(line)
+					cut()
+					return out, err, ok
+				}
+				func() {
+					defer func() { _ = recover() }()
+					_ = m.applyNow(context.Background(), started.ID)
+					_ = m.Revert(context.Background(), started.ID, EndAsked, nil)
+				}()
+				f.dynamic = dynamic
+				if restart { // the boot brings the card up with the file it finds
+					f.write("/run/network/ifstate", "")
+					f.client = false
+					delete(f.addrs, "ens3")
+					_, _, _ = dynamic("systemd-run --scope --quiet ifup ens3")
+				}
+				m2, _ := f.manager()
+				m2.RecoverAtStart(context.Background())
+				got, _ := f.readFile("/etc/network/interfaces")
+				if got != c.interfaces || m2.Open() || len(f.addrs["ens3"]) != 1 || f.addrs["ens3"][0].String() != "10.0.2.15/24" || f.client != (c.interfaces == debianInterfaces) {
+					t.Errorf("%s, cut %d, restart %v: open %v, %+v, client %v\n%s", name, step, restart, m2.Open(), f.addrs, f.client, got)
+				}
+			}
+		}
+	}
+}
+
+func TestExecRunnerLimits(t *testing.T) {
+	if _, err := exec.LookPath("sleep"); err != nil {
+		t.Skip(err)
+	}
+	grace := outputGrace
+	outputGrace = 200 * time.Millisecond
+	defer func() { outputGrace = grace }()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	from := time.Now()
+	if _, err := ExecRunner(ctx, "sleep", "20"); err == nil || time.Since(from) > 5*time.Second {
+		t.Errorf("a limit of its own: %v after %s", err, time.Since(from))
+	}
+	// the test needs a program that leaves a daemon with its output, which a shell gives
+	if out, err := ExecRunner(context.Background(), "sh", "-c", "echo up; sleep 20 &"); err != nil || out != "up\n" {
+		t.Errorf("a daemon that keeps the output is no failure: %q %v", out, err)
 	}
 }

@@ -447,7 +447,7 @@ func TestNetplanTrialRevertsAtTheDeadline(t *testing.T) {
 		t.Errorf("status %+v %v", st, err)
 	}
 	f.resetCalls()
-	m.watch(context.Background(), started.ID)
+	m.watch(context.Background(), started.ID, EndTimeout)
 	if _, ok := f.readFile("/etc/netplan/90-recasaos-ens3.yaml"); ok {
 		t.Error("our file is gone after the revert")
 	}
@@ -793,7 +793,8 @@ func TestNetworkManagerTrialFullRevert(t *testing.T) {
 }
 
 func TestNoShell(t *testing.T) {
-	allowed := map[string]bool{"systemctl": true, "nmcli": true, "networkctl": true, "netplan": true, "resolvectl": true, "systemd-run": true}
+	allowed := map[string]bool{"systemctl": true, "nmcli": true, "networkctl": true, "netplan": true, "resolvectl": true, "systemd-run": true,
+		"ifup": true, "ifdown": true, "ifquery": true, "dhcpcd": true, "dhclient": true, "ip": true}
 	f := netplanBox(t)
 	m, _ := f.manager()
 	if started, err := m.Apply(context.Background(), "ens3", []byte(staticBody), false); err == nil {
@@ -804,7 +805,11 @@ func TestNoShell(t *testing.T) {
 	if started, err := m2.Apply(context.Background(), "ens3", []byte(staticBody), false); err == nil {
 		_, _ = m2.Keep(context.Background(), started.ID, started.Code)
 	}
-	for _, c := range append(f.commands(), g.commands()...) {
+	h := ifupdownBox(t)
+	m3, _ := h.manager()
+	started := mustApply(t, m3, staticBody)
+	_ = m3.Revert(context.Background(), started.ID, EndAsked, nil)
+	for _, c := range append(append(f.commands(), g.commands()...), h.commands()...) {
 		if name := strings.Fields(c)[0]; !allowed[name] {
 			t.Errorf("runs %s", c)
 		}

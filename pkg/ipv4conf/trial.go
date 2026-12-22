@@ -53,6 +53,8 @@ type journal struct {
 	Applied bool `json:"applied,omitempty"`
 	// Touched is set just before ifupdown takes the card down: until then there is nothing to put back
 	Touched bool `json:"touched,omitempty"`
+	// Note goes in the record of the trial's end
+	Note string `json:"-"`
 }
 
 // copied is a file the change touches, copied byte for byte before.
@@ -169,6 +171,7 @@ func (m *Manager) Apply(ctx context.Context, iface string, body []byte, async bo
 		return started, nil
 	}
 	if err := m.applyNow(ctx, started.ID); err != nil {
+		m.watch(ctx, started.ID, EndApplyFailed) // the revert may have failed too
 		r := conflict("apply_failed")
 		r.Detail = err.Error()
 		return nil, r
@@ -452,7 +455,9 @@ func (m *Manager) applyNow(ctx context.Context, id string) error {
 	case ManagerNetworkManager:
 		_, err = m.sys.run(ctx, "nmcli", "connection", "up", j.NMUUID)
 	case ManagerIfupdown:
-		err = m.applyIfupdown(ctx, id)
+		if err = m.applyIfupdown(ctx, id); err == nil {
+			return nil
+		}
 	}
 	if err != nil {
 		_ = m.Revert(context.Background(), id, EndApplyFailed, err)
@@ -475,14 +480,15 @@ func (m *Manager) applyNow(ctx context.Context, id string) error {
 
 // applyAndWatch applies, then reverts at the deadline unless the trial was kept.
 func (m *Manager) applyAndWatch(ctx context.Context, id string) {
+	reason := EndTimeout
 	if err := m.applyNow(ctx, id); err != nil {
-		return
+		reason = EndApplyFailed // it went back at once; if that failed, again until it does
 	}
-	m.watch(ctx, id)
+	m.watch(ctx, id, reason)
 }
 
 // watch waits for the deadline of the trial that is open and reverts it; a revert that fails is tried again.
-func (m *Manager) watch(ctx context.Context, id string) {
+func (m *Manager) watch(ctx context.Context, id, reason string) {
 	for attempt := 0; attempt < 30; attempt++ {
 		j, err := m.readJournal(pendingFile)
 		if err != nil || j.ID != id {
@@ -493,7 +499,7 @@ func (m *Manager) watch(ctx context.Context, id string) {
 			<-m.wait(left)
 			continue
 		}
-		if err := m.Revert(ctx, id, EndTimeout, nil); err == nil || errors.Is(err, errNoTrial) {
+		if err := m.Revert(ctx, id, reason, nil); err == nil || errors.Is(err, errNoTrial) {
 			return
 		}
 		<-m.wait(20 * time.Second)
@@ -592,6 +598,9 @@ func (m *Manager) Revert(ctx context.Context, id, reason string, cause error) er
 	}
 	if id != "" && j.ID != id {
 		return errNoTrial
+	}
+	if reason == EndTimeout && name == pendingFile && m.clock().Before(j.Deadline) {
+		return errNotDue // the apply ended while this waited for the lock
 	}
 	return m.revertLocked(ctx, j, name, reason, cause)
 }
@@ -765,20 +774,19 @@ func (m *Manager) finishKept() {
 // ReverterRun is the backup timer's process: it waits for the deadline if it is not passed yet, then
 // reverts, unless the trial was kept meanwhile.
 func (m *Manager) ReverterRun(ctx context.Context, id string) error {
-	for {
-		j, err := m.readJournal(pendingFile)
-		if err != nil || j.ID != id {
-			break
+	var err error
+	for attempt := 0; attempt < 30; attempt++ {
+		if j, rerr := m.readJournal(pendingFile); rerr == nil && j.ID == id {
+			if left := j.Deadline.Sub(m.clock()); left > 0 {
+				<-m.wait(left)
+			}
 		}
-		left := j.Deadline.Sub(m.clock())
-		if left <= 0 {
-			break
+		if err = m.Revert(ctx, id, EndTimeout, nil); err == nil || errors.Is(err, errNoTrial) {
+			return nil
 		}
-		<-m.wait(left)
-	}
-	err := m.Revert(ctx, id, EndTimeout, nil)
-	if errors.Is(err, errNoTrial) {
-		return nil
+		if !errors.Is(err, errNotDue) {
+			<-m.wait(20 * time.Second)
+		}
 	}
 	return err
 }
@@ -787,6 +795,9 @@ func (m *Manager) record(j *journal, state, reason string, cause error) {
 	last := Last{ID: j.ID, Iface: j.Iface, State: state, Reason: reason, At: m.clock().UTC(), Old: j.Old, New: j.New, CodeHash: j.CodeHash}
 	if cause != nil {
 		last.Error = cause.Error()
+	}
+	if j.Note != "" {
+		last.Error = strings.TrimSpace(last.Error + " " + j.Note)
 	}
 	if b, err := json.Marshal(last); err == nil {
 		_ = writeAtomic(m.file(lastFile), b, 0o600)

@@ -243,7 +243,7 @@ func (s *system) ifupdownVariant() bool {
 // ifupdownClaims says whether ifupdown holds a card. A card another manager holds counts as ifupdown's too when
 // ifupdown is told to bring it up at the next start: the two would fight over it.
 func (s *system) ifupdownClaims(name string, held bool) bool {
-	if _, up := s.ifstate(name); up {
+	if _, up := s.ifstate(name); up && (!held || len(s.interfaces().inet(name)) > 0) {
 		return true
 	}
 	if held {
@@ -568,6 +568,9 @@ func (m *Manager) writeIfupdown(ctx context.Context, card *Iface, j *journal, st
 			return err
 		}
 	}
+	if err := m.canReplace(j); err != nil {
+		return err
+	}
 	return m.writeJournal(pendingFile, j)
 }
 
@@ -621,49 +624,89 @@ func (m *Manager) applyIfupdown(ctx context.Context, id string) error {
 	if !m.hasAddress(ctx, j.Iface, j.New, start) {
 		return errors.New("the card got no IPv4 address")
 	}
-	return nil
+	// under the same lock: the backup timer that waits for it finds the new deadline
+	j.Applied, j.Deadline = true, m.clock().Add(TrialSeconds*time.Second)
+	return m.writeJournal(pendingFile, j)
 }
 
-// restoreIfupdown brings the old setting back, from wherever the change stopped.
+// restoreIfupdown brings the old setting back, from wherever the change stopped. Once the card is down it always
+// brings it up again, whatever fails in between: a card left down is a box nobody reaches.
 func (m *Manager) restoreIfupdown(ctx context.Context, j *journal) error {
 	if !j.Touched {
 		return nil // the card and its files are as they were
 	}
+	if err := m.canReplace(j); err != nil {
+		return err // before the card goes down: the box stays where it can be reached
+	}
 	m.settle(ctx, j.Iface)
 	var force []string
 	if _, up := m.sys.ifstate(j.Iface); !up || m.ifdown(ctx, j.Iface) != nil {
-		// ifup failed or never ran: ifdown has nothing to go by
+		// ifup failed or never ran: ifdown has nothing to go by. None of these may be possible, the card gone included
 		switch j.Client {
 		case "dhclient":
 			_, _ = m.sys.run(ctx, "dhclient", "-4", "-x", "-pf", "/run/dhclient."+j.Iface+".pid", j.Iface)
 		case "dhcpcd":
 			_, _ = m.sys.run(ctx, "dhcpcd", "-k", j.Iface)
 		}
-		if _, err := m.sys.run(ctx, "ip", "-4", "addr", "flush", "dev", j.Iface); err != nil {
-			return err
-		}
+		_, _ = m.sys.run(ctx, "ip", "-4", "addr", "flush", "dev", j.Iface)
+		_, _ = m.sys.run(ctx, "ip", "link", "set", "dev", j.Iface, "down")
 		force = []string{"--force"}
 	}
 	m.resetIPv6(j)
-	if _, err := m.restoreFiles(j); err != nil {
-		return err
-	}
+	m.saveEdited(j)
+	_, filesErr := m.restoreFiles(j)
 	start := m.clock()
 	err := m.ifup(ctx, j.Iface, ifdownTime, force...)
-	if j.Old.Method != MethodStatic {
-		if err == nil { // the client is back; a router that does not answer gives no address, and that is no failure
+	// the card tells whether the setting is back, not ifup: a script of /etc/network/if-up.d that fails when it runs
+	// again would keep the trial open for ever
+	if err == nil || m.hasAddress(ctx, j.Iface, j.Old, start) {
+		err = nil
+		if j.Old.Method != MethodStatic {
+			// the client is back; a router that does not answer gives no address, and that is no failure
 			m.hasAddress(ctx, j.Iface, j.Old, start)
+		} else if !m.hasAddress(ctx, j.Iface, j.Old, start) {
+			err = fmt.Errorf("%s does not have %s back", j.Iface, j.Old.Address)
+		} else if via, ok := m.sys.defaultRoute()[j.Iface]; j.Old.Gateway != "" && (!ok || via.gateway.String() != j.Old.Gateway) {
+			err = fmt.Errorf("%s does not have its gateway %s back", j.Iface, j.Old.Gateway)
 		}
-		return err
 	}
-	if !m.hasAddress(ctx, j.Iface, j.Old, start) {
-		return errors.Join(err, fmt.Errorf("%s does not have %s back", j.Iface, j.Old.Address))
+	return errors.Join(filesErr, err)
+}
+
+// canReplace writes each file of the trial again as it is: one that cannot be replaced (an immutable resolv.conf, a
+// full disk) is found while the card is up.
+func (m *Manager) canReplace(j *journal) error {
+	for _, c := range j.Copies {
+		b, err := os.ReadFile(m.sys.path(c.Path))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err == nil {
+			err = writeAtomic(m.sys.path(c.Path), b, c.Mode)
+		}
+		if err != nil {
+			return fmt.Errorf("%s cannot be replaced: %w", c.Path, err)
+		}
 	}
-	// a script of /etc/network/if-up.d that always fails must not keep the trial open: the route tells
-	if err != nil && m.sys.defaultRoute()[j.Iface].gateway.String() == j.Old.Gateway {
-		return nil
+	return nil
+}
+
+// saveEdited keeps what a person wrote in the card's file during the trial, which the old text is about to replace.
+func (m *Manager) saveEdited(j *journal) {
+	c := j.Copies[0]
+	now, err := os.ReadFile(m.sys.path(c.Path))
+	if err != nil {
+		return
 	}
-	return err
+	for _, name := range []string{c.Backup, c.New} {
+		if b, err := os.ReadFile(filepath.Join(m.file(j.ID), name)); err == nil && string(b) == string(now) {
+			return
+		}
+	}
+	to := m.file("edited-" + path.Base(c.Path))
+	if writeAtomic(to, now, 0o600) == nil {
+		j.Note = "what " + c.Path + " had when the old setting came back is kept in " + to
+	}
 }
 
 func (m *Manager) ifdown(ctx context.Context, iface string) error {

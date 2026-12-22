@@ -165,6 +165,9 @@ func conflict(code string) *Refusal {
 // errNoTrial is the one answer for no trial, a wrong id and a wrong code.
 var errNoTrial = &Refusal{Status: http.StatusNotFound, Code: "no_trial"}
 
+// errNotDue is a revert at the deadline of a trial whose deadline moved: the apply had only just ended.
+var errNotDue = &Refusal{Status: http.StatusConflict, Code: "not_due"}
+
 // static is a validated static setting.
 type static struct {
 	addr    netip.Addr
