@@ -30,6 +30,9 @@ type fake struct {
 	taken   bool
 	// failPrefix fails every command that starts with it
 	failPrefix string
+	// ifupdown: a program that acts on the files, the DHCP client running, a DHCP server that does not answer
+	dynamic            func(line string) (string, error, bool)
+	client, silentDHCP bool
 }
 
 func newFake(t *testing.T) *fake {
@@ -55,6 +58,11 @@ func (f *fake) run(_ context.Context, name string, args ...string) (string, erro
 	}
 	if ok {
 		return h()
+	}
+	if f.dynamic != nil {
+		if out, err, ok := f.dynamic(line); ok {
+			return out, err
+		}
 	}
 	return "", nil
 }
@@ -333,16 +341,6 @@ func TestDetectRefusals(t *testing.T) {
 			}
 		})
 	}
-	t.Run("ifupdown", func(t *testing.T) {
-		f := newFake(t)
-		f.card("enp1s0", "aa:bb:cc:dd:ee:ff")
-		f.write("/etc/network/interfaces", "auto enp1s0\niface enp1s0 inet dhcp\n")
-		f.write("/run/network/ifstate", "lo=lo\nenp1s0=enp1s0\n")
-		m, _ := f.manager()
-		if it := card(t, m, "enp1s0"); it.Editable || it.Manager != ManagerIfupdown || it.Reason != ReasonManagerUnsupported {
-			t.Errorf("%+v", it)
-		}
-	})
 	t.Run("no manager", func(t *testing.T) {
 		f := newFake(t)
 		f.card("enp1s0", "aa:bb:cc:dd:ee:ff")
@@ -449,7 +447,7 @@ func TestNetplanTrialRevertsAtTheDeadline(t *testing.T) {
 		t.Errorf("status %+v %v", st, err)
 	}
 	f.resetCalls()
-	m.watch(context.Background(), started.ID)
+	m.watch(context.Background(), started.ID, EndTimeout)
 	if _, ok := f.readFile("/etc/netplan/90-recasaos-ens3.yaml"); ok {
 		t.Error("our file is gone after the revert")
 	}
@@ -795,7 +793,8 @@ func TestNetworkManagerTrialFullRevert(t *testing.T) {
 }
 
 func TestNoShell(t *testing.T) {
-	allowed := map[string]bool{"systemctl": true, "nmcli": true, "networkctl": true, "netplan": true, "resolvectl": true, "systemd-run": true}
+	allowed := map[string]bool{"systemctl": true, "nmcli": true, "networkctl": true, "netplan": true, "resolvectl": true, "systemd-run": true,
+		"ifup": true, "ifdown": true, "ifquery": true, "dhcpcd": true, "dhclient": true, "ip": true}
 	f := netplanBox(t)
 	m, _ := f.manager()
 	if started, err := m.Apply(context.Background(), "ens3", []byte(staticBody), false); err == nil {
@@ -806,7 +805,11 @@ func TestNoShell(t *testing.T) {
 	if started, err := m2.Apply(context.Background(), "ens3", []byte(staticBody), false); err == nil {
 		_, _ = m2.Keep(context.Background(), started.ID, started.Code)
 	}
-	for _, c := range append(f.commands(), g.commands()...) {
+	h := ifupdownBox(t)
+	m3, _ := h.manager()
+	started := mustApply(t, m3, staticBody)
+	_ = m3.Revert(context.Background(), started.ID, EndAsked, nil)
+	for _, c := range append(append(f.commands(), g.commands()...), h.commands()...) {
 		if name := strings.Fields(c)[0]; !allowed[name] {
 			t.Errorf("runs %s", c)
 		}
