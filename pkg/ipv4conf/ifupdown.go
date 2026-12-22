@@ -35,7 +35,6 @@ const (
 // ifupCard is what the writer needs of a card ifupdown holds.
 type ifupCard struct {
 	file       string
-	text       string // of the file, when the stanza was read
 	stanza     stanza
 	client     string // the DHCP client ifupdown starts, or ""
 	resolvconf bool   // the resolvconf package reads dns-nameservers; otherwise /etc/resolv.conf is a plain file
@@ -46,6 +45,7 @@ type option struct{ key, value string }
 // stanza is an "iface" stanza: the lines [start, end) of its file, end being after its last option.
 type stanza struct {
 	file, name, family, method string
+	text                       string // of the file as it was parsed: start and end are positions in it
 	start, end                 int
 	options                    []option
 	odd                        bool // an inherits, or a line continued on the next
@@ -103,7 +103,7 @@ func (t *interfaces) parse(read func(string) (string, bool), expand func(string,
 		rest := strings.TrimSpace(strings.TrimPrefix(line, w[0]))
 		switch {
 		case w[0] == "iface":
-			s := stanza{file: file, start: start, end: i + 1, odd: i > start || len(w) != 4}
+			s := stanza{file: file, text: text, start: start, end: i + 1, odd: i > start || len(w) != 4}
 			for n, field := range []*string{&s.name, &s.family, &s.method} {
 				if len(w) > n+1 {
 					*field = w[n+1]
@@ -313,7 +313,7 @@ func (s *system) manageIfupdown(ctx context.Context, it *Iface) {
 	mine := tree.inet(it.Name)
 	for _, st := range mine {
 		// Debian's cloud images declare the card twice: cloud-init's file, and one made for it under /run
-		if b, _ := os.ReadFile(s.path(st.file)); strings.Contains(string(b), "cloud-init") || strings.HasPrefix(path.Base(st.file), "50-cloud-init") {
+		if strings.Contains(st.text, "cloud-init") || strings.HasPrefix(path.Base(st.file), "50-cloud-init") {
 			it.CloudInit, it.Reason = true, ReasonInterfacesCloudInit
 			return
 		}
@@ -374,16 +374,12 @@ func (s *system) manageIfupdown(ctx context.Context, it *Iface) {
 			return // the file was changed since the card came up
 		}
 	}
-	text, err := os.ReadFile(s.path(st.file))
-	if err != nil {
-		return
-	}
 	// ifupdown's own reading of the files is the authority on ours
 	if got, err := s.ifquery(ctx, it.Name); err != nil || !got.is(want) {
 		return
 	}
 
-	card := &ifupCard{file: st.file, text: string(text), stanza: st, client: client}
+	card := &ifupCard{file: st.file, stanza: st, client: client}
 	info, err := os.Lstat(s.path(resolvConf))
 	switch {
 	case s.active(ctx, "systemd-resolved") || err != nil:
@@ -549,7 +545,7 @@ func (m *Manager) writeIfupdown(ctx context.Context, card *Iface, j *journal, st
 	if err != nil {
 		return err
 	}
-	if string(old) != card.ifup.text {
+	if string(old) != card.ifup.stanza.text {
 		return fmt.Errorf("%s changed meanwhile", card.ifup.file)
 	}
 	if err := stage(0, editStanza(string(old), card.ifup.stanza, st, card.ifup.resolvconf)); err != nil {

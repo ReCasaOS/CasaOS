@@ -53,6 +53,8 @@ type journal struct {
 	Applied bool `json:"applied,omitempty"`
 	// Touched is set just before ifupdown takes the card down: until then there is nothing to put back
 	Touched bool `json:"touched,omitempty"`
+	// Cause is why the apply failed, for the record: the revert that works may come tries, or a restart, later
+	Cause string `json:"cause,omitempty"`
 	// Note goes in the record of the trial's end
 	Note string `json:"note,omitempty"`
 }
@@ -549,7 +551,7 @@ func (m *Manager) Keep(ctx context.Context, id, code string) (*Status, error) {
 		return nil, err
 	}
 	m.stopTimer(ctx, j.ID)
-	m.record(j, "kept", EndKept, nil)
+	m.record(j, "kept", EndKept)
 	m.dropJournal(j, keptFile)
 	return &Status{State: "kept"}, nil
 }
@@ -622,11 +624,15 @@ func (m *Manager) revertLocked(ctx context.Context, j *journal, from, reason str
 			return err
 		}
 	}
+	if cause != nil && j.Cause == "" {
+		j.Cause = cause.Error()
+		_ = m.writeJournal(revertingFile, j) // without it only the record is poorer
+	}
 	if err := m.restore(ctx, j); err != nil {
 		return err
 	}
 	m.stopTimer(ctx, j.ID)
-	m.record(j, "reverted", reason, cause)
+	m.record(j, "reverted", reason)
 	m.dropJournal(j, revertingFile)
 	return nil
 }
@@ -774,7 +780,7 @@ func (m *Manager) finishKept() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if j, err := m.readJournal(keptFile); err == nil {
-		m.record(j, "kept", EndKept, nil)
+		m.record(j, "kept", EndKept)
 		m.dropJournal(j, keptFile)
 	}
 }
@@ -799,14 +805,9 @@ func (m *Manager) ReverterRun(ctx context.Context, id string) error {
 	return err
 }
 
-func (m *Manager) record(j *journal, state, reason string, cause error) {
+func (m *Manager) record(j *journal, state, reason string) {
 	last := Last{ID: j.ID, Iface: j.Iface, State: state, Reason: reason, At: m.clock().UTC(), Old: j.Old, New: j.New, CodeHash: j.CodeHash}
-	if cause != nil {
-		last.Error = cause.Error()
-	}
-	if j.Note != "" {
-		last.Error = strings.TrimSpace(last.Error + " " + j.Note)
-	}
+	last.Error = strings.TrimSpace(j.Cause + " " + j.Note)
 	if b, err := json.Marshal(last); err == nil {
 		_ = writeAtomic(m.file(lastFile), b, 0o600)
 	}

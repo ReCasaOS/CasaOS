@@ -625,6 +625,37 @@ func TestIfupdownACardThatIsDownComesUpEvenIfItsFilesCannotBeWritten(t *testing.
 	}
 }
 
+// the file is read once: the text kept is the one the stanza's positions are in, whatever the file has become
+func TestIfupdownFileChangedWhileTheCardIsRead(t *testing.T) {
+	f := ifupdownBox(t)
+	m, _ := f.manager()
+	reads := 0
+	tree := parseInterfaces(func(string) (string, bool) {
+		if reads++; reads > 1 {
+			return "auto lo\n", true
+		}
+		return debianInterfaces, true
+	}, func(string, bool) ([]string, bool) { return nil, true }, interfacesFile)
+	if s := tree.inet("ens3"); len(s) != 1 || s[0].text != debianInterfaces || reads != 1 {
+		t.Fatalf("%d reads, %+v", reads, s)
+	}
+	dynamic := f.dynamic
+	f.dynamic = func(line string) (string, error, bool) {
+		out, err, ok := dynamic(line)
+		if line == "ifquery ens3" { // the first thing the box does once the files are parsed
+			f.write("/etc/network/interfaces", "auto lo\n")
+		}
+		return out, err, ok
+	}
+	_, err := m.Apply(context.Background(), "ens3", []byte(staticBody), false)
+	if r := refusal(t, err); r.Code != "apply_failed" || !strings.Contains(r.Detail, "changed meanwhile") || f.count("ifdown") != 0 || m.Open() {
+		t.Errorf("%+v", r)
+	}
+	if got, _ := f.readFile("/etc/network/interfaces"); got != "auto lo\n" {
+		t.Errorf("what the person wrote stays: %q", got)
+	}
+}
+
 func TestIfupdownFileChangedSinceItWasRead(t *testing.T) {
 	f := ifupdownBox(t)
 	m, _ := f.manager()
@@ -852,6 +883,10 @@ func TestTheCommandSaysThatItIsTryingAgain(t *testing.T) {
 		}
 		if len(*tries) != failures+1 {
 			t.Fatalf("%d tries", len(*tries))
+		}
+		// the record keeps why the change failed, once, however many tries the way back took
+		if last := m.LastTrial(); last.Reason != EndApplyFailed || last.Error != "the card got no IPv4 address" {
+			t.Errorf("%d failures: %+v", failures, last)
 		}
 		for i := 1; i < len(*tries); i++ { // 45 s for the address that does not come, then at most 20
 			if gap := (*tries)[i].Sub((*tries)[i-1]); gap > 70*time.Second {
