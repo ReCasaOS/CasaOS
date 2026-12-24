@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/ReCasaOS/CasaOS/common"
 	"github.com/ReCasaOS/CasaOS/pkg/netcheck"
 )
 
@@ -21,9 +22,11 @@ func CheckUpdateNetwork(ctx context.Context, tag string) netcheck.Result {
 		// version.json did not answer, or named no release: nothing to probe, and nothing to update to
 		return netcheck.Result{Status: netcheck.Unreachable, Reason: "no release is on offer: github.com may not answer", Probes: []netcheck.Probe{}}
 	}
-	return netcheck.Check(ctx, installerClient, netcheck.Sources{
-		Installer:   resolveReleaseInstallerURL(tag),
-		Lock:        installerReleaseBase + tag + "/components.lock",
-		PackageBase: uiReleaseBase,
-	})
+	src := netcheck.Sources{Installer: resolveReleaseInstallerURL(tag)}
+	// an installer of config's or the install check's own downloads what it chooses, not the
+	// release's packages: the check probes only that installer
+	if resolveUpdateInstallerURL() == common.FORK_UPDATE_URL {
+		src.Lock, src.PackageBase = installerReleaseBase+tag+"/components.lock", uiReleaseBase
+	}
+	return netcheck.Check(ctx, installerClient, src)
 }

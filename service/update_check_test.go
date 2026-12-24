@@ -35,3 +35,20 @@ func TestCheckUpdateNetworkWithoutRelease(t *testing.T) {
 		t.Fatalf("got %+v, asked %v", r, srv.paths())
 	}
 }
+
+// With the install check's installer (or config's), the check reads that installer alone: the
+// release's components.lock is not what that installer downloads, and a tag the check offers
+// (v99.0.0) has none.
+func TestCheckUpdateNetworkWithAnInstallerOfItsOwn(t *testing.T) {
+	srv, _ := newInstallerFixture(t, false)
+	srv.files["/check/install.sh"] = make([]byte, 70<<10)
+	t.Setenv(installerURLEnv, srv.URL+"/check/install.sh")
+
+	r := CheckUpdateNetwork(context.Background(), "v99.0.0")
+	if r.Status != netcheck.OK {
+		t.Fatalf("got %+v", r)
+	}
+	if got := srv.paths(); !slices.Equal(got, []string{"/check/install.sh"}) {
+		t.Fatalf("asked %v", got)
+	}
+}
