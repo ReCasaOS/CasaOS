@@ -196,11 +196,17 @@ func (a *AutoUpdate) checkRelease(ctx context.Context) bool {
 	}
 	f.unitActive, f.appsBusy = a.unitActive(), a.AppsBusy(ctx) || (a.Busy != nil && a.Busy())
 	v := decide(f)
-	if v.start && !a.networkFit(ctx, v.next.Version, now) {
-		return false
+	if v.start && a.NetworkCheck != nil {
+		if !a.networkFit(ctx, v.next.Version, now) {
+			return false
+		}
+		// the probes take up to half a minute: the switch, the window and the box are read again
+		f.now, f.state = a.Now(), a.load()
+		f.unitActive, f.appsBusy = a.unitActive(), a.AppsBusy(ctx) || (a.Busy != nil && a.Busy())
+		v = decide(f)
 	}
 	if v.start {
-		a.start(v.next.Version, now)
+		a.start(v.next.Version, f.now)
 	}
 	return v.start
 }

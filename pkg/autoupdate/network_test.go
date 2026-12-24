@@ -134,3 +134,29 @@ func TestAWindowAcrossMidnightKeepsTheNetworkRow(t *testing.T) {
 		t.Fatalf("skips %+v, want three nights in a row", got)
 	}
 }
+
+// What changed while the probes ran counts: automatic updates turned off, or the window over, starts nothing.
+func TestWhatChangedDuringTheNetworkCheckCounts(t *testing.T) {
+	for name, change := range map[string]func(a *AutoUpdate){
+		"turned off":       func(a *AutoUpdate) { off := false; _, _ = a.Update(Change{Enabled: &off}) },
+		"window over":      func(a *AutoUpdate) { a.Now = func() time.Time { return local("2026-09-24 05:00") } },
+		"an app operation": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, b := newBox(t)
+			saveState(t, a, on())
+			a.NetworkCheck = func(context.Context, string) error {
+				if change != nil {
+					change(a)
+				} else {
+					b.busy = true
+				}
+				return nil
+			}
+			a.Check(context.Background())
+			if len(b.started) != 0 {
+				t.Fatalf("started %v after the check", b.started)
+			}
+		})
+	}
+}
