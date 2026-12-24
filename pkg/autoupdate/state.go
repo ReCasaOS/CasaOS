@@ -16,6 +16,8 @@ const (
 	resultFailed    = "failed"
 	// resultRefused is told, never kept: an attempt whose installer was refused is kept as failed
 	resultRefused = "refused"
+	// resultNetwork is told, never kept: the third night in a row the network check held back
+	resultNetwork = "network"
 )
 
 // ErrWindow is a window_start or window_end that is not HH:MM, or a window
@@ -29,6 +31,8 @@ type State struct {
 	WindowEnd   string    `json:"window_end"`
 	Last        *Last     `json:"last,omitempty"`
 	Failures    *Failures `json:"failures,omitempty"`
+	// NetworkSkips counts the nights in a row the network check held the update back.
+	NetworkSkips *NetworkSkips `json:"network_skips,omitempty"`
 	// Modules is what the night saw of each module's update, by name.
 	Modules map[string]ModuleSeen `json:"modules,omitempty"`
 	// Withdrawn is each installed module version withdrawn from the catalogue that was told, kept
@@ -63,6 +67,13 @@ type Failures struct {
 	Count   int    `json:"count"`
 }
 
+// NetworkSkips is how many nights in a row the network check held the update back, and when the
+// last one was: that night is over for the update, as if attempted.
+type NetworkSkips struct {
+	Count int       `json:"count"`
+	Last  time.Time `json:"last"`
+}
+
 // defaults is a box that never chose: off, 03:00 to 05:00, nothing attempted.
 func defaults() State {
 	return State{WindowStart: "03:00", WindowEnd: "05:00"}
@@ -73,12 +84,17 @@ func (s State) window() window {
 	return w
 }
 
-// attempted is when the last attempt started, or the zero time.
+// attempted is when the last attempt started, or the network check last held one back, whichever
+// is later, or the zero time: the window lets one of them a night.
 func (s State) attempted() time.Time {
-	if s.Last == nil {
-		return time.Time{}
+	var t time.Time
+	if s.Last != nil {
+		t = s.Last.StartedAt
 	}
-	return s.Last.StartedAt
+	if s.NetworkSkips != nil && s.NetworkSkips.Last.After(t) {
+		t = s.NetworkSkips.Last
+	}
+	return t
 }
 
 // load reads autoupdate.json. No file is the defaults; a file that cannot be

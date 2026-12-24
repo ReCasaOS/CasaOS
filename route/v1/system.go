@@ -91,6 +91,21 @@ func SystemUpdate(ctx echo.Context) error {
 	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS)})
 }
 
+// SystemUpdateCheck says whether the addresses the update on offer downloads from answer, and how
+// fast (CasaOS#317): what the update window shows before Upgrade Now, which it never holds back.
+//
+// @Summary check the network before an update
+// @Produce application/json
+// @Tags sys
+// @Security ApiKeyAuth
+// @Success 200 {object} model.Result
+// @Router /sys/update/check [post]
+func SystemUpdateCheck(ctx echo.Context) error {
+	offered := service.OfferedCasaosVersion(service.MyService.Casa(), false)
+	result := service.CheckUpdateNetwork(ctx.Request().Context(), offered.Version)
+	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: result})
+}
+
 // @Summary check for operating system package updates
 // @Produce application/json
 // @Tags sys

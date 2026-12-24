@@ -9,13 +9,14 @@ import (
 
 // AutoUpdate is pkg/autoupdate's hook: an automatic update of release that
 // succeeded, failed, failed because its installer was refused (not signed, or not that
-// release), or failed a second time and paused.
+// release), failed a second time and paused, or held back three nights in a row by the network.
 func (h *Hub) AutoUpdate(result, release string) {
 	sentences := map[string]string{
 		"refused":   "The update to " + release + " was not installed: its installer is not signed by ReCasaOS.",
 		"succeeded": "ReCasaOS updated itself to " + release + ".",
 		"failed":    "The automatic update to " + release + " failed: it is tried again next night.",
 		"paused":    "The automatic update to " + release + " failed twice: it is paused until you resume it in the settings, or a newer release comes out.",
+		"network":   "The automatic update to " + release + " was held back three nights in a row: the download servers did not answer, or too slowly. It is tried again each night; the update window checks the network too.",
 	}
 	if sentence, known := sentences[result]; known {
 		// one key per result: a pause the next night is news, not a repeat of the failure
