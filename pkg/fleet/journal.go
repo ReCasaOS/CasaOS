@@ -62,6 +62,14 @@ const (
 	KindHandoverIn       = "handover_in"       // this box took the master role from Name
 	KindHandoverFollowed = "handover_followed" // this box follows a new master, Name
 	KindQueueFailed      = "queue_failed"      // given up: the box was back and did not take it, try after try (their action lines say why); Since when it was asked
+	KindSwarmOn          = "swarm_on"          // the master turned the cluster on; Text is the mode and the address (fleet 100.64.0.1, local 192.168.1.10)
+	KindSwarmOff         = "swarm_off"         // the master turned it off
+	KindSwarmJoin        = "swarm_join"        // a box joined (Status 200), or did not: Result is a reason (not_accepted, podman, other_swarm...), offline, timeout, failed or rotation_failed (the join tokens could not be renewed); Text why
+	KindSwarmRemoved     = "swarm_removed"     // the master took the box out of the cluster
+	KindSwarmLeft        = "swarm_left"        // the box left on its own (from the box itself, or by leaving the fleet), seen when it came back
+	KindSwarmToldLeave   = "swarm_told_leave"  // a box back after the cluster was turned off or the box removed was told to leave it
+	KindSwarmRole        = "swarm_role"        // the box's node is now Text: manager or worker
+	KindSwarmLabels      = "swarm_labels"      // the owner changed the box's free labels
 )
 
 // JournalEntry is one line. Never a body, a query or a key; of what a box sent,

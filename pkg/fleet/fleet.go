@@ -31,6 +31,8 @@ type Fleet struct {
 	Version     func() string                          // this box's ReCasaOS version, said in the hello
 	Offline     func(boxID, name string, offline bool) // the alerts hub's hook: a box gone, or back
 	Net         Net                                    // the private network; nil in New: callers go through PrivateNet
+	Swarm       SwarmEngine                            // the box's Docker engine, for the fleet's cluster (swarm.go)
+	LocalAddrs  func() ([]net.Addr, error)             // this box's own addresses: the cluster's local address is one of them
 	RelayAPI    *RelayClient                           // the relay's enrolment API; boxkey.json in the state directory
 	call        boxCaller                              // how the backup poller asks a box: Relay, replaced by tests
 
@@ -42,6 +44,7 @@ type Fleet struct {
 	Notifies      func() bool // whether the hub would send a Fleet alert anywhere: said by the page, never asked by the poller
 
 	mu      sync.Mutex         // master.json, member.json and tunnels
+	swarmMu sync.Mutex         // one change of the cluster at a time, on a master or a member: swarm.json, swarm-accept.json; taken after relayMu, before mu
 	relayMu sync.Mutex         // one master enable, disable, relay change or box enrolment/removal at a time; relay.json and master.json's relay fields written only under it; its network calls run outside mu
 	tunnels map[string]*tunnel // the live tunnel of each box, by id
 	linked  map[string]error   // per box id: nil = its key is linked at the relay, else the last SetBoxKey error (under mu)
@@ -84,14 +87,16 @@ func New(root string) *Fleet {
 		Gateway: func() (GatewayInfo, error) {
 			return ReadGatewayINI("/etc/casaos/gateway.ini", constants.DefaultDataPath)
 		},
-		Hostname: os.Hostname,
-		Version:  func() string { return "" },
-		Offline:  func(string, string, bool) {},
-		RelayAPI: &RelayClient{Dir: filepath.Join(root, StateDir)},
-		offline:  map[string]bool{},
-		tunnels:  map[string]*tunnel{},
-		linked:   map[string]error{},
-		restart:  make(chan struct{}, 1),
+		Hostname:   os.Hostname,
+		Version:    func() string { return "" },
+		Offline:    func(string, string, bool) {},
+		RelayAPI:   &RelayClient{Dir: filepath.Join(root, StateDir)},
+		Swarm:      newDockerEngine(filepath.Join(root, "/var/run/docker.sock")),
+		LocalAddrs: net.InterfaceAddrs,
+		offline:    map[string]bool{},
+		tunnels:    map[string]*tunnel{},
+		linked:     map[string]error{},
+		restart:    make(chan struct{}, 1),
 		// The box's own gateway over loopback: its self-signed certificate is not
 		// for 127.0.0.1, and nothing leaves the box. A redirect is not followed:
 		// it is returned as it is, so the internal secret never leaves loopback.

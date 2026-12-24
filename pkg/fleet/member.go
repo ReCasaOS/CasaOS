@@ -297,6 +297,14 @@ func (f *Fleet) Leave() error {
 	if member && st.Relay != "" {
 		f.leaving() // before member.json goes: the hook may ask ShareRelay
 	}
+	if member { // a box out of the fleet gives its master no more power over it
+		f.swarmMu.Lock()
+		if err := f.leaveOwnSwarm(st); err != nil {
+			f.Log("fleet: cannot leave the fleet's cluster; leave it from Docker", err)
+			f.clearAccept()
+		}
+		f.swarmMu.Unlock()
+	}
 	f.mu.Lock()
 	err := f.clearMember()
 	f.mu.Unlock()
@@ -553,7 +561,7 @@ func (f *Fleet) session(ctx context.Context, st MemberState) outcome {
 	if st.Next != nil {
 		nextGen = st.Next.Gen
 	}
-	if err := conn.WriteJSON(frame{T: "hello", Hostname: cut(hostname), Version: cut(f.Version()), WebScheme: scheme, WebPort: port, BoxKey: boxKey, NodeID: nodeID, Caps: []string{CapHandover}, NextGen: nextGen}); err != nil {
+	if err := conn.WriteJSON(frame{T: "hello", Hostname: cut(hostname), Version: cut(f.Version()), WebScheme: scheme, WebPort: port, BoxKey: boxKey, NodeID: nodeID, Caps: []string{CapHandover, CapSwarm}, NextGen: nextGen}); err != nil {
 		f.m.failed(err.Error())
 		return failed
 	}
