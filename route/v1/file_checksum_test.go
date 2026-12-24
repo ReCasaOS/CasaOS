@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"syscall"
 	"testing"
 
 	"github.com/labstack/echo/v4"
@@ -32,6 +33,9 @@ func TestFileChecksum(t *testing.T) {
 	if err := os.WriteFile(data+"/Kids/c.bin", content, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := syscall.Mkfifo(data+"/Kids/fifo", 0o600); err != nil {
+		t.Fatal(err)
+	}
 	sum := sha256.Sum256(content)
 	want := hex.EncodeToString(sum[:])
 
@@ -39,9 +43,12 @@ func TestFileChecksum(t *testing.T) {
 	for _, id := range []string{"1", "4"} {
 		rec := checksumOf(t, context.Background(), id, data+"/Kids/c.bin")
 		var res struct {
-			Data struct{ Checksum, Algorithm string }
+			Data struct {
+				Checksum, Algorithm string
+				Size                int
+			}
 		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || rec.Code != http.StatusOK || res.Data.Checksum != want || res.Data.Algorithm != "sha256" {
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || rec.Code != http.StatusOK || res.Data.Checksum != want || res.Data.Algorithm != "sha256" || res.Data.Size != len(content) {
 			t.Errorf("user %s: %d %s, want %s", id, rec.Code, rec.Body.String(), want)
 		}
 	}
@@ -52,6 +59,8 @@ func TestFileChecksum(t *testing.T) {
 	}{
 		"folder":                 {"1", data + "/Kids", http.StatusBadRequest},
 		"missing":                {"1", data + "/Kids/none", http.StatusNotFound},
+		"missing, as an account": {"4", data + "/Kids/none", http.StatusNotFound},
+		"a FIFO":                 {"1", data + "/Kids/fifo", http.StatusBadRequest},
 		"outside the roots":      {"1", data + "/../secret/key", http.StatusForbidden},
 		"another account's":      {"4", data + "/Other/o.txt", http.StatusForbidden},
 		"link out of its folder": {"4", data + "/Kids/out/o.txt", http.StatusForbidden},
