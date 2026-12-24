@@ -67,14 +67,17 @@ type Sources struct {
 // tag is a component's release tag: it goes into a URL.
 var tag = regexp.MustCompile(`^v\d+\.\d+\.\d+$`)
 
-// Check probes the installer, then one package. It takes at most three times ProbeTimeout.
+// Check probes the installer, then one package; with no Lock, the installer alone. It takes
+// at most three times ProbeTimeout.
 func Check(ctx context.Context, client *http.Client, src Sources) Result {
 	probes := []Probe{probe(ctx, client, "installer", src.Installer)}
-	packageURL, err := packageAddress(ctx, client, src)
-	if err != nil {
-		probes = append(probes, Probe{Name: "packages", Host: host(src.Lock), Status: Unreachable, Reason: err.Error()})
-	} else {
-		probes = append(probes, probe(ctx, client, "packages", packageURL))
+	if src.Lock != "" {
+		packageURL, err := packageAddress(ctx, client, src)
+		if err != nil {
+			probes = append(probes, Probe{Name: "packages", Host: host(src.Lock), Status: Unreachable, Reason: err.Error()})
+		} else {
+			probes = append(probes, probe(ctx, client, "packages", packageURL))
+		}
 	}
 	result := Result{Status: OK, Probes: probes}
 	for _, p := range probes {

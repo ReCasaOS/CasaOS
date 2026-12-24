@@ -166,3 +166,13 @@ func TestLockWithoutPackage(t *testing.T) {
 		t.Fatalf("got %+v", r)
 	}
 }
+
+// Without a Lock (an installer of its own, which downloads what it chooses), the installer alone.
+func TestInstallerAlone(t *testing.T) {
+	_, src := release(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) })
+	src.Lock = ""
+	r := Check(context.Background(), http.DefaultClient, src)
+	if r.Status != OK || len(r.Probes) != 1 || r.Probes[0].Name != "installer" {
+		t.Fatalf("got %+v", r)
+	}
+}
