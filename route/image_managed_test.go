@@ -13,6 +13,7 @@ var hostManagementRoutes = [][2]string{
 	{http.MethodGet, "/v1/sys/os/readiness"},
 	{http.MethodPost, "/v1/sys/os/upgrade/start"},
 	{http.MethodPost, "/v1/sys/update"},
+	{http.MethodPost, "/v1/sys/update/check"},
 	{http.MethodGet, "/v1/sys/packages"},
 	{http.MethodPost, "/v1/sys/packages/update"},
 	{http.MethodPost, "/v1/sys/docker/update"},

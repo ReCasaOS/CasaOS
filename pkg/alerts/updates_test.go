@@ -13,6 +13,7 @@ func TestAutomaticUpdatesAlerts(t *testing.T) {
 		"failed":    "The automatic update to v0.5.8 failed: it is tried again next night.",
 		"paused":    "The automatic update to v0.5.8 failed twice: it is paused until you resume it in the settings, or a newer release comes out.",
 		"refused":   "The update to v0.5.8 was not installed: its installer is not signed by ReCasaOS.",
+		"network":   "The automatic update to v0.5.8 was held back three nights in a row: the download servers did not answer, or too slowly. It is tried again each night; the update window checks the network too.",
 	} {
 		t.Run(result, func(t *testing.T) {
 			h, o, _ := newHub(t)

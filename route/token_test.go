@@ -67,6 +67,9 @@ func TestTheV1TokenInTheQueryIsTakenOnlyOnAGetAndNeverTheRefreshToken(t *testing
 		{"DELETE /v1/batch, the access token in the header", http.MethodDelete, "/v1/batch", "", access, false, http.StatusBadRequest},
 		{"POST /v1/sys/update, the access token in the query", http.MethodPost, update + "?token=" + access, "", "", false, http.StatusUnauthorized},
 		{"POST /v1/sys/update, the access token in the header", http.MethodPost, update, "", access, false, http.StatusOK},
+		// the check sends requests out: never reached here, where the tests have no network
+		{"POST /v1/sys/update/check, the access token in the query", http.MethodPost, update + "/check?token=" + access, "", "", false, http.StatusUnauthorized},
+		{"POST /v1/sys/update/check, the refresh token in the header", http.MethodPost, update + "/check", "", refresh, false, http.StatusUnauthorized},
 		{"PUT /v1/sys/autoupdate, the access token in the query", http.MethodPut, autoupdate + "?token=" + access, "{", "", false, http.StatusUnauthorized},
 		// past the token: the handler refuses the body
 		{"PUT /v1/sys/autoupdate, the access token in the header", http.MethodPut, autoupdate, "{", access, false, http.StatusBadRequest},

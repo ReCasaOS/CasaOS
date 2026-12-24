@@ -426,6 +426,8 @@ func registerHostManagement(v1SysGroup *echo.Group) {
 	v1SysGroup.POST("/os/upgrade/beta", v1.SetSystemOSUpgradeBeta, headerTokenOnly)
 
 	v1SysGroup.POST("/update", v1.SystemUpdate, headerTokenOnly)
+	// whether the addresses that update downloads from answer, and how fast: it sends requests out, so the token is the header's
+	v1SysGroup.POST("/update/check", v1.SystemUpdateCheck, headerTokenOnly)
 	// the channel the update button follows: releases, or pre-releases too (the night stays on releases)
 	v1SysGroup.GET("/update-channel", v1.GetUpdateChannel)
 	v1SysGroup.PUT("/update-channel", v1.PutUpdateChannel)

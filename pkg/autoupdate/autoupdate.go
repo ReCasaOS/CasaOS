@@ -94,6 +94,10 @@ type AutoUpdate struct {
 	// package update, an update of Docker, a package manager holding dpkg's lock.
 	// Nothing starts while it does.
 	Busy func() bool
+	// NetworkCheck, when set, says why the addresses the update of release downloads from are not
+	// fit, nil when they are (CasaOS#317). A night it holds back is not an attempt: logged and
+	// counted, the next night tries again, and the third night in a row is told (result "network").
+	NetworkCheck func(ctx context.Context, release string) error
 	// Notify, when set, hears how an attempt ended: succeeded, failed, or
 	// paused on its second failure. main sets it to the push alerts' hook.
 	Notify func(result, version string)
@@ -192,10 +196,53 @@ func (a *AutoUpdate) checkRelease(ctx context.Context) bool {
 	}
 	f.unitActive, f.appsBusy = a.unitActive(), a.AppsBusy(ctx) || (a.Busy != nil && a.Busy())
 	v := decide(f)
+	if v.start && a.NetworkCheck != nil {
+		if !a.networkFit(ctx, v.next.Version, now) {
+			return false
+		}
+		// the probes take up to half a minute: the switch, the window and the box are read again
+		f.now, f.state = a.Now(), a.load()
+		f.unitActive, f.appsBusy = a.unitActive(), a.AppsBusy(ctx) || (a.Busy != nil && a.Busy())
+		v = decide(f)
+	}
 	if v.start {
-		a.start(v.next.Version, now)
+		a.start(v.next.Version, f.now)
 	}
 	return v.start
+}
+
+// networkSkipsTold is the night in a row held back by the network that is told.
+const networkSkipsTold = 3
+
+// networkFit runs NetworkCheck before an update of release. A night it holds back is kept in
+// NetworkSkips, which also keeps the rest of that night from trying again; a night it lets through,
+// or a night skipped, starts the count anew.
+func (a *AutoUpdate) networkFit(ctx context.Context, release string, now time.Time) bool {
+	if a.NetworkCheck == nil {
+		return true
+	}
+	err := a.NetworkCheck(ctx, release)
+	if saveErr := a.modify(func(s *State) bool {
+		if err == nil {
+			changed := s.NetworkSkips != nil
+			s.NetworkSkips = nil
+			return changed
+		}
+		// in a row: a night between that did not get here (the box off, something else held it) starts the count anew
+		if s.NetworkSkips == nil || !s.window().previousNight(now, s.NetworkSkips.Last) {
+			s.NetworkSkips = &NetworkSkips{}
+		}
+		s.NetworkSkips.Count++
+		s.NetworkSkips.Last = now.UTC().Truncate(time.Second)
+		logger.Info("automatic update: the network is not fit, not starting tonight", zap.String("version", release), zap.Int("nights", s.NetworkSkips.Count), zap.Error(err))
+		if s.NetworkSkips.Count == networkSkipsTold {
+			a.notify(resultNetwork, release)
+		}
+		return true
+	}); saveErr != nil {
+		logger.Info("automatic update: cannot save autoupdate.json", zap.Error(saveErr))
+	}
+	return err == nil
 }
 
 // settled asks for the newest release old enough, only when the latest is too

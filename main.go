@@ -42,6 +42,7 @@ import (
 	"github.com/ReCasaOS/CasaOS/pkg/ipv4conf"
 	"github.com/ReCasaOS/CasaOS/pkg/modulecmd"
 	"github.com/ReCasaOS/CasaOS/pkg/monitors"
+	"github.com/ReCasaOS/CasaOS/pkg/netcheck"
 	"github.com/ReCasaOS/CasaOS/pkg/podmancmd"
 	"github.com/ReCasaOS/CasaOS/pkg/share"
 	"github.com/ReCasaOS/CasaOS/pkg/sqlite"
@@ -307,6 +308,14 @@ func main() {
 		return err
 	}
 	autoupdate.Default.Busy = service.MyService.System().MaintenanceBusy
+	// Before it starts, the night checks the update window's own way that the release's download
+	// servers answer, fast enough (CasaOS#317): a slow or silent network holds that night back.
+	autoupdate.Default.NetworkCheck = func(ctx context.Context, release string) error {
+		if result := service.CheckUpdateNetwork(ctx, release); result.Status != netcheck.OK {
+			return fmt.Errorf("%s: %s", result.Status, result.Reason)
+		}
+		return nil
+	}
 	// After ReCasaOS, the night updates the installed modules through the dashboard's own plan and start.
 	autoupdate.Default.Modules = &service.NightModules{Provider: service.MyService.System()}
 	autoupdate.Default.NotifyModules = alerts.Default.ModuleUpdates
