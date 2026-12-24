@@ -255,6 +255,8 @@ func (f *Fleet) ownNet(ns NetState, old MemberState, member bool) (string, bool)
 
 // enrol writes member.json and restarts the loop, unless this box is a master.
 func (f *Fleet) enrol(st MemberState) error {
+	f.swarmMu.Lock()
+	defer f.swarmMu.Unlock()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if _, on := f.master(); on {
@@ -301,7 +303,9 @@ func (f *Fleet) Leave() error {
 		f.swarmMu.Lock()
 		if err := f.leaveOwnSwarm(st); err != nil {
 			f.Log("fleet: cannot leave the fleet's cluster; leave it from Docker", err)
-			f.clearAccept()
+			if err := f.clearAccept(); err != nil {
+				f.Log("fleet: cannot remove swarm-accept.json", err)
+			}
 		}
 		f.swarmMu.Unlock()
 	}

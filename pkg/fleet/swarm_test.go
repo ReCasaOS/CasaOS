@@ -29,6 +29,7 @@ type fakeCluster struct {
 	nodes     map[string]*EngineNode
 	joins     []fakeJoin
 	joinErr   func(token string) error // a join that fails, with an error that may quote the token
+	rotateErr error
 	mtu       []string
 }
 
@@ -106,6 +107,9 @@ func (e *fakeEngine) WorkerToken(context.Context) (string, string, error) {
 func (e *fakeEngine) RotateTokens(context.Context) error {
 	e.c.mu.Lock()
 	defer e.c.mu.Unlock()
+	if e.c.rotateErr != nil {
+		return e.c.rotateErr
+	}
 	e.c.rotations++
 	e.c.token = fmt.Sprintf("SWMTKN-1-rotated%d", e.c.rotations)
 	return nil
@@ -434,6 +438,31 @@ func TestAnAcceptedBoxJoinsWithItsLabelsAndTheTokenIsSpent(t *testing.T) {
 	}
 	if err := l.master.SwarmJoin(l.id("nas")); err == nil {
 		t.Fatal("a second join of the same box")
+	}
+}
+
+func TestARotationThatFailsIsOwedToTheNextJoin(t *testing.T) {
+	l := newSwarmLab(t)
+	l.add("nas", nil)
+	l.add("pi", nil)
+	l.on()
+	l.accept("nas")
+	l.accept("pi")
+	l.c.mu.Lock()
+	l.c.rotateErr = errors.New("raft is busy")
+	l.c.mu.Unlock()
+	if err := l.master.SwarmJoin(l.id("nas")); err == nil {
+		t.Fatal("a join whose token stays good says nothing")
+	}
+	l.c.mu.Lock()
+	l.c.rotateErr = nil
+	l.c.mu.Unlock()
+	if err := l.master.SwarmJoin(l.id("pi")); err != nil {
+		t.Fatal(err)
+	}
+	// the owed rotation came first: pi was not given the token nas was given
+	if j := l.c.joins; len(j) != 2 || j[1].token == j[0].token || l.c.rotated() != 2 {
+		t.Fatalf("joins %+v, %d rotations", j, l.c.rotated())
 	}
 }
 

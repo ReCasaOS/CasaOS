@@ -40,6 +40,13 @@ type swarmRecord struct {
 	Addr      string            `json:"addr"`
 	SelfNode  string            `json:"self_node"`
 	Nodes     map[string]string `json:"nodes,omitempty"` // box id -> node id
+	// RotateOwed: a rotation of the join tokens failed; the next join rotates before anything else
+	RotateOwed bool `json:"rotate_owed,omitempty"`
+}
+
+// swarmCleanupCtx is a fresh deadline for undoing a step whose own deadline may be spent.
+func swarmCleanupCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), 30*time.Second)
 }
 
 func (f *Fleet) swarmPath() string { return filepath.Join(f.Root, StateDir, "swarm.json") }
@@ -196,6 +203,10 @@ func (f *Fleet) SwarmStatus() (SwarmView, error) {
 			if bv.Node == nil {
 				bv.Reason = a.Reason
 			}
+			if a.ClusterID != "" && (!on || a.ClusterID != rec.ClusterID) { // a leave it missed: told again now
+				bv.Reason = SwarmOtherSwarm
+				go f.reconcileSwarm(b.ID)
+			}
 		}
 		v.Boxes = append(v.Boxes, bv)
 	}
@@ -287,6 +298,12 @@ func (f *Fleet) EnableSwarm(addr string) error {
 	if err != nil {
 		return err
 	}
+	// under relayMu, as turning the fleet off or changing master are: neither can slip in between their check and this
+	f.relayMu.Lock()
+	defer f.relayMu.Unlock()
+	if f.handoverPending() {
+		return ErrHandoverPending
+	}
 	f.swarmMu.Lock()
 	defer f.swarmMu.Unlock()
 	if _, on := f.loadSwarm(); on {
@@ -312,7 +329,9 @@ func (f *Fleet) EnableSwarm(addr string) error {
 		return err
 	}
 	undo := func(cause error) error {
-		if lerr := f.Swarm.Leave(ctx, true); lerr != nil { // the cluster made a moment ago, and nothing else
+		cctx, ccancel := swarmCleanupCtx()
+		defer ccancel()
+		if lerr := f.Swarm.Leave(cctx, true); lerr != nil { // the cluster made a moment ago, and nothing else
 			f.Log("fleet: cannot undo the cluster just made", lerr)
 		}
 		return cause
@@ -399,18 +418,20 @@ func (f *Fleet) DisableSwarm() error {
 	if !on {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	// Docker gone from the box (no socket): nothing to leave. One that does not answer keeps the record, to try again.
+	info, err := f.Swarm.Probe(ctx)
+	if err != nil && !errors.Is(err, ErrNoDocker) {
+		return err
+	}
 	for boxID := range rec.Nodes {
 		if f.online(boxID) {
 			if _, err := f.control(boxID, "swarm_leave", ctlSwarmLeave{ClusterID: rec.ClusterID}); err != nil {
-				f.Log("fleet: a box did not leave the cluster; it is told again when it comes back", err)
+				// asked again when it comes back, or when the page reads the state (SwarmStatus)
+				f.note(JournalEntry{Kind: KindSwarmLeaveFailed, Box: boxID, Name: boxName(st, boxID), Text: cut(err.Error())})
 			}
 		}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	info, err := f.Swarm.Probe(ctx)
-	if err != nil && !errors.Is(err, ErrNoDocker) { // no Docker any more: nothing to leave
-		return err
 	}
 	if err == nil && info.State != "inactive" && (info.ClusterID == rec.ClusterID || info.NodeID == rec.SelfNode) {
 		if err := f.Swarm.Leave(ctx, true); err != nil {
@@ -441,7 +462,7 @@ func selfName(st MasterState, f *Fleet) (string, string) {
 // only, and both tokens are rotated afterwards whatever came of it. The box's
 // node is the one that appeared in the master's own list: what the box says of
 // its node id must match it, never stand for it.
-func (f *Fleet) SwarmJoin(id string) error {
+func (f *Fleet) SwarmJoin(id string) (err error) {
 	st, err := f.swarmMaster()
 	if err != nil {
 		return err
@@ -466,6 +487,22 @@ func (f *Fleet) SwarmJoin(id string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), ctlWait+30*time.Second)
 	defer cancel()
+	info, err := f.Swarm.Probe(ctx)
+	if err != nil {
+		return err
+	}
+	if info.ClusterID != rec.ClusterID { // this box's Docker is in another swarm now: never touched
+		return errors.New("this box's Docker is no longer the manager of the fleet's cluster")
+	}
+	if rec.RotateOwed { // the token a box was given last must be worth nothing before another one leaves
+		if err := f.Swarm.RotateTokens(ctx); err != nil {
+			return errors.New("the join tokens could not be renewed since the last join: " + err.Error())
+		}
+		rec.RotateOwed = false
+		if err := f.saveSwarm(rec); err != nil {
+			return err
+		}
+	}
 	before, err := f.Swarm.Nodes(ctx)
 	if err != nil {
 		return err
@@ -477,12 +514,21 @@ func (f *Fleet) SwarmJoin(id string) error {
 	if err != nil {
 		return err
 	}
+	if clusterID != rec.ClusterID {
+		return errors.New("this box's Docker is no longer the manager of the fleet's cluster")
+	}
 	defer func() {
-		rctx, rcancel := context.WithTimeout(context.Background(), 30*time.Second)
+		rctx, rcancel := swarmCleanupCtx()
 		defer rcancel()
-		if err := f.Swarm.RotateTokens(rctx); err != nil {
-			f.Log("fleet: cannot rotate the cluster's join tokens", err)
+		if rerr := f.Swarm.RotateTokens(rctx); rerr != nil {
 			f.note(JournalEntry{Kind: KindSwarmJoin, Box: b.ID, Name: b.Name, Result: "rotation_failed"})
+			if r, ok := f.loadSwarm(); ok {
+				r.RotateOwed = true
+				f.saveSwarm(r) //nolint:errcheck // the error below says it anyway
+			}
+			if err == nil {
+				err = errors.New("the box joined, but the join tokens could not be renewed: they are renewed before the next join")
+			}
 		}
 	}()
 	body, err := f.control(id, "swarm_join", ctlSwarmJoin{ClusterID: clusterID, Token: token, Remote: net.JoinHostPort(rec.Addr, swarmPort)})
@@ -494,9 +540,20 @@ func (f *Fleet) SwarmJoin(id string) error {
 	}
 	var joined ctlSwarmJoined
 	json.Unmarshal(body, &joined) //nolint:errcheck // checked against the list below
+	// From here the box is in the cluster: a step that fails asks it to leave again, and drops the node.
+	undo := func(cause error) error {
+		f.control(id, "swarm_leave", ctlSwarmLeave{ClusterID: clusterID}) //nolint:errcheck // else told when it comes back
+		cctx, ccancel := swarmCleanupCtx()
+		defer ccancel()
+		if joined.NodeID != "" {
+			f.Swarm.RemoveNode(cctx, joined.NodeID) //nolint:errcheck // listed in the state's others if it stays
+		}
+		f.note(JournalEntry{Kind: KindSwarmJoin, Box: b.ID, Name: b.Name, Result: "failed", Text: cut(cause.Error())})
+		return cause
+	}
 	after, err := f.Swarm.Nodes(ctx)
 	if err != nil {
-		return err
+		return undo(err)
 	}
 	var fresh []EngineNode
 	for _, n := range after {
@@ -505,20 +562,26 @@ func (f *Fleet) SwarmJoin(id string) error {
 		}
 	}
 	if len(fresh) != 1 || fresh[0].ID != joined.NodeID {
-		err := errors.New("the box's node could not be told apart in the cluster: check the nodes the cluster lists")
-		f.note(JournalEntry{Kind: KindSwarmJoin, Box: b.ID, Name: b.Name, Result: "failed", Text: err.Error()})
-		return err
+		joined.NodeID = "" // not a node this master can tell is the box's: never removed on its word
+		return undo(errors.New("the box's node could not be told apart in the cluster: check the nodes the cluster lists"))
 	}
 	node := fresh[0]
 	rec.Nodes[id] = node.ID
 	if err := f.saveSwarm(rec); err != nil {
-		return err
+		return undo(err)
 	}
 	if err := f.labelNode(ctx, node.ID, b.ID, b.Name, node.Arch, nil); err != nil {
 		f.Log("fleet: cannot label a box's node", err)
 	}
 	f.note(JournalEntry{Kind: KindSwarmJoin, Box: b.ID, Name: b.Name, Status: 200})
 	return nil
+}
+
+func boxName(st MasterState, id string) string {
+	if i := indexOf(st.Boxes, id); i >= 0 {
+		return st.Boxes[i].Name
+	}
+	return id
 }
 
 // swarmRefused turns a box's refusal back into its reason, when it said one of ours.
@@ -559,7 +622,43 @@ func (f *Fleet) SwarmRemove(id string) error {
 	}
 	f.swarmMu.Lock()
 	defer f.swarmMu.Unlock()
+	rec, on := f.loadSwarm()
+	if _, box := rec.Nodes[id]; on && !box && indexOf(st.Boxes, id) < 0 {
+		return f.removeOther(rec, id)
+	}
 	return f.swarmForget(st, id, true, KindSwarmRemoved)
+}
+
+// removeOther removes a node that is no box of the fleet (the state's others):
+// one joined by hand, or left by a box removed while its node could not be. Never
+// the master's own. The caller holds swarmMu.
+func (f *Fleet) removeOther(rec swarmRecord, nodeID string) error {
+	if nodeID == rec.SelfNode {
+		return errors.New("the master's own node is removed by turning the cluster off")
+	}
+	ctx, cancel := swarmCtx()
+	defer cancel()
+	nodes, err := f.Swarm.Nodes(ctx)
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(nodes, func(n EngineNode) bool { return n.ID == nodeID }) {
+		return ErrNoBox
+	}
+	f.Swarm.UpdateNode(ctx, nodeID, func(s *NodeSpec) { s.Role = "worker" }) //nolint:errcheck // a node already gone has no role to drop
+	if err := f.Swarm.RemoveNode(ctx, nodeID); err != nil {
+		return err
+	}
+	for box, n := range rec.Nodes {
+		if n == nodeID {
+			delete(rec.Nodes, box)
+		}
+	}
+	if err := f.saveSwarm(rec); err != nil {
+		return err
+	}
+	f.note(JournalEntry{Kind: KindSwarmRemoved, Text: nodeID})
+	return nil
 }
 
 // swarmForget drops box id's node, demoted first while it may still answer; tell
@@ -708,26 +807,38 @@ func (f *Fleet) SwarmManagers(ids []string) error {
 		}
 		want[nodeID] = true
 	}
+	type change struct {
+		box, node, role string
+		rank            int // 0: demote a manager that is not ready, 1: promote, 2: demote a ready one
+	}
+	var changes []change
 	for boxID, nodeID := range rec.Nodes {
 		n, ok := state[nodeID]
 		if !ok {
 			continue
 		}
-		role := "worker"
+		role, rank := "worker", 2
 		if want[nodeID] {
-			role = "manager"
+			role, rank = "manager", 1
+		} else if n.State != "ready" {
+			rank = 0
 		}
-		if n.Spec.Role == role {
-			continue
+		if n.Spec.Role != role {
+			changes = append(changes, change{boxID, nodeID, role, rank})
 		}
-		if err := f.Swarm.UpdateNode(ctx, nodeID, func(s *NodeSpec) { s.Role = role }); err != nil {
+	}
+	// a demotion of a reachable manager while another is down would lose the quorum Docker guards
+	sort.Slice(changes, func(i, j int) bool {
+		if changes[i].rank != changes[j].rank {
+			return changes[i].rank < changes[j].rank
+		}
+		return changes[i].box < changes[j].box
+	})
+	for _, c := range changes {
+		if err := f.Swarm.UpdateNode(ctx, c.node, func(s *NodeSpec) { s.Role = c.role }); err != nil {
 			return err
 		}
-		name := boxID
-		if i := indexOf(st.Boxes, boxID); i >= 0 {
-			name = st.Boxes[i].Name
-		}
-		f.note(JournalEntry{Kind: KindSwarmRole, Box: boxID, Name: name, Text: role})
+		f.note(JournalEntry{Kind: KindSwarmRole, Box: c.box, Name: boxName(st, c.box), Text: c.role})
 	}
 	return nil
 }
@@ -761,7 +872,7 @@ func (f *Fleet) reconcileSwarm(id string) {
 		if _, err := f.control(id, "swarm_leave", ctlSwarmLeave{ClusterID: s.ClusterID}); err == nil {
 			f.note(JournalEntry{Kind: KindSwarmToldLeave, Box: id, Name: st.Boxes[i].Name})
 		}
-	case on && counted && s.NodeID == "":
+	case on && counted && s.NodeID == "" && s.Reason != SwarmEngineError && s.Reason != SwarmNoDocker:
 		f.swarmForget(st, id, false, KindSwarmLeft) //nolint:errcheck // tried again at the next attach
 	}
 }

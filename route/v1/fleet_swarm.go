@@ -210,7 +210,7 @@ func swarmFail(ctx echo.Context, err error) error {
 		return fail(ctx, http.StatusNotFound, err)
 	case errors.Is(err, fleet.ErrMasterOff), errors.Is(err, fleet.ErrSwarmOff), errors.Is(err, fleet.ErrSwarmOn), errors.Is(err, fleet.ErrNotAMember):
 		return fail(ctx, http.StatusConflict, err)
-	case errors.Is(err, fleet.ErrNoDocker), errors.Is(err, fleet.ErrOffline):
+	case errors.Is(err, fleet.ErrNoDocker), errors.Is(err, fleet.ErrDockerDown), errors.Is(err, fleet.ErrOffline):
 		return fail(ctx, http.StatusServiceUnavailable, err)
 	case errors.Is(err, fleet.ErrTimeout):
 		return fail(ctx, http.StatusGatewayTimeout, err)

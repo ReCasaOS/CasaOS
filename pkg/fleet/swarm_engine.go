@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -62,8 +64,11 @@ type NodeSpec struct {
 	Availability string            `json:"Availability"`
 }
 
-// ErrNoDocker is a box where the Docker socket does not answer.
-var ErrNoDocker = errors.New("Docker does not answer on this box")
+// ErrNoDocker is a box with no Docker socket; ErrDockerDown one whose socket does not answer.
+var (
+	ErrNoDocker   = errors.New("Docker is not installed on this box")
+	ErrDockerDown = errors.New("Docker does not answer on this box right now")
+)
 
 // engineError is what the engine answered when it refused.
 type engineError struct {
@@ -116,7 +121,10 @@ func (d *dockerEngine) do(ctx context.Context, method, path string, query url.Va
 		if ctx.Err() != nil || (errors.As(err, &ne) && ne.Timeout()) {
 			return ErrTimeout
 		}
-		return ErrNoDocker
+		if _, serr := os.Stat(d.socket); errors.Is(serr, fs.ErrNotExist) {
+			return ErrNoDocker
+		}
+		return ErrDockerDown
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))

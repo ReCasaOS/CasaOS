@@ -70,6 +70,7 @@ const (
 	KindSwarmToldLeave   = "swarm_told_leave"  // a box back after the cluster was turned off or the box removed was told to leave it
 	KindSwarmRole        = "swarm_role"        // the box's node is now Text: manager or worker
 	KindSwarmLabels      = "swarm_labels"      // the owner changed the box's free labels
+	KindSwarmLeaveFailed = "swarm_leave_failed" // the cluster went off but the box did not leave it: Text why; asked again when it comes back or the state is read
 )
 
 // JournalEntry is one line. Never a body, a query or a key; of what a box sent,

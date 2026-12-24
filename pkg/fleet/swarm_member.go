@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
@@ -58,10 +59,12 @@ func (f *Fleet) loadAccept(st MemberState) (swarmAccept, bool) {
 	return a, a.BoxID == st.BoxID && a.FleetID == st.FleetID && a.MasterCert == st.MasterCertSHA256
 }
 
-func (f *Fleet) clearAccept() {
+// clearAccept forgets the acceptance: a file that stays would let the master join this box again.
+func (f *Fleet) clearAccept() error {
 	if err := os.Remove(f.swarmAcceptPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		f.Log("fleet: cannot remove swarm-accept.json", err)
+		return err
 	}
+	return nil
 }
 
 // MemberSwarm is GET /v1/fleet/member/swarm: what this box allows, and where its Docker stands.
@@ -182,13 +185,16 @@ func (f *Fleet) LeaveSwarm() error {
 func (f *Fleet) leaveOwnSwarm(st MemberState) error {
 	a, ok := f.loadAccept(st)
 	if !ok {
-		f.clearAccept() // an acceptance for another master is worth nothing
-		return nil
+		return f.clearAccept() // an acceptance for another master is worth nothing
 	}
 	if a.NodeID != "" {
 		ctx, cancel := swarmCtx()
 		defer cancel()
+		// the record stays until Docker is seen out of that node: a Docker that does not answer is asked again later
 		info, err := f.Swarm.Probe(ctx)
+		if err != nil && !errors.Is(err, ErrNoDocker) {
+			return err
+		}
 		if err == nil && info.State != "inactive" && info.NodeID == a.NodeID {
 			// a manager leaves only by force: the box's right to leave comes first
 			if err := f.Swarm.Leave(ctx, info.Manager); err != nil {
@@ -196,7 +202,9 @@ func (f *Fleet) leaveOwnSwarm(st MemberState) error {
 			}
 		}
 	}
-	f.clearAccept()
+	if err := f.clearAccept(); err != nil {
+		return err
+	}
 	logger.Info("fleet: this box left the fleet's cluster and withdrew its acceptance")
 	return nil
 }
@@ -264,6 +272,10 @@ func (f *Fleet) obeySwarm(st MemberState, req frame) frame {
 	}
 	f.swarmMu.Lock()
 	defer f.swarmMu.Unlock()
+	// what the tunnel was opened for must still be what this box follows: enrol changes it under swarmMu only
+	if cur, err := f.memberFor(); err != nil || !cur.sameMaster(st) {
+		return problem(http.StatusConflict, "this box follows another master now")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), swarmJoinWait+5*time.Second)
 	defer cancel()
 	switch req.Op {
@@ -273,7 +285,8 @@ func (f *Fleet) obeySwarm(st MemberState, req frame) frame {
 		out := ctlSwarmState{Accepted: accepted}
 		if accepted && a.NodeID != "" {
 			out.ClusterID = a.ClusterID
-			if err == nil && info.State != "inactive" && info.NodeID == a.NodeID {
+			// an engine it cannot read is no departure: the node is said as recorded
+			if err != nil || (info.State != "inactive" && info.NodeID == a.NodeID) {
 				out.NodeID = a.NodeID
 			}
 		}
@@ -314,16 +327,21 @@ func (f *Fleet) obeySwarm(st MemberState, req frame) frame {
 				err = errors.New("the box's Docker did not end up in the cluster")
 			}
 		}
+		if err == nil {
+			a.ClusterID, a.NodeID = c.ClusterID, info.NodeID
+			err = saveJSON(f.swarmAcceptPath(), a) // without it, neither side could make this box leave
+		}
 		if err != nil {
-			// this box was in no swarm before (engineReason above): leaving undoes a join cut short, and nothing else
-			if lerr := f.Swarm.Leave(ctx, true); lerr != nil && !isNotInSwarm(lerr) {
-				f.Log("fleet: cannot undo a join of the cluster cut short", redact(lerr, c.Token))
+			// this box was in no swarm before (engineReason above): leaving undoes a join cut short, and nothing
+			// else; not when Docker refused because something joined it to a swarm meanwhile
+			if !isInSwarm(err) {
+				cctx, ccancel := context.WithTimeout(context.Background(), 15*time.Second)
+				if lerr := f.Swarm.Leave(cctx, true); lerr != nil && !isNotInSwarm(lerr) {
+					f.Log("fleet: cannot undo a join of the cluster cut short", redact(lerr, c.Token))
+				}
+				ccancel()
 			}
 			return problem(http.StatusBadGateway, "the box could not join the cluster: "+redact(err, c.Token).Error())
-		}
-		a.ClusterID, a.NodeID = c.ClusterID, info.NodeID
-		if err := saveJSON(f.swarmAcceptPath(), a); err != nil {
-			f.Log("fleet: cannot record the join of the cluster", err)
 		}
 		return okBody(ctlSwarmJoined{NodeID: info.NodeID})
 	case "swarm_leave":
@@ -341,6 +359,12 @@ func (f *Fleet) obeySwarm(st MemberState, req frame) frame {
 		return okBody(struct{}{})
 	}
 	return problem(http.StatusBadRequest, "unknown order")
+}
+
+// isInSwarm is the engine's refusal to join while it is in a swarm already.
+func isInSwarm(err error) bool {
+	var ee *engineError
+	return errors.As(err, &ee) && strings.Contains(strings.ToLower(ee.Message), "already part of a swarm")
 }
 
 // isNotInSwarm is the engine's refusal to leave a swarm it is not in.
