@@ -142,14 +142,14 @@ func (f *Fleet) memberSwarm(ctx context.Context, st MemberState) MemberSwarm {
 // fleet's cluster: the owner saw the warning that the master can then do
 // anything on this box. Refused when the box could not be a node anyway.
 func (f *Fleet) AcceptSwarm() (MemberSwarm, error) {
+	f.swarmMu.Lock() // before memberFor: enrol changes the master under swarmMu
+	defer f.swarmMu.Unlock()
 	st, err := f.memberFor()
 	if err != nil {
 		return MemberSwarm{}, err
 	}
 	ctx, cancel := swarmCtx()
 	defer cancel()
-	f.swarmMu.Lock()
-	defer f.swarmMu.Unlock()
 	if _, ok := f.loadAccept(st); ok {
 		return f.memberSwarm(ctx, st), nil
 	}
@@ -169,12 +169,12 @@ func (f *Fleet) AcceptSwarm() (MemberSwarm, error) {
 // swarm this box did not join by the fleet is left alone. The tunnel is cut
 // so that the master, when it comes back, sees the box left and drops its node.
 func (f *Fleet) LeaveSwarm() error {
+	f.swarmMu.Lock() // before memberFor: enrol changes the master under swarmMu
+	defer f.swarmMu.Unlock()
 	st, err := f.memberFor()
 	if err != nil {
 		return err
 	}
-	f.swarmMu.Lock()
-	defer f.swarmMu.Unlock()
 	err = f.leaveOwnSwarm(st)
 	f.m.drop()
 	return err

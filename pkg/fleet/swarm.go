@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -418,10 +419,10 @@ func (f *Fleet) DisableSwarm() error {
 	if !on {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
+	pctx, pcancel := swarmCtx()
+	defer pcancel()
 	// Docker gone from the box (no socket): nothing to leave. One that does not answer keeps the record, to try again.
-	info, err := f.Swarm.Probe(ctx)
+	info, err := f.Swarm.Probe(pctx)
 	if err != nil && !errors.Is(err, ErrNoDocker) {
 		return err
 	}
@@ -434,6 +435,9 @@ func (f *Fleet) DisableSwarm() error {
 		}
 	}
 	if err == nil && info.State != "inactive" && (info.ClusterID == rec.ClusterID || info.NodeID == rec.SelfNode) {
+		// its own deadline: the boxes above may have taken 30 s each
+		ctx, cancel := swarmCleanupCtx()
+		defer cancel()
 		if err := f.Swarm.Leave(ctx, true); err != nil {
 			return err
 		}
@@ -496,7 +500,7 @@ func (f *Fleet) SwarmJoin(id string) (err error) {
 	}
 	if rec.RotateOwed { // the token a box was given last must be worth nothing before another one leaves
 		if err := f.Swarm.RotateTokens(ctx); err != nil {
-			return errors.New("the join tokens could not be renewed since the last join: " + err.Error())
+			return fmt.Errorf("the join tokens could not be renewed since the last join: %w", err)
 		}
 		rec.RotateOwed = false
 		if err := f.saveSwarm(rec); err != nil {
@@ -553,6 +557,7 @@ func (f *Fleet) SwarmJoin(id string) (err error) {
 	}
 	after, err := f.Swarm.Nodes(ctx)
 	if err != nil {
+		joined.NodeID = "" // the box's word, never checked against the list: never removed on it
 		return undo(err)
 	}
 	var fresh []EngineNode
@@ -638,6 +643,13 @@ func (f *Fleet) removeOther(rec swarmRecord, nodeID string) error {
 	}
 	ctx, cancel := swarmCtx()
 	defer cancel()
+	info, err := f.Swarm.Probe(ctx)
+	if err != nil {
+		return err
+	}
+	if info.ClusterID != rec.ClusterID { // this box's Docker is in another swarm now: never touched
+		return errors.New("this box's Docker is no longer the manager of the fleet's cluster")
+	}
 	nodes, err := f.Swarm.Nodes(ctx)
 	if err != nil {
 		return err
