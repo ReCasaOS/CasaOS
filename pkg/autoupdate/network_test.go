@@ -97,3 +97,40 @@ func TestNoNetworkCheckStartsAsBefore(t *testing.T) {
 		t.Fatalf("started %v, skips %+v", b.started, a.load().NetworkSkips)
 	}
 }
+
+// Nights the check did not reach break the row: held back on the 24th, 26th and 28th is never three in a row.
+func TestNightsBetweenBreakTheNetworkRow(t *testing.T) {
+	a, _ := newBox(t)
+	saveState(t, a, on())
+	told := 0
+	a.Notify = func(result, _ string) {
+		if result == resultNetwork {
+			told++
+		}
+	}
+	a.NetworkCheck = func(context.Context, string) error { return errors.New("slow") }
+	for _, day := range []string{"2026-09-24", "2026-09-26", "2026-09-28"} {
+		a.Now = func() time.Time { return local(day + " 03:30") }
+		a.Check(context.Background())
+	}
+	if got := a.load().NetworkSkips; got == nil || got.Count != 1 || told != 0 {
+		t.Fatalf("skips %+v, told %d: three nights apart are no row", got, told)
+	}
+}
+
+// A window across midnight: the night of the 24th to the 25th follows the one of the 23rd to the 24th,
+// whichever side of midnight each check ran.
+func TestAWindowAcrossMidnightKeepsTheNetworkRow(t *testing.T) {
+	a, _ := newBox(t)
+	s := on()
+	s.WindowStart, s.WindowEnd = "23:00", "02:00"
+	saveState(t, a, s)
+	a.NetworkCheck = func(context.Context, string) error { return errors.New("slow") }
+	for _, at := range []string{"2026-09-23 23:30", "2026-09-25 01:30", "2026-09-25 23:10"} {
+		a.Now = func() time.Time { return local(at) }
+		a.Check(context.Background())
+	}
+	if got := a.load().NetworkSkips; got == nil || got.Count != 3 {
+		t.Fatalf("skips %+v, want three nights in a row", got)
+	}
+}

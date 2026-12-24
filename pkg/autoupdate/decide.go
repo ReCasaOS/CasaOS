@@ -116,6 +116,17 @@ func (w window) occurrence(day time.Time, days int) (opens, closes time.Time) {
 	return opens, closes
 }
 
+// previousNight says whether last falls in the occurrence of the window just before the one now is in.
+func (w window) previousNight(now, last time.Time) bool {
+	for days := 0; days >= -1; days-- {
+		if opens, closes := w.occurrence(now, days); !now.Before(opens) && now.Before(closes) {
+			opens, closes = w.occurrence(now, days-1)
+			return !last.Before(opens) && last.Before(closes)
+		}
+	}
+	return false
+}
+
 // earliest is the first time from t on inside an occurrence of the window in
 // which no attempt started: at most one attempt a night. It ends within a few
 // occurrences: only yesterday's and today's can be over, and attempted skips

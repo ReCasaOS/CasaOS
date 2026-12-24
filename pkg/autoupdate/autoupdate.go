@@ -209,8 +209,8 @@ func (a *AutoUpdate) checkRelease(ctx context.Context) bool {
 const networkSkipsTold = 3
 
 // networkFit runs NetworkCheck before an update of release. A night it holds back is kept in
-// NetworkSkips, which also keeps the rest of that night from trying again; a night it lets through
-// starts the count anew.
+// NetworkSkips, which also keeps the rest of that night from trying again; a night it lets through,
+// or a night skipped, starts the count anew.
 func (a *AutoUpdate) networkFit(ctx context.Context, release string, now time.Time) bool {
 	if a.NetworkCheck == nil {
 		return true
@@ -222,7 +222,8 @@ func (a *AutoUpdate) networkFit(ctx context.Context, release string, now time.Ti
 			s.NetworkSkips = nil
 			return changed
 		}
-		if s.NetworkSkips == nil {
+		// in a row: a night between that did not get here (the box off, something else held it) starts the count anew
+		if s.NetworkSkips == nil || !s.window().previousNight(now, s.NetworkSkips.Last) {
 			s.NetworkSkips = &NetworkSkips{}
 		}
 		s.NetworkSkips.Count++
