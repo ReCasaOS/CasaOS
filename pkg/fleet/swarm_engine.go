@@ -50,6 +50,7 @@ type EngineNode struct {
 	Spec         NodeSpec
 	Hostname     string
 	Arch         string
+	Engine       string // Docker Engine version, "" when unknown
 	State        string // ready, down, unknown, disconnected
 	Addr         string
 	Leader       bool
@@ -241,6 +242,7 @@ type nodeInspect struct {
 	Description struct {
 		Hostname string
 		Platform struct{ Architecture string }
+		Engine   struct{ EngineVersion string }
 	}
 	Status        struct{ State, Addr string }
 	ManagerStatus *struct {
@@ -250,7 +252,7 @@ type nodeInspect struct {
 }
 
 func (n nodeInspect) node() EngineNode {
-	out := EngineNode{ID: n.ID, Version: n.Version.Index, Spec: n.Spec, Hostname: n.Description.Hostname, Arch: n.Description.Platform.Architecture, State: n.Status.State, Addr: n.Status.Addr}
+	out := EngineNode{ID: n.ID, Version: n.Version.Index, Spec: n.Spec, Hostname: n.Description.Hostname, Arch: n.Description.Platform.Architecture, Engine: n.Description.Engine.EngineVersion, State: n.Status.State, Addr: n.Status.Addr}
 	if n.ManagerStatus != nil {
 		out.Leader, out.Reachability = n.ManagerStatus.Leader, n.ManagerStatus.Reachability
 	}

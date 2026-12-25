@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -64,6 +65,7 @@ type fakeEngine struct {
 	probeErr error // Probe fails with this
 	leaveErr error // Leave fails
 	hostname string
+	engine   string // the Docker Engine version its node reports
 	leaves   int
 }
 
@@ -91,7 +93,7 @@ func (e *fakeEngine) addNode(role string) string {
 	e.c.mu.Lock()
 	e.c.seq++
 	id := fmt.Sprintf("node%d", e.c.seq)
-	e.c.nodes[id] = &EngineNode{ID: id, Hostname: e.hostname, Arch: e.info.Arch, State: "ready", Spec: NodeSpec{Role: role, Availability: "active", Labels: map[string]string{}}}
+	e.c.nodes[id] = &EngineNode{ID: id, Hostname: e.hostname, Arch: e.info.Arch, Engine: e.engine, State: "ready", Spec: NodeSpec{Role: role, Availability: "active", Labels: map[string]string{}}}
 	e.c.mu.Unlock()
 	e.info.State, e.info.NodeID, e.info.Manager = "active", id, role == "manager"
 	return id
@@ -1081,5 +1083,38 @@ func TestAnInitRefusedNeverLeavesAnotherSwarm(t *testing.T) {
 	}
 	if l.engine.state() == "inactive" || l.engine.leaves != 0 {
 		t.Fatal("the swarm Docker refused for was left")
+	}
+}
+
+func TestTheStateAnswersEachNodesDockerVersion(t *testing.T) {
+	l := newSwarmLab(t)
+	l.add("a", func(e *fakeEngine) { e.engine = "29.8.2" })
+	l.add("b", nil) // Docker gave no version
+	l.on()
+	for _, n := range []string{"a", "b"} {
+		l.accept(n)
+		if err := l.master.SwarmJoin(l.id(n)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.c.mu.Lock()
+	l.c.nodes["stray"] = &EngineNode{ID: "stray", Hostname: "stray", State: "ready", Engine: "28.0.1", Spec: NodeSpec{Role: "worker", Availability: "active"}}
+	l.c.mu.Unlock()
+	if v := l.box("a").Node.Engine; v != "29.8.2" {
+		t.Fatalf("box a engine %q", v)
+	}
+	if v := l.box("b").Node.Engine; v != "" {
+		t.Fatalf("box b engine %q, want none", v)
+	}
+	v, err := l.master.SwarmStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Others) != 1 || v.Others[0].Engine != "28.0.1" {
+		t.Fatalf("others %+v", v.Others)
+	}
+	raw, _ := json.Marshal(v.Others[0])
+	if !strings.Contains(string(raw), `"engine":"28.0.1"`) {
+		t.Fatalf("json %s", raw)
 	}
 }
