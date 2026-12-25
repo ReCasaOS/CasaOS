@@ -190,12 +190,12 @@ func (f *Fleet) leaveOwnSwarm(st MemberState) error {
 	if a.NodeID != "" {
 		ctx, cancel := swarmCtx()
 		defer cancel()
-		// the record stays until Docker is seen out of that node: a Docker that does not answer is asked again later
+		// the record stays until Docker is seen out of that node: one that does not answer, or is stopped, is asked again later
 		info, err := f.Swarm.Probe(ctx)
-		if err != nil && !errors.Is(err, ErrNoDocker) {
+		if err != nil {
 			return err
 		}
-		if err == nil && info.State != "inactive" && info.NodeID == a.NodeID {
+		if info.State != "inactive" && info.NodeID == a.NodeID {
 			// a manager leaves only by force: the box's right to leave comes first
 			if err := f.Swarm.Leave(ctx, info.Manager); err != nil {
 				return err

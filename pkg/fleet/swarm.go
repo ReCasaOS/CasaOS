@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -54,7 +55,8 @@ func (f *Fleet) swarmPath() string { return filepath.Join(f.Root, StateDir, "swa
 
 func (f *Fleet) loadSwarm() (swarmRecord, bool) {
 	var r swarmRecord
-	if !f.loadJSON(f.swarmPath(), &r) || r.ClusterID == "" {
+	// a record with the master's node alone is on too: a cluster made whose id could not be read, to turn off
+	if !f.loadJSON(f.swarmPath(), &r) || (r.ClusterID == "" && r.SelfNode == "") {
 		return swarmRecord{}, false
 	}
 	if r.Nodes == nil {
@@ -63,7 +65,12 @@ func (f *Fleet) loadSwarm() (swarmRecord, bool) {
 	return r, true
 }
 
-func (f *Fleet) saveSwarm(r swarmRecord) error { return saveJSON(f.swarmPath(), r) }
+func (f *Fleet) saveSwarm(r swarmRecord) error {
+	if err := f.cutHere("swarm.json"); err != nil {
+		return err
+	}
+	return saveJSON(f.swarmPath(), r)
+}
 
 // SwarmOn says whether this master runs the fleet's cluster.
 func (f *Fleet) SwarmOn() bool {
@@ -295,13 +302,13 @@ func (f *Fleet) swarmState(id string) (ctlSwarmState, error) {
 // private network, where the overlay's MTU is set to fit it. Any other address
 // must be one of this box's own (its LAN, for boxes on one site).
 func (f *Fleet) EnableSwarm(addr string) error {
+	// under relayMu, as turning the fleet off or changing master are: neither can slip in between this read and the end
+	f.relayMu.Lock()
+	defer f.relayMu.Unlock()
 	st, err := f.swarmMaster()
 	if err != nil {
 		return err
 	}
-	// under relayMu, as turning the fleet off or changing master are: neither can slip in between their check and this
-	f.relayMu.Lock()
-	defer f.relayMu.Unlock()
 	if f.handoverPending() {
 		return ErrHandoverPending
 	}
@@ -325,17 +332,37 @@ func (f *Fleet) EnableSwarm(addr string) error {
 	if r := engineReason(info, perr, ""); r != "" {
 		return &SwarmRefusal{Reason: r, Message: strings.Replace(swarmReasonText[r], "the box", "this box", 1)}
 	}
+	_, serr := os.Stat(f.swarmPath())
+	ranOne := serr == nil
 	nodeID, err := f.Swarm.Init(ctx, addr)
 	if err != nil {
 		return err
+	}
+	// recorded at once: a cluster this master made and could not undo is still its own to turn off
+	rec := swarmRecord{Mode: mode, Addr: addr, SelfNode: nodeID, Nodes: map[string]string{}}
+	if i, err := f.Swarm.Probe(ctx); err == nil && i.NodeID == nodeID {
+		rec.ClusterID = i.ClusterID
 	}
 	undo := func(cause error) error {
 		cctx, ccancel := swarmCleanupCtx()
 		defer ccancel()
 		if lerr := f.Swarm.Leave(cctx, true); lerr != nil { // the cluster made a moment ago, and nothing else
-			f.Log("fleet: cannot undo the cluster just made", lerr)
+			f.Log("fleet: cannot undo the cluster just made; turn the cluster off to finish", lerr)
+			return cause
+		}
+		var rerr error
+		if ranOne {
+			rerr = f.saveSwarm(swarmRecord{})
+		} else if err := os.Remove(f.swarmPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			rerr = err
+		}
+		if rerr != nil {
+			f.Log("fleet: cannot forget the cluster undone", rerr)
 		}
 		return cause
+	}
+	if err := f.saveSwarm(rec); err != nil {
+		return undo(err)
 	}
 	if mode == "fleet" {
 		if err := f.Swarm.RecreateIngress(ctx, swarmMTU); err != nil {
@@ -346,6 +373,10 @@ func (f *Fleet) EnableSwarm(addr string) error {
 	if err != nil {
 		return undo(err)
 	}
+	if rec.ClusterID != "" && clusterID != rec.ClusterID {
+		return undo(errors.New("this box's Docker answered for another cluster than the one just made"))
+	}
+	rec.ClusterID = clusterID
 	name, _ := f.Hostname()
 	selfID := ""
 	for _, b := range st.Boxes {
@@ -356,7 +387,7 @@ func (f *Fleet) EnableSwarm(addr string) error {
 	if err := f.labelNode(ctx, nodeID, selfID, name, info.Arch, nil); err != nil {
 		f.Log("fleet: cannot label the master's node", err)
 	}
-	if err := f.saveSwarm(swarmRecord{ClusterID: clusterID, Mode: mode, Addr: addr, SelfNode: nodeID, Nodes: map[string]string{}}); err != nil {
+	if err := f.saveSwarm(rec); err != nil {
 		return undo(err)
 	}
 	f.note(JournalEntry{Kind: KindSwarmOn, Box: selfID, Name: name, Text: mode + " " + addr})
@@ -421,9 +452,9 @@ func (f *Fleet) DisableSwarm() error {
 	}
 	pctx, pcancel := swarmCtx()
 	defer pcancel()
-	// Docker gone from the box (no socket): nothing to leave. One that does not answer keeps the record, to try again.
+	// a Docker that does not answer, its socket gone included (stopped): the record stays, the owner asks again
 	info, err := f.Swarm.Probe(pctx)
-	if err != nil && !errors.Is(err, ErrNoDocker) {
+	if err != nil {
 		return err
 	}
 	for boxID := range rec.Nodes {
@@ -434,7 +465,7 @@ func (f *Fleet) DisableSwarm() error {
 			}
 		}
 	}
-	if err == nil && info.State != "inactive" && (info.ClusterID == rec.ClusterID || info.NodeID == rec.SelfNode) {
+	if info.State != "inactive" && (info.ClusterID == rec.ClusterID || info.NodeID == rec.SelfNode) {
 		// its own deadline: the boxes above may have taken 30 s each
 		ctx, cancel := swarmCleanupCtx()
 		defer cancel()
@@ -521,17 +552,25 @@ func (f *Fleet) SwarmJoin(id string) (err error) {
 	if clusterID != rec.ClusterID {
 		return errors.New("this box's Docker is no longer the manager of the fleet's cluster")
 	}
+	// owed on disk before the token leaves: a master stopped in between renews it before the next join
+	rec.RotateOwed = true
+	if err := f.saveSwarm(rec); err != nil {
+		return err
+	}
 	defer func() {
 		rctx, rcancel := swarmCleanupCtx()
 		defer rcancel()
 		if rerr := f.Swarm.RotateTokens(rctx); rerr != nil {
 			f.note(JournalEntry{Kind: KindSwarmJoin, Box: b.ID, Name: b.Name, Result: "rotation_failed"})
-			if r, ok := f.loadSwarm(); ok {
-				r.RotateOwed = true
-				f.saveSwarm(r) //nolint:errcheck // the error below says it anyway
-			}
 			if err == nil {
 				err = errors.New("the box joined, but the join tokens could not be renewed: they are renewed before the next join")
+			}
+			return
+		}
+		if r, ok := f.loadSwarm(); ok && r.RotateOwed {
+			r.RotateOwed = false
+			if serr := f.saveSwarm(r); serr != nil {
+				f.Log("fleet: cannot record the renewed join tokens; they are renewed again before the next join", serr)
 			}
 		}
 	}()

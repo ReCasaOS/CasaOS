@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/pem"
 	"errors"
+	"io/fs"
 	"fmt"
 	"net"
 	"net/http"
@@ -58,6 +59,8 @@ type fakeEngine struct {
 	mu       sync.Mutex
 	info     EngineInfo
 	noDocker bool
+	tokenErr error // WorkerToken fails
+	leaveErr error // Leave fails
 	hostname string
 	leaves   int
 }
@@ -99,6 +102,12 @@ func (e *fakeEngine) Init(_ context.Context, addr string) (string, error) {
 }
 
 func (e *fakeEngine) WorkerToken(context.Context) (string, string, error) {
+	e.mu.Lock()
+	terr := e.tokenErr
+	e.mu.Unlock()
+	if terr != nil {
+		return "", "", terr
+	}
 	e.c.mu.Lock()
 	defer e.c.mu.Unlock()
 	return e.c.id, e.c.token, nil
@@ -135,6 +144,9 @@ func (e *fakeEngine) Join(_ context.Context, addr, remote, token string) error {
 func (e *fakeEngine) Leave(_ context.Context, force bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.leaveErr != nil {
+		return e.leaveErr
+	}
 	if e.info.State == "inactive" {
 		return &engineError{Status: 503, Message: "This node is not part of a swarm"}
 	}
@@ -830,5 +842,106 @@ func TestAJoinOrderIsChecked(t *testing.T) {
 	res := f.obeySwarm(st, frame{Op: "swarm_join", Body: []byte(`{"cluster_id":"c","token":"t","remote":"10.0.0.1:2377"}`)})
 	if res.Status != http.StatusConflict || !strings.Contains(string(res.Body), SwarmNotAccepted) {
 		t.Fatalf("not accepted: %d %s", res.Status, res.Body)
+	}
+}
+
+func (e *fakeEngine) state() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.info.State
+}
+
+func (e *fakeEngine) set(change func(*fakeEngine)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	change(e)
+}
+
+func TestAStoppedDockerKeepsTheClusterOnBothSides(t *testing.T) {
+	l := newSwarmLab(t)
+	l.add("nas", nil)
+	l.on()
+	l.accept("nas")
+	if err := l.master.SwarmJoin(l.id("nas")); err != nil {
+		t.Fatal(err)
+	}
+	// the box's socket is gone (Docker stopped): the box is still a node for all it knows
+	nas := l.engines["nas"]
+	nas.set(func(e *fakeEngine) { e.noDocker = true })
+	if err := l.members["nas"].LeaveSwarm(); !errors.Is(err, ErrNoDocker) {
+		t.Fatalf("a leave without Docker: %v", err)
+	}
+	if _, err := os.Stat(l.members["nas"].swarmAcceptPath()); err != nil {
+		t.Fatal("the acceptance went with a Docker that was only stopped")
+	}
+	waitFor(t, "nas back online", online(l.master, l.id("nas")))
+	nas.set(func(e *fakeEngine) { e.noDocker = false })
+	if err := l.members["nas"].LeaveSwarm(); err != nil {
+		t.Fatal(err)
+	}
+	if nas.state() != "inactive" {
+		t.Fatal("Docker came back and the box is still a node")
+	}
+	// the same on the master
+	l.engine.set(func(e *fakeEngine) { e.noDocker = true })
+	if err := l.master.DisableSwarm(); !errors.Is(err, ErrNoDocker) || !l.master.SwarmOn() {
+		t.Fatalf("turning off without Docker: %v, on %v", err, l.master.SwarmOn())
+	}
+	l.engine.set(func(e *fakeEngine) { e.noDocker = false })
+	if err := l.master.DisableSwarm(); err != nil || l.master.SwarmOn() || l.engine.state() != "inactive" {
+		t.Fatalf("turning off with Docker back: %v, on %v, %s", err, l.master.SwarmOn(), l.engine.state())
+	}
+}
+
+func TestAClusterMadeAndNotUndoneIsStillOursToTurnOff(t *testing.T) {
+	l := newSwarmLab(t)
+	l.engine.set(func(e *fakeEngine) { e.tokenErr, e.leaveErr = errors.New("busy"), errors.New("busy") })
+	if err := l.master.EnableSwarm("192.168.1.10"); err == nil {
+		t.Fatal("an enable that failed says nothing")
+	}
+	if !l.master.SwarmOn() {
+		t.Fatal("a cluster left behind is forgotten: off could not finish it")
+	}
+	l.engine.set(func(e *fakeEngine) { e.tokenErr, e.leaveErr = nil, nil })
+	if err := l.master.DisableSwarm(); err != nil || l.master.SwarmOn() || l.engine.state() != "inactive" {
+		t.Fatalf("off after a failed undo: %v, on %v, %s", err, l.master.SwarmOn(), l.engine.state())
+	}
+	// undone at once: nothing is left on disk of a master that never ran a cluster
+	l2 := newSwarmLab(t)
+	l2.engine.set(func(e *fakeEngine) { e.tokenErr = errors.New("busy") })
+	if err := l2.master.EnableSwarm("192.168.1.10"); err == nil || l2.master.SwarmOn() || l2.engine.state() != "inactive" {
+		t.Fatalf("an undone enable: %v, on %v, %s", err, l2.master.SwarmOn(), l2.engine.state())
+	}
+	if _, err := os.Stat(l2.master.swarmPath()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("swarm.json after an undone enable: %v", err)
+	}
+}
+
+func TestNoTokenLeavesBeforeItsRotationIsOwedOnDisk(t *testing.T) {
+	l := newSwarmLab(t)
+	l.add("nas", nil)
+	l.on()
+	l.accept("nas")
+	l.master.cut = func(what string) error {
+		if what == "swarm.json" {
+			return errors.New("disk full")
+		}
+		return nil
+	}
+	if err := l.master.SwarmJoin(l.id("nas")); err == nil {
+		t.Fatal("a join whose owed rotation cannot be recorded")
+	}
+	l.c.mu.Lock()
+	joins := len(l.c.joins)
+	l.c.mu.Unlock()
+	if joins != 0 {
+		t.Fatal("the token left while its rotation was not recorded")
+	}
+	l.master.cut = nil
+	if err := l.master.SwarmJoin(l.id("nas")); err != nil {
+		t.Fatal(err)
+	}
+	if rec, _ := l.master.loadSwarm(); rec.RotateOwed {
+		t.Fatal("still owed after a join whose rotation went through")
 	}
 }
