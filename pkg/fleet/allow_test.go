@@ -24,6 +24,8 @@ func TestAllowedTable(t *testing.T) {
 		{"GET", "/v2/app_management/operations", false, true},
 		{"GET", "/v2/app_management/compose/updates", true, true},
 		{"GET", "/v2/app_management/compose/updates/run", false, true},
+		{"GET", "/v2/app_management/compose/plex/containers", false, true},
+		{"GET", "/v2/app_management/compose/plex/containers/stats", false, true},
 		{"GET", "/v2/app_management/logs/apps", false, true},
 		{"GET", "/v2/app_management/logs", false, true},
 		{"GET", "/v2/app_management/logs/events", false, true},
@@ -78,6 +80,17 @@ func TestAllowedTable(t *testing.T) {
 		{"POST", "/v2/virt_management/vms/0f1e-2d3c/reset", false, false},
 		{"POST", "/v2/virt_management/vms/a/b/start", false, false},
 		{"GET", "/v2/app_management/compose/plex/logs", false, false},
+		// the containers of an app are read, never acted on, and nothing under them is reachable
+		{"POST", "/v2/app_management/compose/plex/containers", false, false},
+		{"PUT", "/v2/app_management/compose/plex/containers", false, false},
+		{"DELETE", "/v2/app_management/compose/plex/containers", false, false},
+		{"POST", "/v2/app_management/compose/plex/containers/stats", false, false},
+		{"GET", "/v2/app_management/compose/plex/containers/web", false, false},
+		{"GET", "/v2/app_management/compose/plex/containers/stats/now", false, false},
+		// the history of a container stays closed: its id holds colons
+		{"GET", "/v2/app_management/stats/app:plex:web:1", false, false},
+		{"GET", "/v2/app_management/stats/app%3Aplex%3Aweb%3A1", false, false},
+		{"GET", "/v2/app_management/stats", false, false},
 		{"POST", "/v1/sys/modules/virt/install", false, false},
 		{"GET", "/v2/app_management/backup/destinations/GDrive/restic/password", false, false},
 		{"PUT", "/v2/app_management/backup/destinations/GDrive/restic", false, false},
@@ -123,6 +136,8 @@ func TestAnIDIsOnePlainSegment(t *testing.T) {
 		for _, c := range []struct{ method, path string }{
 			{"PUT", "/v2/app_management/compose/" + id + "/status"},
 			{"PATCH", "/v2/app_management/compose/" + id},
+			{"GET", "/v2/app_management/compose/" + id + "/containers"},
+			{"GET", "/v2/app_management/compose/" + id + "/containers/stats"},
 			{"POST", "/v2/virt_management/vms/" + id + "/start"},
 		} {
 			if _, ok := Allowed(c.method, c.path); ok {
