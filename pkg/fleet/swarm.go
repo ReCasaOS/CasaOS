@@ -136,6 +136,7 @@ type SwarmNodeView struct {
 	State        string            `json:"state"`        // ready | down | unknown | disconnected
 	Addr         string            `json:"addr,omitempty"`
 	Arch         string            `json:"arch,omitempty"`
+	Engine       string            `json:"engine"` // the node's Docker Engine version as Docker reports it; "" when unknown
 	Leader       bool              `json:"leader,omitempty"`
 	Reachability string            `json:"reachability,omitempty"` // a manager's
 	Labels       map[string]string `json:"labels"`                 // the owner's free labels
@@ -144,7 +145,7 @@ type SwarmNodeView struct {
 
 func nodeView(n EngineNode) *SwarmNodeView {
 	v := &SwarmNodeView{ID: n.ID, Hostname: n.Hostname, Role: n.Spec.Role, Availability: n.Spec.Availability, State: n.State, Addr: n.Addr,
-		Arch: archOf(n.Arch), Leader: n.Leader, Reachability: n.Reachability, Labels: map[string]string{}, System: map[string]string{}}
+		Arch: archOf(n.Arch), Engine: n.Engine, Leader: n.Leader, Reachability: n.Reachability, Labels: map[string]string{}, System: map[string]string{}}
 	for k, val := range n.Spec.Labels {
 		if strings.HasPrefix(k, swarmLabelPrefix) {
 			v.System[k] = val

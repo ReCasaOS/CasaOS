@@ -143,3 +143,18 @@ func TestTheEngineRotatesAtTheVersionItRead(t *testing.T) {
 		t.Fatalf("update %+v", last)
 	}
 }
+
+func TestANodeAnswersItsDockerEngineVersion(t *testing.T) {
+	for raw, want := range map[string]string{
+		`{"ID":"n1","Description":{"Hostname":"h","Engine":{"EngineVersion":"29.8.2"}}}`: "29.8.2",
+		`{"ID":"n2","Description":{"Hostname":"h"}}`:                                  "",
+	} {
+		var n nodeInspect
+		if err := json.Unmarshal([]byte(raw), &n); err != nil {
+			t.Fatal(err)
+		}
+		if got := n.node().Engine; got != want {
+			t.Fatalf("%s: engine %q, want %q", raw, got, want)
+		}
+	}
+}
