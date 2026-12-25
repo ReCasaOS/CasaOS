@@ -376,6 +376,9 @@ func (f *Fleet) Handover(id string) error {
 	if !on {
 		return ErrMasterOff
 	}
+	if f.SwarmOn() { // the new master would be no manager of the cluster: not in this lot
+		return ErrSwarmOn
+	}
 	if st.Relay == "" {
 		return errHandoverNoRelay
 	}
@@ -544,7 +547,7 @@ func (f *Fleet) prepareAndCommit(h *handoverOut) error {
 		b.Self = b.ID == h.To
 		list = append(list, b)
 	}
-	list = append(list, Box{ID: h.SelfID, Name: h.SelfName, KeyHash: KeyHash(h.SelfKey), CreatedAt: f.Now(), LastSeen: f.Now(), NodeName: h.SelfNode, Caps: []string{CapHandover}, Hostname: h.SelfName})
+	list = append(list, Box{ID: h.SelfID, Name: h.SelfName, KeyHash: KeyHash(h.SelfKey), CreatedAt: f.Now(), LastSeen: f.Now(), NodeName: h.SelfNode, Caps: []string{CapHandover, CapSwarm}, Hostname: h.SelfName})
 	rs, ok := f.loadRelay()
 	if !ok {
 		return errRelayLost
@@ -1137,6 +1140,9 @@ func (e *ctlRefused) Error() string { return fmt.Sprintf("refused (%d): %s", e.S
 // self-enrolled tunnel.
 func (f *Fleet) obey(st MemberState, req frame) (frame, func()) {
 	refuse := func(status int, msg string) (frame, func()) { return problem(status, msg), nil }
+	if strings.HasPrefix(req.Op, "swarm_") { // the cluster's orders: a fleet set up by address too (obeySwarm refuses the master's own tunnel)
+		return f.obeySwarm(st, req), nil
+	}
 	if st.Relay == "" || f.namesSelf(st) {
 		return refuse(http.StatusForbidden, "this box follows no master over a relay")
 	}
@@ -1606,7 +1612,7 @@ func (f *Fleet) follow(ctx context.Context, st MemberState, next NextMaster) boo
 	}
 	hostname, _ := f.Hostname()
 	conn.SetWriteDeadline(time.Now().Add(writeWait))
-	err = conn.WriteJSON(frame{T: "hello", Hostname: cut(hostname), Version: cut(f.Version()), Caps: []string{CapHandover}, Probe: true})
+	err = conn.WriteJSON(frame{T: "hello", Hostname: cut(hostname), Version: cut(f.Version()), Caps: []string{CapHandover, CapSwarm}, Probe: true})
 	if err == nil { // the move is saved only once next checked the key again and said so
 		conn.SetReadDeadline(time.Now().Add(helloWait))
 		var ack frame

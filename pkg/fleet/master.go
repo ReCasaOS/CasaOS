@@ -279,6 +279,9 @@ func (f *Fleet) attach(t *tunnel, hello frame) bool {
 	}
 	f.RefreshBackups(t.boxID)
 	go f.drain(t.boxID)
+	if !st.Boxes[i].Self && slices.Contains(st.Boxes[i].Caps, CapSwarm) {
+		go f.reconcileSwarm(t.boxID)
+	}
 	if unpost {
 		go f.sendUnpost()
 	}
@@ -635,6 +638,9 @@ func (f *Fleet) DisableMaster() error {
 	if f.oldMasterBehind() { // the fleet at the relay is the one the old master still waits on
 		return errOldMasterBehind
 	}
+	if f.SwarmOn() { // its boxes could not be told to leave the cluster once their tunnels are gone
+		return ErrSwarmOn
+	}
 	f.mu.Lock()
 	st, _ := f.loadMaster()
 	rs, haveRelay := f.loadRelay()
@@ -777,6 +783,7 @@ func (f *Fleet) RemoveBox(id string) error {
 	if f.handoverPending() {
 		return ErrHandoverPending
 	}
+	f.dropFromSwarm(id)
 	f.mu.Lock()
 	st, on := f.master()
 	if !on {

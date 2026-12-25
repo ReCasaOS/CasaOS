@@ -17,7 +17,7 @@ type frame struct {
 	WebPort   string            `json:"web_port,omitempty"`   // hello: and port
 	BoxKey    string            `json:"box_key,omitempty"`    // hello: the box's public key, base64url raw ed25519; only over a relay
 	NodeID    string            `json:"node_id,omitempty"`    // hello: the box's node id on the relay's private network
-	Caps      []string          `json:"caps,omitempty"`       // hello: what the box's core can do (CapHandover)
+	Caps      []string          `json:"caps,omitempty"`       // hello: what the box's core can do (CapHandover, CapSwarm)
 	Probe     bool              `json:"probe,omitempty"`      // hello: a box checking a next master took its key, not following it yet
 	NextGen   int               `json:"next_gen,omitempty"`   // hello: the gen of the next master the box keeps, 0 none
 	Op        string            `json:"op,omitempty"`         // ctl: prepare | next | commit | abort | unpost; its fields travel in Body

@@ -32,7 +32,7 @@ type Box struct {
 	// NeedsRecode: the master changed relay since this box's code was made, so the box
 	// still looks for it on the old relay's network; cleared by RotateCode.
 	NeedsRecode bool `json:"needs_recode,omitempty"`
-	// Caps are what the box's core said it can do in its last hello (CapHandover), known ones only.
+	// Caps are what the box's core said it can do in its last hello (CapHandover, CapSwarm), known ones only.
 	Caps []string `json:"caps,omitempty"`
 	// NodeName is the box's name on the relay's private network when it is not
 	// nodeName(ID): a box that was the fleet's master keeps the name it took then
@@ -48,7 +48,7 @@ const CapHandover = "handover"
 func knownCaps(said []string) []string {
 	var out []string
 	for _, c := range said {
-		if c == CapHandover && !slices.Contains(out, c) {
+		if (c == CapHandover || c == CapSwarm) && !slices.Contains(out, c) {
 			out = append(out, c)
 		}
 	}

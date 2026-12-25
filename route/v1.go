@@ -336,6 +336,16 @@ func InitV1Router() http.Handler {
 			v1FleetGroup.DELETE("/remote/devices/:id", v1.DeleteFleetRemoteDevice, headerTokenOnly)
 			v1FleetGroup.PUT("/member", v1.PutFleetMember, headerTokenOnly)
 			v1FleetGroup.DELETE("/member", v1.DeleteFleetMember, headerTokenOnly)
+			// the cluster (Docker swarm): on the master, and the acceptance on a member itself
+			v1FleetGroup.GET("/swarm", v1.GetFleetSwarm)
+			v1FleetGroup.PUT("/swarm", v1.PutFleetSwarm, headerTokenOnly)
+			v1FleetGroup.POST("/swarm/nodes/:id", v1.PostFleetSwarmNode, headerTokenOnly)
+			v1FleetGroup.DELETE("/swarm/nodes/:id", v1.DeleteFleetSwarmNode, headerTokenOnly)
+			v1FleetGroup.PUT("/swarm/nodes/:id/labels", v1.PutFleetSwarmLabels, headerTokenOnly)
+			v1FleetGroup.PUT("/swarm/managers", v1.PutFleetSwarmManagers, headerTokenOnly)
+			v1FleetGroup.GET("/member/swarm", v1.GetFleetMemberSwarm)
+			v1FleetGroup.PUT("/member/swarm", v1.PutFleetMemberSwarm, headerTokenOnly)
+			v1FleetGroup.DELETE("/member/swarm", v1.DeleteFleetMemberSwarm, headerTokenOnly)
 		}
 
 		// Public sharing: the box's name at its relay and the apps published under it. Reads take what the group
