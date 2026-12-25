@@ -301,7 +301,7 @@ func (f *Fleet) Leave() error {
 	}
 	if member { // a box out of the fleet gives its master no more power over it
 		f.swarmMu.Lock()
-		if err := f.leaveOwnSwarm(st); err != nil {
+		if err := f.leaveOwnSwarm(st, false); err != nil {
 			f.Log("fleet: cannot leave the fleet's cluster; leave it from Docker", err)
 			if err := f.clearAccept(); err != nil {
 				f.Log("fleet: cannot remove swarm-accept.json", err)

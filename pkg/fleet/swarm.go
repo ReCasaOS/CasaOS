@@ -78,6 +78,24 @@ func (f *Fleet) SwarmOn() bool {
 	return on
 }
 
+// ErrDockerAnswers refuses a forget: Docker answers, so the cluster is turned off the normal way.
+var ErrDockerAnswers = errors.New("Docker answers on this box: turn the cluster off instead of forgetting it")
+
+// forgetRefused says whether a forget may go on after the probe's err: only
+// when nothing answers on Docker's socket (gone, or refusing connections). A
+// Docker that answered, even with an error, is turned off the normal way; one
+// too slow may be busy, and is asked again.
+func forgetRefused(err error) error {
+	var ee *engineError
+	switch {
+	case err == nil, errors.As(err, &ee):
+		return ErrDockerAnswers
+	case errors.Is(err, ErrNoDocker), errors.Is(err, ErrDockerDown):
+		return nil
+	}
+	return err
+}
+
 // ErrSwarmOn is a change of the fleet the cluster must be turned off for first.
 var ErrSwarmOn = errors.New("the fleet's cluster is on: turn it off first")
 
@@ -334,15 +352,8 @@ func (f *Fleet) EnableSwarm(addr string) error {
 	}
 	_, serr := os.Stat(f.swarmPath())
 	ranOne := serr == nil
-	nodeID, err := f.Swarm.Init(ctx, addr)
-	if err != nil {
-		return err
-	}
 	// recorded at once: a cluster this master made and could not undo is still its own to turn off
-	rec := swarmRecord{Mode: mode, Addr: addr, SelfNode: nodeID, Nodes: map[string]string{}}
-	if i, err := f.Swarm.Probe(ctx); err == nil && i.NodeID == nodeID {
-		rec.ClusterID = i.ClusterID
-	}
+	rec := swarmRecord{Mode: mode, Addr: addr, Nodes: map[string]string{}}
 	undo := func(cause error) error {
 		cctx, ccancel := swarmCleanupCtx()
 		defer ccancel()
@@ -360,6 +371,29 @@ func (f *Fleet) EnableSwarm(addr string) error {
 			f.Log("fleet: cannot forget the cluster undone", rerr)
 		}
 		return cause
+	}
+	nodeID, err := f.Swarm.Init(ctx, addr)
+	if err != nil {
+		// the answer may be lost while the swarm was made: Docker was in none a moment ago, so one now is this call's
+		var ee *engineError
+		if errors.As(err, &ee) { // Docker answered a refusal: it made nothing, and a swarm there now is someone else's
+			return err
+		}
+		pctx, pcancel := swarmCleanupCtx()
+		i, perr := f.Swarm.Probe(pctx)
+		pcancel()
+		if perr != nil || i.State == "inactive" || !i.Manager || i.NodeID == "" {
+			return err
+		}
+		rec.ClusterID, rec.SelfNode = i.ClusterID, i.NodeID
+		if serr := f.saveSwarm(rec); serr != nil {
+			f.Log("fleet: cannot record the cluster made by an init that failed", serr)
+		}
+		return undo(err)
+	}
+	rec.SelfNode = nodeID
+	if i, err := f.Swarm.Probe(ctx); err == nil && i.NodeID == nodeID {
+		rec.ClusterID = i.ClusterID
 	}
 	if err := f.saveSwarm(rec); err != nil {
 		return undo(err)
@@ -439,7 +473,11 @@ func (f *Fleet) labelNode(ctx context.Context, nodeID, boxID, name, arch string,
 // then the master leaves (by force, as the last manager). A box offline now is
 // told when its tunnel comes back (reconcileSwarm). A swarm this master's
 // Docker is in that is not the one it made is left alone, and only forgotten.
-func (f *Fleet) DisableSwarm() error {
+//
+// forget drops the record when this box's Docker cannot be reached (gone for
+// good): nothing is left on the master's side, the boxes online are still told
+// to leave. Refused while Docker answers.
+func (f *Fleet) DisableSwarm(forget bool) error {
 	st, err := f.swarmMaster()
 	if err != nil {
 		return err
@@ -452,9 +490,13 @@ func (f *Fleet) DisableSwarm() error {
 	}
 	pctx, pcancel := swarmCtx()
 	defer pcancel()
-	// a Docker that does not answer, its socket gone included (stopped): the record stays, the owner asks again
+	// a Docker that does not answer, its socket gone included (stopped): the record stays, the owner asks again or forgets
 	info, err := f.Swarm.Probe(pctx)
-	if err != nil {
+	if forget {
+		if rerr := forgetRefused(err); rerr != nil {
+			return rerr
+		}
+	} else if err != nil {
 		return err
 	}
 	for boxID := range rec.Nodes {
@@ -465,7 +507,9 @@ func (f *Fleet) DisableSwarm() error {
 			}
 		}
 	}
-	if info.State != "inactive" && (info.ClusterID == rec.ClusterID || info.NodeID == rec.SelfNode) {
+	// never on an empty cluster id: a worker of another swarm reports none either
+	ours := (rec.ClusterID != "" && info.ClusterID == rec.ClusterID) || (rec.SelfNode != "" && info.NodeID == rec.SelfNode)
+	if !forget && info.State != "inactive" && ours {
 		// its own deadline: the boxes above may have taken 30 s each
 		ctx, cancel := swarmCleanupCtx()
 		defer cancel()
@@ -478,7 +522,11 @@ func (f *Fleet) DisableSwarm() error {
 		return err
 	}
 	name, selfID := selfName(st, f)
-	f.note(JournalEntry{Kind: KindSwarmOff, Box: selfID, Name: name})
+	text := ""
+	if forget {
+		text = "forgotten: Docker could not be reached"
+	}
+	f.note(JournalEntry{Kind: KindSwarmOff, Box: selfID, Name: name, Text: text})
 	return nil
 }
 

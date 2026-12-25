@@ -168,26 +168,37 @@ func (f *Fleet) AcceptSwarm() (MemberSwarm, error) {
 // itself, and withdraws the acceptance: it always works without the master. A
 // swarm this box did not join by the fleet is left alone. The tunnel is cut
 // so that the master, when it comes back, sees the box left and drops its node.
-func (f *Fleet) LeaveSwarm() error {
+//
+// forget withdraws the acceptance when this box's Docker cannot be reached
+// (gone for good), without the leave Docker would have confirmed. Refused
+// while Docker answers.
+func (f *Fleet) LeaveSwarm(forget bool) error {
 	f.swarmMu.Lock() // before memberFor: enrol changes the master under swarmMu
 	defer f.swarmMu.Unlock()
 	st, err := f.memberFor()
 	if err != nil {
 		return err
 	}
-	err = f.leaveOwnSwarm(st)
+	err = f.leaveOwnSwarm(st, forget)
 	f.m.drop()
 	return err
 }
 
 // leaveOwnSwarm leaves the cluster this box joined by the fleet, if its Docker
 // is still that node, and forgets the acceptance. The caller holds swarmMu.
-func (f *Fleet) leaveOwnSwarm(st MemberState) error {
+func (f *Fleet) leaveOwnSwarm(st MemberState, forget bool) error {
 	a, ok := f.loadAccept(st)
 	if !ok {
 		return f.clearAccept() // an acceptance for another master is worth nothing
 	}
-	if a.NodeID != "" {
+	if forget { // whether this box joined or not: a forget is only for a Docker that cannot be reached
+		ctx, cancel := swarmCtx()
+		err := forgetRefused(func() error { _, err := f.Swarm.Probe(ctx); return err }())
+		cancel()
+		if err != nil {
+			return err
+		}
+	} else if a.NodeID != "" {
 		ctx, cancel := swarmCtx()
 		defer cancel()
 		// the record stays until Docker is seen out of that node: one that does not answer, or is stopped, is asked again later
@@ -204,6 +215,10 @@ func (f *Fleet) leaveOwnSwarm(st MemberState) error {
 	}
 	if err := f.clearAccept(); err != nil {
 		return err
+	}
+	if forget {
+		logger.Info("fleet: this box forgot the fleet's cluster, its Docker unreachable, and withdrew its acceptance")
+		return nil
 	}
 	logger.Info("fleet: this box left the fleet's cluster and withdrew its acceptance")
 	return nil
@@ -353,7 +368,7 @@ func (f *Fleet) obeySwarm(st MemberState, req frame) frame {
 		if !ok || a.ClusterID != c.ClusterID {
 			return okBody(struct{}{}) // not in that cluster by the fleet: nothing to leave
 		}
-		if err := f.leaveOwnSwarm(st); err != nil {
+		if err := f.leaveOwnSwarm(st, false); err != nil {
 			return problem(http.StatusBadGateway, "the box could not leave the cluster: "+err.Error())
 		}
 		return okBody(struct{}{})
