@@ -40,6 +40,9 @@ var allowed = []struct {
 	{"GET", "/v2/app_management/operations", false},
 	{"GET", "/v2/app_management/compose/updates", true},
 	{"GET", "/v2/app_management/compose/updates/run", false},
+	// what one app runs and what it uses right now: read-only, and narrower than the compose list above
+	{"GET", "/v2/app_management/compose/{id}/containers", false},
+	{"GET", "/v2/app_management/compose/{id}/containers/stats", false},
 	{"GET", "/v2/app_management/logs/apps", false},
 	{"GET", "/v2/app_management/logs", false},
 	{"GET", "/v2/app_management/logs/events", false},
