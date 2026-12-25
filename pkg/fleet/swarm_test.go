@@ -61,6 +61,7 @@ type fakeEngine struct {
 	noDocker bool
 	tokenErr error // WorkerToken fails
 	initLost error // Init makes the swarm, then answers this error
+	probeErr error // Probe fails with this
 	leaveErr error // Leave fails
 	hostname string
 	leaves   int
@@ -75,6 +76,9 @@ func (e *fakeEngine) Probe(context.Context) (EngineInfo, error) {
 	defer e.mu.Unlock()
 	if e.noDocker {
 		return EngineInfo{}, ErrNoDocker
+	}
+	if e.probeErr != nil {
+		return EngineInfo{}, e.probeErr
 	}
 	i := e.info
 	if i.Manager {
@@ -1037,5 +1041,45 @@ func TestAnEmptyClusterIDNeverMatchesAnotherSwarm(t *testing.T) {
 	}
 	if l.engine.state() != "active" || l.engine.leaves != 0 {
 		t.Fatal("this box left a swarm that is not the fleet's")
+	}
+}
+
+func TestAForgetIsOnlyForADockerNothingAnswersOn(t *testing.T) {
+	l := newSwarmLab(t)
+	l.add("nas", nil)
+	l.on()
+	l.accept("nas") // accepted, not joined
+	if err := l.members["nas"].LeaveSwarm(true); !errors.Is(err, ErrDockerAnswers) {
+		t.Fatalf("a forget of an acceptance while Docker answers: %v", err)
+	}
+	for _, c := range []struct {
+		err  error
+		want error
+	}{
+		{&engineError{Status: 500, Message: "boom"}, ErrDockerAnswers}, // it answered
+		{ErrTimeout, ErrTimeout}, // slow, maybe busy: asked again
+		{ErrDockerDown, nil},
+	} {
+		l.engine.set(func(e *fakeEngine) { e.probeErr = c.err })
+		err := l.master.DisableSwarm(true)
+		if !errors.Is(err, c.want) || (c.want == nil && err != nil) {
+			t.Fatalf("forget after %v: %v, want %v", c.err, err, c.want)
+		}
+	}
+	if l.master.SwarmOn() {
+		t.Fatal("still on after a forget with nothing on the socket")
+	}
+}
+
+func TestAnInitRefusedNeverLeavesAnotherSwarm(t *testing.T) {
+	l := newSwarmLab(t)
+	l.engine.set(func(e *fakeEngine) {
+		e.initLost = &engineError{Status: 503, Message: "This node is already part of a swarm"}
+	})
+	if err := l.master.EnableSwarm("192.168.1.10"); err == nil || l.master.SwarmOn() {
+		t.Fatalf("a refused init: %v, on %v", err, l.master.SwarmOn())
+	}
+	if l.engine.state() == "inactive" || l.engine.leaves != 0 {
+		t.Fatal("the swarm Docker refused for was left")
 	}
 }

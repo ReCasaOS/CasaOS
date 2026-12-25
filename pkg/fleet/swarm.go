@@ -81,9 +81,19 @@ func (f *Fleet) SwarmOn() bool {
 // ErrDockerAnswers refuses a forget: Docker answers, so the cluster is turned off the normal way.
 var ErrDockerAnswers = errors.New("Docker answers on this box: turn the cluster off instead of forgetting it")
 
-// dockerUnreachable is a Docker that cannot be asked anything: its socket gone, not answering, or too slow.
-func dockerUnreachable(err error) bool {
-	return errors.Is(err, ErrNoDocker) || errors.Is(err, ErrDockerDown) || errors.Is(err, ErrTimeout)
+// forgetRefused says whether a forget may go on after the probe's err: only
+// when nothing answers on Docker's socket (gone, or refusing connections). A
+// Docker that answered, even with an error, is turned off the normal way; one
+// too slow may be busy, and is asked again.
+func forgetRefused(err error) error {
+	var ee *engineError
+	switch {
+	case err == nil, errors.As(err, &ee):
+		return ErrDockerAnswers
+	case errors.Is(err, ErrNoDocker), errors.Is(err, ErrDockerDown):
+		return nil
+	}
+	return err
 }
 
 // ErrSwarmOn is a change of the fleet the cluster must be turned off for first.
@@ -365,6 +375,10 @@ func (f *Fleet) EnableSwarm(addr string) error {
 	nodeID, err := f.Swarm.Init(ctx, addr)
 	if err != nil {
 		// the answer may be lost while the swarm was made: Docker was in none a moment ago, so one now is this call's
+		var ee *engineError
+		if errors.As(err, &ee) { // Docker answered a refusal: it made nothing, and a swarm there now is someone else's
+			return err
+		}
 		pctx, pcancel := swarmCleanupCtx()
 		i, perr := f.Swarm.Probe(pctx)
 		pcancel()
@@ -478,12 +492,11 @@ func (f *Fleet) DisableSwarm(forget bool) error {
 	defer pcancel()
 	// a Docker that does not answer, its socket gone included (stopped): the record stays, the owner asks again or forgets
 	info, err := f.Swarm.Probe(pctx)
-	switch {
-	case forget && err == nil:
-		return ErrDockerAnswers
-	case forget && !dockerUnreachable(err):
-		return err
-	case !forget && err != nil:
+	if forget {
+		if rerr := forgetRefused(err); rerr != nil {
+			return rerr
+		}
+	} else if err != nil {
 		return err
 	}
 	for boxID := range rec.Nodes {

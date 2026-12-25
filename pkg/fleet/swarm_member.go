@@ -191,20 +191,22 @@ func (f *Fleet) leaveOwnSwarm(st MemberState, forget bool) error {
 	if !ok {
 		return f.clearAccept() // an acceptance for another master is worth nothing
 	}
-	if a.NodeID != "" {
+	if forget { // whether this box joined or not: a forget is only for a Docker that cannot be reached
+		ctx, cancel := swarmCtx()
+		err := forgetRefused(func() error { _, err := f.Swarm.Probe(ctx); return err }())
+		cancel()
+		if err != nil {
+			return err
+		}
+	} else if a.NodeID != "" {
 		ctx, cancel := swarmCtx()
 		defer cancel()
 		// the record stays until Docker is seen out of that node: one that does not answer, or is stopped, is asked again later
 		info, err := f.Swarm.Probe(ctx)
-		switch {
-		case forget && err == nil:
-			return ErrDockerAnswers
-		case forget && !dockerUnreachable(err):
-			return err
-		case !forget && err != nil:
+		if err != nil {
 			return err
 		}
-		if !forget && info.State != "inactive" && info.NodeID == a.NodeID {
+		if info.State != "inactive" && info.NodeID == a.NodeID {
 			// a manager leaves only by force: the box's right to leave comes first
 			if err := f.Swarm.Leave(ctx, info.Manager); err != nil {
 				return err
