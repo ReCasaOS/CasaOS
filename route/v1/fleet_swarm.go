@@ -41,21 +41,25 @@ func GetFleetSwarm(ctx echo.Context) error {
 // @Tags fleet
 // @Security ApiKeyAuth
 // @Success 200 {object} model.Result
-// @Failure 409 {object} model.Result "not a master, or this box cannot run a cluster (data.reason)"
+// @Failure 409 {object} model.Result "not a master, this box cannot run a cluster (data.reason), or forget while Docker answers"
 // @Router /fleet/swarm [put]
 func PutFleetSwarm(ctx echo.Context) error {
 	var body struct {
 		Enabled *bool  `json:"enabled"`
 		Addr    string `json:"addr"`
+		Forget  bool   `json:"forget"` // with enabled false: drop the record of a cluster whose Docker is gone
 	}
 	if err := ctx.Bind(&body); err != nil || body.Enabled == nil {
 		return bad(ctx, errors.New("say enabled true or false"))
 	}
 	var err error
-	if *body.Enabled {
+	switch {
+	case *body.Enabled && body.Forget:
+		return bad(ctx, errors.New("forget goes with enabled false"))
+	case *body.Enabled:
 		err = fleet.Default.EnableSwarm(body.Addr)
-	} else {
-		err = fleet.Default.DisableSwarm()
+	default:
+		err = fleet.Default.DisableSwarm(body.Forget)
 	}
 	if err != nil {
 		return swarmFail(ctx, err)
@@ -185,16 +189,19 @@ func PutFleetMemberSwarm(ctx echo.Context) error {
 }
 
 // DeleteFleetMemberSwarm takes this box out of the fleet's cluster now and
-// withdraws the acceptance; it needs no master.
+// withdraws the acceptance; it needs no master. forget=true withdraws it when
+// this box's Docker cannot be reached, without the leave.
 //
 // @Summary fleet: leave the cluster from this box
 // @Produce application/json
 // @Tags fleet
 // @Security ApiKeyAuth
+// @Param forget query bool false "Docker is gone for good: withdraw without leaving"
 // @Success 200 {object} model.Result
+// @Failure 409 {object} model.Result "forget while Docker answers"
 // @Router /fleet/member/swarm [delete]
 func DeleteFleetMemberSwarm(ctx echo.Context) error {
-	if err := fleet.Default.LeaveSwarm(); err != nil {
+	if err := fleet.Default.LeaveSwarm(ctx.QueryParam("forget") == "true"); err != nil {
 		return swarmFail(ctx, err)
 	}
 	return GetFleetMemberSwarm(ctx)
@@ -208,7 +215,7 @@ func swarmFail(ctx echo.Context, err error) error {
 		return ctx.JSON(http.StatusConflict, model.Result{Success: common_err.CLIENT_ERROR, Message: err.Error(), Data: map[string]string{"reason": r.Reason}})
 	case errors.Is(err, fleet.ErrNoBox):
 		return fail(ctx, http.StatusNotFound, err)
-	case errors.Is(err, fleet.ErrMasterOff), errors.Is(err, fleet.ErrSwarmOff), errors.Is(err, fleet.ErrSwarmOn), errors.Is(err, fleet.ErrNotAMember):
+	case errors.Is(err, fleet.ErrMasterOff), errors.Is(err, fleet.ErrSwarmOff), errors.Is(err, fleet.ErrSwarmOn), errors.Is(err, fleet.ErrNotAMember), errors.Is(err, fleet.ErrDockerAnswers):
 		return fail(ctx, http.StatusConflict, err)
 	case errors.Is(err, fleet.ErrNoDocker), errors.Is(err, fleet.ErrDockerDown), errors.Is(err, fleet.ErrOffline):
 		return fail(ctx, http.StatusServiceUnavailable, err)

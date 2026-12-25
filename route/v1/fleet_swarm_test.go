@@ -30,6 +30,9 @@ func TestTheClusterRoutesAnswerTheirRefusals(t *testing.T) {
 	if rec := swarmCall(t, PutFleetSwarm, http.MethodPut, `{}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("no enabled: %d", rec.Code)
 	}
+	if rec := swarmCall(t, PutFleetSwarm, http.MethodPut, `{"enabled":true,"forget":true}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("forget with enabled true: %d", rec.Code)
+	}
 	if rec := swarmCall(t, PutFleetMemberSwarm, http.MethodPut, `{"accept":false}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("accept false: %d", rec.Code)
 	}
@@ -45,11 +48,12 @@ func TestARefusalCarriesItsReason(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
 	for err, want := range map[error]int{
 		&fleet.SwarmRefusal{Reason: fleet.SwarmPodman}: http.StatusConflict,
-		fleet.ErrNoBox:     http.StatusNotFound,
-		fleet.ErrSwarmOff:  http.StatusConflict,
-		fleet.ErrNoDocker:  http.StatusServiceUnavailable,
-		fleet.ErrTimeout:   http.StatusGatewayTimeout,
-		errors.New("else"): http.StatusBadRequest,
+		fleet.ErrNoBox:         http.StatusNotFound,
+		fleet.ErrSwarmOff:      http.StatusConflict,
+		fleet.ErrDockerAnswers: http.StatusConflict,
+		fleet.ErrNoDocker:      http.StatusServiceUnavailable,
+		fleet.ErrTimeout:       http.StatusGatewayTimeout,
+		errors.New("else"):     http.StatusBadRequest,
 	} {
 		rec := httptest.NewRecorder()
 		swarmFail(echo.New().NewContext(req, rec), err) //nolint:errcheck // the recorder holds the answer
