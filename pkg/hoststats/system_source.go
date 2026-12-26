@@ -146,7 +146,7 @@ func (s *SystemSource) Read(ctx context.Context) (Reading, error) {
 	if err != nil {
 		return Reading{}, err
 	}
-	r.MemTotal, r.MemUsed, r.MemCached = vm.Total, vm.Used, vm.Cached+vm.Buffers
+	r.MemTotal, r.MemUsed, r.MemCached = vm.Total, UsedMemory(vm), ReclaimableCache(vm)
 	sw, err := mem.SwapMemoryWithContext(ctx)
 	if err != nil {
 		return Reading{}, err
