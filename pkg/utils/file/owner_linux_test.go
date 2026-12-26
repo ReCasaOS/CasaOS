@@ -162,11 +162,18 @@ func TestACopyGivesTheOwnerToWhatItMakesOnly(t *testing.T) {
 	writeTestFile(t, filepath.Join(src, "a.jpg"), "a")
 	writeTestFile(t, filepath.Join(src, "sub", "b.jpg"), "b")
 	dst := filepath.Join(base, "dst")
-	// already there: the folder and one file keep their owner
-	if err := os.MkdirAll(filepath.Join(dst, "Album"), 0o755); err != nil {
+	// already there: the folders keep their owner (an empty one its mode too); a file copied over gets the owner
+	if err := os.MkdirAll(filepath.Join(dst, "Album", "empty"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(filepath.Join(dst, "Album", "empty"), 1000, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(src, "empty"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	writeTestFile(t, filepath.Join(dst, "Album", "a.jpg"), "old")
+	writeTestFile(t, filepath.Join(dst, "Album", "sub"), "a file in the way of the folder sub: the new folder gets the owner")
 	writeTestFile(t, filepath.Join(src, "sub", "c.jpg"), "c")
 	writeTestFile(t, filepath.Join(src, "d.jpg"), "d")
 	if err := os.Mkdir(filepath.Join(dst, "Album", "d.jpg"), 0o755); err != nil { // an empty folder gives way
@@ -179,7 +186,11 @@ func TestACopyGivesTheOwnerToWhatItMakesOnly(t *testing.T) {
 	}
 	wantOwner(t, dst, 0, 0)
 	wantOwner(t, filepath.Join(dst, "Album"), 0, 0)
-	wantOwner(t, filepath.Join(dst, "Album", "a.jpg"), 0, 0)
+	wantOwner(t, filepath.Join(dst, "Album", "a.jpg"), testUID, testGID)
+	wantOwner(t, filepath.Join(dst, "Album", "empty"), 1000, 1000)
+	if info, err := os.Stat(filepath.Join(dst, "Album", "empty")); err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("the empty folder that was there: %v %v, want it kept 0700", info.Mode(), err)
+	}
 	wantOwner(t, filepath.Join(dst, "Album", "sub"), testUID, testGID)
 	wantOwner(t, filepath.Join(dst, "Album", "sub", "b.jpg"), testUID, testGID)
 	wantOwner(t, filepath.Join(dst, "Album", "sub", "c.jpg"), testUID, testGID)
@@ -228,6 +239,6 @@ func TestACopyInRootsGivesTheOwnerToWhatItMakesOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantOwner(t, filepath.Join(dstDir, "Album"), 0, 0)
-	wantOwner(t, filepath.Join(dstDir, "Album", "a.jpg"), 0, 0)
+	wantOwner(t, filepath.Join(dstDir, "Album", "a.jpg"), testUID, testGID) // copied over: the owner too
 	wantOwner(t, filepath.Join(dstDir, "Album", "gone.jpg"), testUID, testGID)
 }

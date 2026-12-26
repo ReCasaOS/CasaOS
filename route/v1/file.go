@@ -699,7 +699,8 @@ func PostFileUpload(ctx echo.Context) error {
 // upload cut short leaves the old file whole.
 func writeUploaded(path string, r io.Reader) error {
 	if _, err := os.Stat(path); err == nil {
-		return file.ReplaceFileFrom(path, r) // an existing file keeps its mode, its owner and its other names; a link to nothing is replaced
+		// an existing file keeps its mode and its other names, and its owner unless one is set for Files' new files
+		return file.ReplaceFileFromAs(path, r, file.NewChown())
 	}
 	made := file.FirstMissing(os.Lstat, filepath.Dir(path)) // the folders the write makes on its way
 	if err := file.WriteFileAtomicFrom(path, r, 0o644); err != nil {

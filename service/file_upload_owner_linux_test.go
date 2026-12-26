@@ -13,7 +13,7 @@ import (
 )
 
 // An upload into folders that are not there yet: the folders it makes and the file get the
-// owner set for Files' new files; the folder it went into, and a file it replaced, keep theirs.
+// owner set for Files' new files, and so does a file it replaced; the folder it went into keeps its owner.
 func TestAnUploadGivesTheOwnerToWhatItMakesOnly(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("chown needs root: run in a throwaway root container")
@@ -36,7 +36,7 @@ func TestAnUploadGivesTheOwnerToWhatItMakesOnly(t *testing.T) {
 	if err := uploads.UploadFile(nil, dir, 1, 3, 3, 1, 3, "o-3", "old.txt", "old.txt", uploadChunk(t, "new")); err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range map[string]uint32{"": 0, "Album": 4321, "Album/2026": 4321, "Album/2026/a.txt": 4321, "old.txt": 0} {
+	for name, want := range map[string]uint32{"": 0, "Album": 4321, "Album/2026": 4321, "Album/2026/a.txt": 4321, "old.txt": 4321} {
 		info, err := os.Lstat(filepath.Join(dir, name))
 		if err != nil {
 			t.Fatal(err)

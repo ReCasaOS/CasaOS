@@ -15,7 +15,10 @@ func ReplaceFile(path string, data []byte) error {
 
 // ReplaceFileFrom writes what it reads from r over an existing file as WriteFileAtomic does, for a file someone edits or sends again: through a link it
 // writes the link's target, the new file keeps the old one's mode and owner, and a file with hard links is written in place.
-func ReplaceFileFrom(path string, r io.Reader) error {
+func ReplaceFileFrom(path string, r io.Reader) error { return ReplaceFileFromAs(path, r, nil) }
+
+// ReplaceFileFromAs is ReplaceFileFrom that then gives the file c's owner (none for a nil c).
+func ReplaceFileFromAs(path string, r io.Reader, c *Chown) error {
 	path, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return err
@@ -30,6 +33,7 @@ func ReplaceFileFrom(path string, r io.Reader) error {
 		if err != nil {
 			return err
 		}
+		c.ApplyFile(f)
 		n, err := io.Copy(f, r) // the new content first, then the old tail cut: never an empty file on the way
 		if err == nil {
 			err = f.Truncate(n)
@@ -46,6 +50,7 @@ func ReplaceFileFrom(path string, r io.Reader) error {
 		if err := tmp.Chown(int(st.Uid), int(st.Gid)); err != nil {
 			return err
 		}
+		c.ApplyFile(tmp)
 		if err := tmp.Chmod(info.Mode()); err != nil { // after Chown, which clears setuid and setgid
 			return err
 		}

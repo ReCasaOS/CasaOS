@@ -102,7 +102,6 @@ func copyRootFile(ctx context.Context, src *os.Root, s string, dst *os.Root, d s
 	} else if !info.Mode().IsRegular() {
 		return fmt.Errorf("%s: %w", s, ErrNotRegular)
 	}
-	_, before := dst.Stat(d) // a link to nothing there: the open below makes the file it points to
 	out, err := dst.OpenFile(d, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NONBLOCK, mode)
 	if err != nil {
 		return err
@@ -114,9 +113,7 @@ func copyRootFile(ctx context.Context, src *os.Root, s string, dst *os.Root, d s
 		}
 		return err
 	}
-	if before != nil { // only a file that was not there: one copied over keeps its owner
-		chownOf(ctx).ApplyFile(out)
-	}
+	chownOf(ctx).ApplyFile(out) // new or copied over, by its descriptor: the owner set for Files' new files
 	_, err = io.Copy(out, ctxReader{ctx, in})
 	if closeErr := out.Close(); err == nil {
 		err = closeErr
