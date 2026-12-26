@@ -38,8 +38,11 @@ func ReplaceFileFromAs(path string, r io.Reader, c *Chown) error {
 		if err == nil {
 			err = f.Truncate(n)
 		}
-		if err == nil && c != nil {
-			err = f.Chmod(info.Mode()) // the chown cleared setuid and setgid
+		if err == nil && c != nil { // a chown clears setuid and setgid: put them back; a refused one changed nothing
+			var now os.FileInfo
+			if now, err = f.Stat(); err == nil && now.Mode() != info.Mode() {
+				err = f.Chmod(info.Mode())
+			}
 		}
 		if err == nil {
 			err = f.Sync()

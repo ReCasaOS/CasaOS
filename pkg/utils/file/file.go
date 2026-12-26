@@ -270,10 +270,10 @@ func copyFile(ctx context.Context, src, dst, style string) error {
 		}
 	}
 	if err == io.EOF {
-		err = tmp.Chmod(srcinfo.Mode())
-	}
-	if err == nil { // a new file, or one copied over: both are this new file, the owner set for Files' new files
+		// a new file, or one copied over: both are this new file, the owner set for Files' new
+		// files; before the mode, as a chown clears setuid and setgid
 		chownOf(ctx).ApplyFile(tmp)
+		err = tmp.Chmod(srcinfo.Mode())
 	}
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
@@ -373,9 +373,8 @@ func copyDir(ctx context.Context, src, dst, style string, made map[[2]uint64]boo
 		if style == "skip" {
 			return nil
 		}
-		info, lerr := os.Lstat(dst)
-		if os.Remove(dst) == nil && (lerr != nil || !info.IsDir()) {
-			newFrom = dst // a file or a link that gave way: the folder made in its place is new
+		if os.Remove(dst) == nil {
+			newFrom = dst // what gave way (a file, a link, an empty folder): the folder made in its place is new
 		}
 	}
 	if err = os.MkdirAll(dst, srcinfo.Mode()); err != nil {

@@ -163,8 +163,16 @@ func TestACopyGivesTheOwnerToWhatItMakesOnly(t *testing.T) {
 	writeTestFile(t, filepath.Join(src, "a.jpg"), "a")
 	writeTestFile(t, filepath.Join(src, "sub", "b.jpg"), "b")
 	dst := filepath.Join(base, "dst")
-	// already there: the folder keeps its owner; a file copied over gets the owner
-	if err := os.MkdirAll(filepath.Join(dst, "Album"), 0o755); err != nil {
+	// already there: the folder keeps its owner; a file copied over gets the owner, and so does an
+	// empty folder, which the copy removes and makes again
+	if err := os.MkdirAll(filepath.Join(dst, "Album", "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(src, "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(src, "suid"), "s")
+	if err := os.Chmod(filepath.Join(src, "suid"), 0o755|os.ModeSetuid|os.ModeSetgid); err != nil {
 		t.Fatal(err)
 	}
 	writeTestFile(t, filepath.Join(dst, "Album", "a.jpg"), "old")
@@ -182,6 +190,11 @@ func TestACopyGivesTheOwnerToWhatItMakesOnly(t *testing.T) {
 	wantOwner(t, dst, 0, 0)
 	wantOwner(t, filepath.Join(dst, "Album"), 0, 0)
 	wantOwner(t, filepath.Join(dst, "Album", "a.jpg"), testUID, testGID)
+	wantOwner(t, filepath.Join(dst, "Album", "empty"), testUID, testGID)
+	wantOwner(t, filepath.Join(dst, "Album", "suid"), testUID, testGID)
+	if info, _ := os.Stat(filepath.Join(dst, "Album", "suid")); info.Mode() != 0o755|os.ModeSetuid|os.ModeSetgid {
+		t.Errorf("the copy of a setuid file is %v: the chown took its bits", info.Mode())
+	}
 	wantOwner(t, filepath.Join(dst, "Album", "sub"), testUID, testGID)
 	wantOwner(t, filepath.Join(dst, "Album", "sub", "b.jpg"), testUID, testGID)
 	wantOwner(t, filepath.Join(dst, "Album", "sub", "c.jpg"), testUID, testGID)
@@ -294,5 +307,22 @@ func TestAReplaceWithAChosenOwnerIsDoneWhereTheOldOwnerCannotBeGivenBack(t *test
 	}
 	if b, _ := os.ReadFile(name); string(b) != "new" {
 		t.Errorf("holds %q", b)
+	}
+}
+
+// Not root, over a file of another owner that has two names: the chosen owner is refused, the
+// mode is left alone, and the new content is there through both names.
+// CASAOS_TEST_FOREIGN_LINKED is such a file, CASAOS_TEST_FOREIGN_LINKED2 its other name.
+func TestARefusedChownLeavesAnInPlaceReplaceDone(t *testing.T) {
+	name, other := os.Getenv("CASAOS_TEST_FOREIGN_LINKED"), os.Getenv("CASAOS_TEST_FOREIGN_LINKED2")
+	if os.Geteuid() == 0 || name == "" || other == "" {
+		t.Skip("needs a non-root user and CASAOS_TEST_FOREIGN_LINKED(2)")
+	}
+	useOwner(t, &Owner{UID: testUID, GID: testGID})
+	if err := ReplaceFileFromAs(name, strings.NewReader("new"), NewChown()); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(other); string(b) != "new" {
+		t.Errorf("the other name holds %q", b)
 	}
 }
