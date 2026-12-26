@@ -272,6 +272,9 @@ func copyFile(ctx context.Context, src, dst, style string) error {
 	if err == io.EOF {
 		err = tmp.Chmod(srcinfo.Mode())
 	}
+	if err == nil && dstErr != nil { // only a file that was not there: one copied over is left as before
+		chownOf(ctx).Apply(Host, tmp.Name())
+	}
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}
@@ -372,9 +375,11 @@ func copyDir(ctx context.Context, src, dst, style string, made map[[2]uint64]boo
 			os.Remove(dst)
 		}
 	}
+	newFrom := FirstMissing(os.Lstat, dst) // after the Remove, which leaves a folder that is not empty
 	if err = os.MkdirAll(dst, srcinfo.Mode()); err != nil {
 		return err
 	}
+	chownOf(ctx).ApplyDown(Host, newFrom, dst)
 	if info, err := os.Stat(dst); err == nil {
 		if key, ok := fileKey(info); ok {
 			made[key] = true

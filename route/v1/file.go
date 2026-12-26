@@ -632,10 +632,12 @@ func PostFileUpload(ctx echo.Context) error {
 		return outsideRoots(ctx, err)
 	}
 	if dirPath != "" {
+		made := file.FirstMissing(os.Lstat, path+"/"+dirPath)
 		if err := file.MkDir(path + "/" + dirPath); err != nil {
 			logger.Error("error when trying to create `"+path+"/"+dirPath+"`", zap.Error(err))
 			return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: err.Error()})
 		}
+		file.NewChown().ApplyDown(file.Host, made, path+"/"+dirPath)
 	}
 
 	path += "/" + relative
@@ -699,7 +701,11 @@ func writeUploaded(path string, r io.Reader) error {
 	if _, err := os.Stat(path); err == nil {
 		return file.ReplaceFileFrom(path, r) // an existing file keeps its mode, its owner and its other names; a link to nothing is replaced
 	}
-	return file.WriteFileAtomicFrom(path, r, 0o644)
+	if err := file.WriteFileAtomicFrom(path, r, 0o644); err != nil {
+		return err
+	}
+	file.NewChown().Apply(file.Host, path) // a new file only: the owner set for Files' new files
+	return nil
 }
 
 // chunkAssembly keeps two chunks of one upload from assembling it at once.

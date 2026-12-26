@@ -315,7 +315,9 @@ func (c *systemService) MkdirAll(path string) (int, error) {
 		return common_err.DIR_ALREADY_EXISTS, nil
 	} else {
 		if os.IsNotExist(err) {
+			made := ufile.FirstMissing(os.Lstat, path)
 			os.MkdirAll(path, os.ModePerm)
+			ufile.NewChown().ApplyDown(ufile.Host, made, path)
 			return common_err.SUCCESS, nil
 		} else if strings.Contains(err.Error(), ": not a directory") {
 			return common_err.FILE_OR_DIR_EXISTS, err
@@ -346,7 +348,9 @@ func (c *systemService) CreateFile(path string) (int, error) {
 		return common_err.FILE_OR_DIR_EXISTS, nil
 	} else {
 		if os.IsNotExist(err) {
-			file.CreateFile(path)
+			if err := file.CreateFile(path); err == nil {
+				ufile.NewChown().Apply(ufile.Host, path)
+			}
 			return common_err.SUCCESS, nil
 		}
 	}

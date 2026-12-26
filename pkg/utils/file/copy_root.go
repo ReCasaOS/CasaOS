@@ -52,7 +52,9 @@ func copyRootEntry(ctx context.Context, src *os.Root, s string, dst *os.Root, d,
 	}
 	switch {
 	case info.IsDir():
-		if err := dst.Mkdir(d, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+		if err := dst.Mkdir(d, 0o755); err == nil {
+			chownOf(ctx).Apply(dst, d)
+		} else if !errors.Is(err, fs.ErrExist) {
 			return err
 		}
 		dir, err := src.Open(s)
@@ -100,6 +102,7 @@ func copyRootFile(ctx context.Context, src *os.Root, s string, dst *os.Root, d s
 	} else if !info.Mode().IsRegular() {
 		return fmt.Errorf("%s: %w", s, ErrNotRegular)
 	}
+	_, before := dst.Lstat(d)
 	out, err := dst.OpenFile(d, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NONBLOCK, mode)
 	if err != nil {
 		return err
@@ -110,6 +113,9 @@ func copyRootFile(ctx context.Context, src *os.Root, s string, dst *os.Root, d s
 			err = fmt.Errorf("%s: %w", d, ErrNotRegular)
 		}
 		return err
+	}
+	if before != nil { // only a file that was not there: one copied over keeps its owner
+		chownOf(ctx).Apply(dst, d)
 	}
 	_, err = io.Copy(out, ctxReader{ctx, in})
 	if closeErr := out.Close(); err == nil {
