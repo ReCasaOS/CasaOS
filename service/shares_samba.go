@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/ReCasaOS/CasaOS-Common/utils/appdata"
 	"github.com/ReCasaOS/CasaOS/pkg/config"
 	model2 "github.com/ReCasaOS/CasaOS/service/model"
 )
@@ -318,6 +320,9 @@ var ErrSharePathNotOnDisk = errors.New("under /media and /mnt only a folder on a
 func ValidateNewSharePath(path string) (string, error) {
 	resolved, err := ValidateSharePath(path)
 	if err != nil {
+		return "", err
+	}
+	if err := appdata.CheckExport(context.Background(), resolved); err != nil {
 		return "", err
 	}
 
