@@ -31,6 +31,7 @@ import (
 	"github.com/ReCasaOS/CasaOS/pkg/autoupdate"
 	"github.com/ReCasaOS/CasaOS/pkg/config"
 	"github.com/ReCasaOS/CasaOS/pkg/cpufreq"
+	"github.com/ReCasaOS/CasaOS/pkg/hoststats"
 	"github.com/ReCasaOS/CasaOS/pkg/hwmon"
 	"github.com/ReCasaOS/CasaOS/pkg/installersig"
 	"github.com/ReCasaOS/CasaOS/pkg/osplan"
@@ -459,7 +460,8 @@ func (c *systemService) GetCpuInfo() []cpu.InfoStat {
 
 func (c *systemService) GetMemInfo() map[string]interface{} {
 	memInfo, _ := mem.VirtualMemory()
-	memInfo.UsedPercent, _ = strconv.ParseFloat(fmt.Sprintf("%.1f", memInfo.UsedPercent), 64)
+	memInfo.Used = hoststats.UsedMemory(memInfo)
+	memInfo.UsedPercent, _ = strconv.ParseFloat(fmt.Sprintf("%.1f", hoststats.UsedPercent(memInfo)), 64)
 	memData := make(map[string]interface{})
 	memData["total"] = memInfo.Total
 	memData["available"] = memInfo.Available
