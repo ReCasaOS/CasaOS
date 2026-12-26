@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
+	ufile "github.com/ReCasaOS/CasaOS/pkg/utils/file"
 	"github.com/labstack/echo/v4"
 	"go.uber.org/zap"
 )
@@ -120,6 +121,8 @@ type uploadFS interface {
 	OpenFile(name string, flag int, perm fs.FileMode) (*os.File, error)
 	Rename(oldname, newname string) error
 	Remove(name string) error
+	Lstat(name string) (fs.FileInfo, error)
+	Lchown(name string, uid, gid int) error
 }
 
 type hostFS struct{}
@@ -128,6 +131,8 @@ func (hostFS) Stat(name string) (fs.FileInfo, error)        { return os.Stat(nam
 func (hostFS) MkdirAll(name string, perm fs.FileMode) error { return os.MkdirAll(name, perm) }
 func (hostFS) Rename(oldname, newname string) error         { return os.Rename(oldname, newname) }
 func (hostFS) Remove(name string) error                     { return os.Remove(name) }
+func (hostFS) Lstat(name string) (fs.FileInfo, error)       { return os.Lstat(name) }
+func (hostFS) Lchown(name string, uid, gid int) error       { return os.Lchown(name, uid, gid) }
 func (hostFS) OpenFile(name string, flag int, perm fs.FileMode) (*os.File, error) {
 	return os.OpenFile(name, flag, perm)
 }
@@ -219,11 +224,13 @@ func (s *FileUploadService) upload(
 		// uploaded file is folder
 		folderPath := filepath.Dir(filepath.Join(base, relativePath))
 		if _, err := fsys.Stat(folderPath); os.IsNotExist(err) {
+			made := ufile.FirstMissing(fsys.Lstat, folderPath)
 			err := fsys.MkdirAll(folderPath, os.ModePerm)
 			if err != nil {
 				s.lock.Unlock()
 				return err
 			}
+			ufile.NewChown().ApplyDown(fsys, made, folderPath)
 		}
 	}
 
@@ -294,11 +301,15 @@ func (s *FileUploadService) upload(
 
 		// the answer to the last chunk is the answer to the upload: it says when the file is not there
 		err := file.Sync() // on disk before it takes the name: a power cut leaves no empty file there
+		final := filepath.Join(base, relativePath)
+		if _, before := fsys.Lstat(final); err == nil && before != nil { // a new file only: the owner set for Files' new files, by its descriptor
+			ufile.NewChown().ApplyFile(file)
+		}
 		if closeErr := file.Close(); err == nil {
 			err = closeErr
 		}
 		if err == nil {
-			err = fsys.Rename(temp, filepath.Join(base, relativePath))
+			err = fsys.Rename(temp, final)
 		}
 		if err != nil {
 			logger.Error("an upload could not take its name", zap.Error(err))

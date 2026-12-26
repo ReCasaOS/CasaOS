@@ -179,6 +179,8 @@ func fileOperate(ctx context.Context, k string) {
 	if temp.Type == "compress" {
 		compressItems(ctx, k, &temp, access, fail)
 	}
+	// what a copy, or a move to another disk, makes is given the owner set for Files' new files
+	ctx = file.WithChown(ctx, file.NewChown())
 	for i := 0; i < len(temp.Item) && ctx.Err() == nil && (temp.Type == "copy" || temp.Type == "move"); i++ {
 		v := temp.Item[i]
 		if access != nil {

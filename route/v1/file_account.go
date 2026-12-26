@@ -73,9 +73,11 @@ func accountMkdir(root *os.Root, rel string) int {
 	if _, err := root.Lstat(rel); err == nil {
 		return common_err.DIR_ALREADY_EXISTS
 	}
+	made := file.FirstMissing(root.Lstat, rel)
 	if err := root.MkdirAll(rel, 0o755); err != nil {
 		return common_err.SERVICE_ERROR
 	}
+	file.NewChown().ApplyDown(root, made, rel)
 	return common_err.SUCCESS
 }
 
@@ -89,6 +91,7 @@ func accountCreate(root *os.Root, rel string) int {
 		return common_err.SERVICE_ERROR
 	}
 	f.Close()
+	file.NewChown().Apply(root, rel)
 	return common_err.SUCCESS
 }
 
