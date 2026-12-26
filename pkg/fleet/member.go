@@ -456,8 +456,11 @@ func (f *Fleet) MemberStatus() (MemberStatus, bool) {
 // a tunnel to the master and serve what it relays; otherwise wait for a code.
 func (f *Fleet) Run(ctx context.Context) {
 	f.resumeHandover(ctx)
-	go f.watchOffline(ctx)
-	go f.watchBackups(ctx)
+	// Run returns only once both watches have stopped: nothing of this box still reads its clock or its files after it
+	var watches sync.WaitGroup
+	defer watches.Wait()
+	watches.Go(func() { f.watchOffline(ctx) })
+	watches.Go(func() { f.watchBackups(ctx) })
 	wait := firstWait
 	heard := f.Now() // when this box last served its master, or started following it
 	var was MemberState

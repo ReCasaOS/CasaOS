@@ -300,8 +300,8 @@ func absent(path string) bool {
 }
 
 func (f *Fleet) syncOf(dir string) error {
-	if f.syncDir != nil {
-		return f.syncDir(dir)
+	if p := f.syncDir.Load(); p != nil {
+		return (*p)(dir)
 	}
 	return syncDir(dir)
 }

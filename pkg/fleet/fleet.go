@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ReCasaOS/CasaOS-Common/utils/constants"
@@ -74,7 +75,7 @@ type Fleet struct {
 	// cut, when a test sets it, is asked before each write of a handover: an error stops there, as a crash would
 	cut func(what string) error
 	// syncDir, when a test sets it, syncs a folder after a handover write, in place of the system's
-	syncDir func(dir string) error
+	syncDir atomic.Pointer[func(dir string) error]
 }
 
 // New makes a Fleet rooted at root, with the box's defaults.

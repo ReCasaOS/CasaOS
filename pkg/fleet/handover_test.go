@@ -1652,13 +1652,13 @@ func TestABackupPollOfAnEarlierTenureIsDropped(t *testing.T) {
 func TestAFolderThatCannotBeSyncedStopsTheHandover(t *testing.T) {
 	_, o, n, _ := fleetOf(t)
 	var commits atomic.Int32
-	o.f.syncDir = func(dir string) error {
+	o.f.setSyncDir(func(dir string) error {
 		if h, ok := o.f.loadOut(); ok && h.Step == "committed" {
 			commits.Add(1)
 			return errors.New("injected sync failure")
 		}
 		return nil
-	}
+	})
 	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
 		t.Fatal(err)
 	}
@@ -1812,13 +1812,13 @@ func TestARoleTakenWithAnUnsyncedLastRemovalStillTakesEffect(t *testing.T) {
 		t.Fatalf("master is %s", got)
 	}
 	var failed atomic.Bool
-	o.f.syncDir = func(dir string) error {
+	o.f.setSyncDir(func(dir string) error {
 		_, in := o.f.loadIn()
 		if _, err := os.Stat(o.f.masterPath()); err == nil && !in && failed.CompareAndSwap(false, true) {
 			return errors.New("injected sync failure")
 		}
 		return nil
-	}
+	})
 	oID := boxID(n.f, "salon")
 	waitAll(t, "O's caps on N", func() bool { return boxStatus(t, n.f, oID).Caps != nil })
 	if err := n.f.Handover(oID); err != nil {
@@ -1874,7 +1874,7 @@ func TestAKeptProposalIsSyncedBeforeTheRelayIsAsked(t *testing.T) {
 	l, o, _, _ := fleetOf(t)
 	l.relay.set(func(r *fakeRelay) { r.rotates = true })
 	f := bareOf(l, o)
-	f.syncDir = func(string) error { return errors.New("injected sync failure") }
+	f.setSyncDir(func(string) error { return errors.New("injected sync failure") })
 	rs, _ := f.loadRelay()
 	next, _, err := NewKey()
 	if err != nil {
@@ -1894,7 +1894,7 @@ func TestAKeptProposalIsSyncedBeforeTheRelayIsAsked(t *testing.T) {
 	if secretAsks(l) != before {
 		t.Fatal("the relay was asked for a proposal never synced")
 	}
-	f.syncDir = nil
+	f.setSyncDir(nil)
 	f.rotateSecret()
 	if secretAsks(l) != before+1 {
 		t.Fatal("the relay was not asked once the proposal was synced")
@@ -1908,11 +1908,11 @@ func TestAKeptProposalIsSyncedBeforeTheRelayIsAsked(t *testing.T) {
 // folder cannot be synced, the unpost is refused and told again.
 func TestAPostAlreadyGoneIsSyncedBeforeItsAck(t *testing.T) {
 	_, _, n, _ := fleetOf(t)
-	n.f.syncDir = func(string) error { return errors.New("injected sync failure") }
+	n.f.setSyncDir(func(string) error { return errors.New("injected sync failure") })
 	if err := n.f.takeUnpost(MemberState{}, ctlUnpost{}); err == nil {
 		t.Fatal("a removal never synced was acknowledged")
 	}
-	n.f.syncDir = nil
+	n.f.setSyncDir(nil)
 	if err := n.f.takeUnpost(MemberState{}, ctlUnpost{}); err != nil {
 		t.Fatal(err)
 	}
@@ -1974,12 +1974,12 @@ func TestACancelWithAnUnsyncedLastRemovalStillEnds(t *testing.T) {
 	l, o, n, _ := fleetOf(t)
 	goneAfterCommit(t, l, o, n, false)
 	var armed atomic.Bool
-	o.f.syncDir = func(string) error {
+	o.f.setSyncDir(func(string) error {
 		if armed.Load() && absent(o.f.handoverPath()) && armed.CompareAndSwap(true, false) {
 			return errors.New("injected sync failure")
 		}
 		return nil
-	}
+	})
 	armed.Store(true)
 	if err := o.f.CancelHandover(false); err == nil || !strings.Contains(err.Error(), "injected sync failure") {
 		t.Fatalf("got %v", err)
@@ -2153,12 +2153,12 @@ func TestAStepDownWithAnUnsyncedLastRemovalEnds(t *testing.T) {
 	l, o, _, _ := fleetOf(t)
 	var armed atomic.Bool
 	armed.Store(true)
-	o.f.syncDir = func(string) error {
+	o.f.setSyncDir(func(string) error {
 		if absent(o.f.handoverPath()) && absent(o.f.masterPath()) && armed.CompareAndSwap(true, false) {
 			return errors.New("injected sync failure")
 		}
 		return nil
-	}
+	})
 	if err := o.f.Handover(boxID(o.f, "grenier")); err != nil {
 		t.Fatal(err)
 	}
@@ -2266,4 +2266,13 @@ func TestARefusedBoxComesBackAtThePoke(t *testing.T) {
 	}
 	m.f.pokeMember()
 	waitAll(t, "M back on O", func() bool { return boxStatus(t, o.f, mID).Online })
+}
+
+// setSyncDir sets the sync hook of a box that may be running: its goroutines read it.
+func (f *Fleet) setSyncDir(fn func(string) error) {
+	if fn == nil {
+		f.syncDir.Store(nil)
+		return
+	}
+	f.syncDir.Store(&fn)
 }
