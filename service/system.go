@@ -348,8 +348,10 @@ func (c *systemService) CreateFile(path string) (int, error) {
 		return common_err.FILE_OR_DIR_EXISTS, nil
 	} else {
 		if os.IsNotExist(err) {
-			if err := file.CreateFile(path); err == nil {
-				ufile.NewChown().Apply(ufile.Host, path)
+			// by its descriptor: a link to nothing at path makes the file it points to
+			if f, err := os.Create(path); err == nil {
+				ufile.NewChown().ApplyFile(f)
+				f.Close()
 			}
 			return common_err.SUCCESS, nil
 		}

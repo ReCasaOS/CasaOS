@@ -701,10 +701,16 @@ func writeUploaded(path string, r io.Reader) error {
 	if _, err := os.Stat(path); err == nil {
 		return file.ReplaceFileFrom(path, r) // an existing file keeps its mode, its owner and its other names; a link to nothing is replaced
 	}
+	made := file.FirstMissing(os.Lstat, filepath.Dir(path)) // the folders the write makes on its way
 	if err := file.WriteFileAtomicFrom(path, r, 0o644); err != nil {
 		return err
 	}
-	file.NewChown().Apply(file.Host, path) // a new file only: the owner set for Files' new files
+	// a new file only, and the folders made for it: the owner set for Files' new files
+	if c := file.NewChown(); made == "" {
+		c.Apply(file.Host, path)
+	} else {
+		c.ApplyDown(file.Host, made, path)
+	}
 	return nil
 }
 
