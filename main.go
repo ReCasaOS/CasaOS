@@ -32,6 +32,7 @@ import (
 	_ "github.com/ReCasaOS/CasaOS/boot" // (runs `casaos module ...` before the other packages are initialised)
 	"github.com/ReCasaOS/CasaOS/common"
 	"github.com/ReCasaOS/CasaOS/pkg/alerts"
+	"github.com/ReCasaOS/CasaOS/pkg/apiwidgets"
 	"github.com/ReCasaOS/CasaOS/pkg/autoupdate"
 	"github.com/ReCasaOS/CasaOS/pkg/cache"
 	"github.com/ReCasaOS/CasaOS/pkg/config"
@@ -134,6 +135,8 @@ func init() {
 		logger.Error("failed to merge duplicate shares", zap.Error(err))
 	}
 
+	apiwidgets.Default.StartHistory(config.AppInfo.DBPath)
+	defer apiwidgets.Default.StopHistory()
 	service.Cache = cache.Init()
 
 	service.GetCPUThermalZone()
@@ -616,6 +619,7 @@ func stopThePlanWhenTheCoreIsToldToStop() {
 	if f := stopHostStats.Load(); f != nil {
 		(*f)()
 	}
+	apiwidgets.Default.StopHistory()
 	service.StopFileOperations(service.FileOperationsStopWait)
 	// the default again, and the signal again
 	signal.Stop(signals)

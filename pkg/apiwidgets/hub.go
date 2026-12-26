@@ -94,8 +94,9 @@ type reading struct {
 
 // Hub is the API widgets of one box.
 type Hub struct {
-	Root string
-	Now  func() time.Time
+	history *History
+	Root    string
+	Now     func() time.Time
 
 	// allowed is the rule of the addresses a widget may be read from; nil is the
 	// real one (guard). Tests set it to reach the loopback.
@@ -308,11 +309,19 @@ func (h *Hub) Update(id string, c Change) (View, error) {
 		return View{}, err
 	}
 	next.ID = id
+	old := widgets[i]
+	resume, err := h.history.beforeChange(old)
+	if err != nil {
+		return View{}, err
+	}
 	widgets[i] = next
 	if err := h.save(widgets); err != nil {
 		return View{}, err
 	}
 	delete(h.cache, id)
+	if err := h.history.afterChange(old, next, resume, false); err != nil {
+		return View{}, err
+	}
 	return h.view(next), nil
 }
 
@@ -325,17 +334,25 @@ func (h *Hub) Delete(id string) error {
 	if i < 0 {
 		return ErrNotFound
 	}
+	old := widgets[i]
+	if _, err := h.history.beforeChange(old); err != nil {
+		return err
+	}
 	if err := h.save(slices.Delete(widgets, i, i+1)); err != nil {
 		return err
 	}
 	delete(h.cache, id)
-	return nil
+	return h.history.afterChange(old, stored{}, false, true)
 }
 
 // Card is the card of a widget: read when it is asked for, kept refresh seconds,
 // or 60 s when the read failed (Error then says why, and there is no row). There
 // is one read at a time for a widget; who asks meanwhile waits and gets its card.
 func (h *Hub) Card(ctx context.Context, id string) (Card, error) {
+	return h.card(ctx, id, false)
+}
+
+func (h *Hub) card(ctx context.Context, id string, background bool) (Card, error) {
 	for {
 		h.mu.Lock()
 		e := h.cache[id]
@@ -350,7 +367,7 @@ func (h *Hub) Card(ctx context.Context, id string) (Card, error) {
 		h.mu.Unlock()
 
 		e.mu.Lock()
-		card, replaced, err := h.read(ctx, id, e)
+		card, replaced, err := h.read(ctx, id, e, background)
 		e.mu.Unlock()
 		if !replaced {
 			return card, err
@@ -361,7 +378,7 @@ func (h *Hub) Card(ctx context.Context, id string) (Card, error) {
 
 // read answers the card e keeps, or reads it; e.mu is held. replaced is an entry
 // that an update or a delete took out while the caller waited for it.
-func (h *Hub) read(ctx context.Context, id string, e *reading) (card Card, replaced bool, err error) {
+func (h *Hub) read(ctx context.Context, id string, e *reading, background bool) (card Card, replaced bool, err error) {
 	h.mu.Lock()
 	if h.cache[id] != e {
 		h.mu.Unlock()
@@ -380,11 +397,44 @@ func (h *Hub) read(ctx context.Context, id string, e *reading) (card Card, repla
 		kept = failureKept
 	}
 	if e.filled && h.Now().Sub(e.at) < kept {
-		defer h.mu.Unlock()
-		return e.card, false, nil
+		card, remaining := e.card, kept-h.Now().Sub(e.at)
+		h.mu.Unlock()
+		if background {
+			h.history.deferUntil(id, time.Now().Add(remaining))
+		}
+		return card, false, nil
 	}
 	h.mu.Unlock()
 
+	if background && ctx.Err() != nil {
+		return Card{}, false, ctx.Err()
+	}
+	probe := h.history.observation(w)
+	if background && probe == nil {
+		return Card{}, false, nil
+	}
+	if h.history != nil && h.history.hasActive() {
+		select {
+		case h.history.reads <- struct{}{}:
+			defer func() { <-h.history.reads }()
+		case <-ctx.Done():
+			if background {
+				return Card{}, false, ctx.Err()
+			}
+		}
+	}
+	h.mu.Lock()
+	replaced = h.cache[id] != e
+	h.mu.Unlock()
+	if replaced {
+		return Card{}, true, nil
+	}
+	if background {
+		probe = h.history.observation(w)
+		if probe == nil {
+			return Card{}, false, nil
+		}
+	}
 	_, doc, err := fetch(ctx, h.httpClient(w.InsecureTLS), w.Base, w.Recipe, w.Secrets)
 	if err != nil {
 		r := w.Recipe
@@ -396,10 +446,14 @@ func (h *Hub) read(ctx context.Context, id string, e *reading) (card Card, repla
 	card.Link = w.Base
 
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	// not after an update or a delete, and not the failure of a caller that left
-	if h.cache[id] == e && ctx.Err() == nil {
-		e.card, e.at, e.filled = card, h.Now(), true
+	published := h.cache[id] == e && ctx.Err() == nil
+	at := h.Now()
+	if published {
+		e.card, e.at, e.filled = card, at, true
+	}
+	h.mu.Unlock()
+	if published && h.history != nil {
+		h.history.record(w, probe, at, doc, err != nil)
 	}
 	return card, false, nil
 }
