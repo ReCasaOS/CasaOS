@@ -38,6 +38,9 @@ func ReplaceFileFromAs(path string, r io.Reader, c *Chown) error {
 		if err == nil {
 			err = f.Truncate(n)
 		}
+		if err == nil && c != nil {
+			err = f.Chmod(info.Mode()) // the chown cleared setuid and setgid
+		}
 		if err == nil {
 			err = f.Sync()
 		}
@@ -47,10 +50,11 @@ func ReplaceFileFromAs(path string, r io.Reader, c *Chown) error {
 		return err
 	}
 	return writeFileAtomic(path, nil, func(tmp *os.File) error {
-		if err := tmp.Chown(int(st.Uid), int(st.Gid)); err != nil {
+		if c != nil {
+			c.ApplyFile(tmp) // the chosen owner; a disk that keeps none refuses it, and the write goes on
+		} else if err := tmp.Chown(int(st.Uid), int(st.Gid)); err != nil {
 			return err
 		}
-		c.ApplyFile(tmp)
 		if err := tmp.Chmod(info.Mode()); err != nil { // after Chown, which clears setuid and setgid
 			return err
 		}

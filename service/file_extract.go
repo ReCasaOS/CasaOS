@@ -198,9 +198,15 @@ func (x *extraction) run(ctx context.Context, access *fileaccess.Scope, from, to
 	}
 	if x.chown != nil { // deepest first, the new folder last: each stays root's while what it holds is chowned
 		for i := len(x.newDirs) - 1; i >= 0; i-- {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			x.chown.Apply(x.dest, x.newDirs[i])
 		}
 		x.chown.ApplyFile(x.room)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	if x.skipped > 0 { // one line: an archive may leave out a million entries
 		logger.Info("extraction left entries out", zap.String("archive", from), zap.Int("entries", x.skipped), zap.Strings("first", x.left))

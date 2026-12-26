@@ -373,10 +373,9 @@ func copyDir(ctx context.Context, src, dst, style string, made map[[2]uint64]boo
 		if style == "skip" {
 			return nil
 		}
-		// a file or a link in the way gives way to the new folder; a folder that is there is
-		// kept, with its owner, mode and dates
-		if info, err := os.Lstat(dst); (err != nil || !info.IsDir()) && os.Remove(dst) == nil {
-			newFrom = dst
+		info, lerr := os.Lstat(dst)
+		if os.Remove(dst) == nil && (lerr != nil || !info.IsDir()) {
+			newFrom = dst // a file or a link that gave way: the folder made in its place is new
 		}
 	}
 	if err = os.MkdirAll(dst, srcinfo.Mode()); err != nil {

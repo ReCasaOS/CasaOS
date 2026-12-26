@@ -26,7 +26,7 @@ func chooseOwner(t *testing.T) {
 	logger.LogInitConsoleOnly()
 	previous := ufile.OwnerFile
 	ufile.OwnerFile = filepath.Join(t.TempDir(), "files-owner.json")
-	t.Cleanup(func() { ufile.OwnerFile = previous; _ = ufile.SaveOwner(nil) })
+	t.Cleanup(func() { _ = ufile.SaveOwner(nil); ufile.OwnerFile = previous }) // the fixture's file, never the box's
 	if err := ufile.SaveOwner(&ufile.Owner{UID: chosenUID, GID: chosenGID}); err != nil {
 		t.Fatal(err)
 	}
