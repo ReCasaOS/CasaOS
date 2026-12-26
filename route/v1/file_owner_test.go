@@ -86,7 +86,7 @@ func TestPutFilesOwnerRefusesBadValues(t *testing.T) {
 	useFilesOwnerFixture(t)
 	for _, body := range []string{
 		`{"uid":-1,"gid":1000}`,
-		`{"uid":1000,"gid":4294967295}`,
+		`{"uid":1000,"gid":2147483648}`,
 		`{"uid":1.5,"gid":1000}`,
 		`{"uid":1e3,"gid":1000}`,
 		`{"uid":"1000","gid":1000}`,
@@ -102,7 +102,7 @@ func TestPutFilesOwnerRefusesBadValues(t *testing.T) {
 	if file.LoadOwner() != nil {
 		t.Error("a bad value was saved")
 	}
-	if rec := callFilesOwner(t, "1", PutFilesOwner, http.MethodPut, `{"uid":4294967294,"gid":0}`); rec.Code != http.StatusOK {
+	if rec := callFilesOwner(t, "1", PutFilesOwner, http.MethodPut, `{"uid":2147483647,"gid":0}`); rec.Code != http.StatusOK {
 		t.Errorf("PUT of the highest uid = %d", rec.Code)
 	}
 }

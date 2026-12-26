@@ -99,14 +99,16 @@ func TestTheOwnerSettingIsKeptAndRemoved(t *testing.T) {
 
 func TestAMalformedOwnerFileIsNoSetting(t *testing.T) {
 	useOwner(t, nil)
-	if err := os.WriteFile(OwnerFile, []byte(`{"uid":-5,"gid":1}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ownerMu.Lock()
-	ownerLoaded = false
-	ownerMu.Unlock()
-	if o := LoadOwner(); o != nil {
-		t.Errorf("LoadOwner = %+v, want nil", o)
+	for _, content := range []string{`{"uid":-5,"gid":1}`, `{"uid":4321}`, `{"uid":4321,"gid":null}`, `{}`, `null`, `{"uid":2147483648,"gid":1}`} {
+		if err := os.WriteFile(OwnerFile, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ownerMu.Lock()
+		ownerLoaded = false
+		ownerMu.Unlock()
+		if o := LoadOwner(); o != nil {
+			t.Errorf("LoadOwner of %s = %+v, want nil", content, o)
+		}
 	}
 }
 
@@ -166,6 +168,10 @@ func TestACopyGivesTheOwnerToWhatItMakesOnly(t *testing.T) {
 	}
 	writeTestFile(t, filepath.Join(dst, "Album", "a.jpg"), "old")
 	writeTestFile(t, filepath.Join(src, "sub", "c.jpg"), "c")
+	writeTestFile(t, filepath.Join(src, "d.jpg"), "d")
+	if err := os.Mkdir(filepath.Join(dst, "Album", "d.jpg"), 0o755); err != nil { // an empty folder gives way
+		t.Fatal(err)
+	}
 
 	ctx := WithChown(context.Background(), NewChown())
 	if err := CopyDirContext(ctx, src, dst, "overwrite"); err != nil {
@@ -177,6 +183,7 @@ func TestACopyGivesTheOwnerToWhatItMakesOnly(t *testing.T) {
 	wantOwner(t, filepath.Join(dst, "Album", "sub"), testUID, testGID)
 	wantOwner(t, filepath.Join(dst, "Album", "sub", "b.jpg"), testUID, testGID)
 	wantOwner(t, filepath.Join(dst, "Album", "sub", "c.jpg"), testUID, testGID)
+	wantOwner(t, filepath.Join(dst, "Album", "d.jpg"), testUID, testGID)
 
 	// a copy without the operation's Chown (another caller of CopyDir) chowns nothing
 	other := filepath.Join(base, "other")
@@ -203,6 +210,9 @@ func TestACopyInRootsGivesTheOwnerToWhatItMakesOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeTestFile(t, filepath.Join(dstDir, "Album", "a.jpg"), "old")
+	if err := os.Symlink("gone.jpg", filepath.Join(dstDir, "Album", "b.jpg")); err != nil { // a link to nothing, inside the folder
+		t.Fatal(err)
+	}
 	src, err := os.OpenRoot(srcDir)
 	if err != nil {
 		t.Fatal(err)
@@ -219,5 +229,5 @@ func TestACopyInRootsGivesTheOwnerToWhatItMakesOnly(t *testing.T) {
 	}
 	wantOwner(t, filepath.Join(dstDir, "Album"), 0, 0)
 	wantOwner(t, filepath.Join(dstDir, "Album", "a.jpg"), 0, 0)
-	wantOwner(t, filepath.Join(dstDir, "Album", "b.jpg"), testUID, testGID)
+	wantOwner(t, filepath.Join(dstDir, "Album", "gone.jpg"), testUID, testGID)
 }

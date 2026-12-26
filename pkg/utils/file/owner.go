@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -22,8 +23,9 @@ import (
 // OwnerFile is the setting's file (a var for the tests).
 var OwnerFile = "/var/lib/casaos/files-owner.json"
 
-// MaxOwnerID is the highest uid or gid taken: 0xFFFFFFFF is chown's "leave unchanged".
-const MaxOwnerID = 0xFFFFFFFE
+// MaxOwnerID is the highest uid or gid taken: what an int holds on every build (arm-7 included),
+// well past the ids a box gives its accounts.
+const MaxOwnerID = math.MaxInt32
 
 // Owner is files-owner.json.
 type Owner struct {
@@ -65,12 +67,12 @@ func readOwner() *Owner {
 		}
 		return nil
 	}
-	var o Owner
-	if json.Unmarshal(data, &o) != nil || !o.Valid() {
+	var raw struct{ UID, GID *int64 }
+	if json.Unmarshal(data, &raw) != nil || raw.UID == nil || raw.GID == nil || !(Owner{*raw.UID, *raw.GID}).Valid() {
 		logger.Error("the owner of Files' new files is malformed: none is set", zap.String("file", OwnerFile))
 		return nil
 	}
-	return &o
+	return &Owner{UID: *raw.UID, GID: *raw.GID}
 }
 
 // SaveOwner writes the setting, or removes it for nil (new files stay root's).
@@ -139,7 +141,20 @@ func (c *Chown) Apply(fsys Lchowner, name string) {
 	if c == nil {
 		return
 	}
-	if err := lchown(fsys, name, c.uid, c.gid); err != nil {
+	c.refused(name, lchown(fsys, name, c.uid, c.gid))
+}
+
+// ApplyFile chowns the open file f, which the operation has just made (by its descriptor: no
+// name to resolve again).
+func (c *Chown) ApplyFile(f *os.File) {
+	if c == nil {
+		return
+	}
+	c.refused(f.Name(), fchown(f, c.uid, c.gid))
+}
+
+func (c *Chown) refused(name string, err error) {
+	if err != nil {
 		c.once.Do(func() {
 			logger.Info("the owner of Files' new files could not be set here: they stay root's", zap.String("path", name), zap.Error(err))
 		})
@@ -147,7 +162,9 @@ func (c *Chown) Apply(fsys Lchowner, name string) {
 }
 
 // ApplyDown chowns first, which the operation has just made, and each folder below it on the
-// way to leaf (leaf included). first "" (nothing was made) chowns nothing.
+// way to leaf (leaf included). first "" (nothing was made) chowns nothing. The deepest goes
+// first: while a level is chowned, the folders above it are still root's, so the new owner
+// cannot swap one of them for a link that would lead a later chown elsewhere.
 func (c *Chown) ApplyDown(fsys Lchowner, first, leaf string) {
 	if c == nil || first == "" {
 		return
@@ -159,8 +176,8 @@ func (c *Chown) ApplyDown(fsys Lchowner, first, leaf string) {
 			break
 		}
 	}
-	for i := len(chain) - 1; i >= 0; i-- {
-		c.Apply(fsys, chain[i])
+	for _, p := range chain {
+		c.Apply(fsys, p)
 	}
 }
 

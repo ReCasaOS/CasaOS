@@ -218,7 +218,7 @@ func InitV1Router() http.Handler {
 			// the owner given to what Files writes (none: root's); the write and the box's accounts are the owner account's
 			v1FileGroup.GET("/owner", v1.GetFilesOwner)
 			v1FileGroup.PUT("/owner", v1.PutFilesOwner, headerTokenOnly)
-			v1FileGroup.GET("/owner/users", v1.GetFilesOwnerUsers)
+			v1FileGroup.GET("/owner/users", v1.GetFilesOwnerUsers, headerTokenOnly)
 		}
 		v1CloudGroup := v1Group.Group("/cloud")
 		v1CloudGroup.Use()

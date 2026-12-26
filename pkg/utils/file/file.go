@@ -272,8 +272,8 @@ func copyFile(ctx context.Context, src, dst, style string) error {
 	if err == io.EOF {
 		err = tmp.Chmod(srcinfo.Mode())
 	}
-	if err == nil && dstErr != nil { // only a file that was not there: one copied over is left as before
-		chownOf(ctx).Apply(Host, tmp.Name())
+	if err == nil && (dstErr != nil || dstinfo.IsDir()) { // a new file (an empty folder gives way below); one copied over is left as before
+		chownOf(ctx).ApplyFile(tmp)
 	}
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
@@ -368,6 +368,7 @@ func copyDir(ctx context.Context, src, dst, style string, made map[[2]uint64]boo
 	// for i := 0; Exists(dst); i++ {
 	// 	dst = dstPath + "/" + lastPath + strconv.Itoa(i+1)
 	// }
+	newFrom := FirstMissing(os.Lstat, dst) // read before the Remove: a folder that was there is not made by this copy
 	if Exists(dst) {
 		if style == "skip" {
 			return nil
@@ -375,11 +376,12 @@ func copyDir(ctx context.Context, src, dst, style string, made map[[2]uint64]boo
 			os.Remove(dst)
 		}
 	}
-	newFrom := FirstMissing(os.Lstat, dst) // after the Remove, which leaves a folder that is not empty
 	if err = os.MkdirAll(dst, srcinfo.Mode()); err != nil {
 		return err
 	}
-	chownOf(ctx).ApplyDown(Host, newFrom, dst)
+	// once what it holds is copied: until then the folder is root's, and its new owner cannot swap
+	// a folder inside it for a link that the copy would follow
+	defer chownOf(ctx).ApplyDown(Host, newFrom, dst)
 	if info, err := os.Stat(dst); err == nil {
 		if key, ok := fileKey(info); ok {
 			made[key] = true

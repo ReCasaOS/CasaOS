@@ -49,7 +49,8 @@ func GetFilesOwner(ctx echo.Context) error {
 }
 
 // PutFilesOwner sets the uid and gid given to Files' new files ({"uid": 1000, "gid": 1000}), or
-// removes the setting ({} or null: they stay root's). Owner account only.
+// removes the setting ({} or null: they stay root's). Owner account only; the ids go from 0 to
+// file.MaxOwnerID.
 //
 // @Summary set the owner of what Files writes
 // @Accept application/json
