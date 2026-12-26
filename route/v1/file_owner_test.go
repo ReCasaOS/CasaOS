@@ -32,8 +32,8 @@ func useFilesOwnerFixture(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		fileaccess.AccountOf = wasAccount
+		_ = file.SaveOwner(nil) // the fixture's file, never the box's
 		file.OwnerFile = previous
-		_ = file.SaveOwner(nil)
 	})
 }
 

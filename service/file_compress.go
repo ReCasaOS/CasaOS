@@ -119,7 +119,9 @@ func (c *compression) run(ctx context.Context, access *fileaccess.Scope, task *m
 			}
 		}
 	}()
-	if err := out.Chown(uid, gid); err != nil {
+	if c := file.NewChown(); c != nil { // the owner set for Files' new files; none: the folder's, as before
+		c.ApplyFile(out)
+	} else if err := out.Chown(uid, gid); err != nil {
 		return err
 	}
 	c.cancelled = ctx.Err

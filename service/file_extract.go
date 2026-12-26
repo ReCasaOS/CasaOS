@@ -109,8 +109,10 @@ type extraction struct {
 	unwritten int64
 	uid       int // the owner of the folder extracted into, given to all it gets
 	gid       int
-	dest      *os.Root // the new folder
-	room      *os.File // the new folder, opened to look at its disk's room
+	chown     *file.Chown // the owner set for Files' new files, given instead when there is one
+	newDirs   []string    // with chown: the folders made, given it once all is written, deepest first
+	dest      *os.Root    // the new folder
+	room      *os.File    // the new folder, opened to look at its disk's room
 	// cancelled is the task's ctx.Err: a cancel stops the extraction inside an entry too
 	cancelled func() error
 }
@@ -141,6 +143,7 @@ func (x *extraction) run(ctx context.Context, access *fileaccess.Scope, from, to
 	if x.uid, x.gid, err = ownerOf(parent, rel); err != nil {
 		return err
 	}
+	x.chown = file.NewChown()
 	if err := x.checkRoom(parent, rel, uint64(declared)); err != nil { // a tar says nothing: at least the room kept free
 		return err
 	}
@@ -175,8 +178,10 @@ func (x *extraction) run(ctx context.Context, access *fileaccess.Scope, from, to
 		x.dest.Close()
 	}()
 	x.cancelled = ctx.Err
-	if err := x.room.Chown(x.uid, x.gid); err != nil {
-		return err
+	if x.chown == nil {
+		if err := x.room.Chown(x.uid, x.gid); err != nil {
+			return err
+		}
 	}
 
 	if _, err := archive.Seek(0, io.SeekStart); err != nil {
@@ -190,6 +195,18 @@ func (x *extraction) run(ctx context.Context, access *fileaccess.Scope, from, to
 	}
 	if err := roomLeft(x.room); err != nil { // less than a room check's worth written, past the room
 		return err
+	}
+	if x.chown != nil { // deepest first, the new folder last: each stays root's while what it holds is chowned
+		for i := len(x.newDirs) - 1; i >= 0; i-- {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			x.chown.Apply(x.dest, x.newDirs[i])
+		}
+		x.chown.ApplyFile(x.room)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	if x.skipped > 0 { // one line: an archive may leave out a million entries
 		logger.Info("extraction left entries out", zap.String("archive", from), zap.Int("entries", x.skipped), zap.Strings("first", x.left))
@@ -527,14 +544,19 @@ func (x *extraction) entry(ctx context.Context, f archives.FileInfo) error {
 	}
 	_, err = io.Copy(&roomWriter{w: &totalWriter{w: out, n: &x.total}, room: x.room, since: &x.written, onCheck: x.report}, in)
 	in.Close()
+	if err == nil && x.chown != nil {
+		x.chown.ApplyFile(out) // by its descriptor, while its folder is still root's
+	}
 	if closeErr := out.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
 		return extractError(err)
 	}
-	if err := x.dest.Lchown(name, x.uid, x.gid); err != nil {
-		return err
+	if x.chown == nil {
+		if err := x.dest.Lchown(name, x.uid, x.gid); err != nil {
+			return err
+		}
 	}
 	if err := x.dest.Chmod(name, perm); err != nil {
 		return err
@@ -634,7 +656,9 @@ func (x *extraction) mkdirs(dir string) error {
 		if err := x.dest.Mkdir(p, 0o755); err != nil {
 			return err
 		}
-		if err := x.dest.Lchown(p, x.uid, x.gid); err != nil {
+		if x.chown != nil {
+			x.newDirs = append(x.newDirs, p)
+		} else if err := x.dest.Lchown(p, x.uid, x.gid); err != nil {
 			return err
 		}
 	}

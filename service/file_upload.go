@@ -302,7 +302,7 @@ func (s *FileUploadService) upload(
 		// the answer to the last chunk is the answer to the upload: it says when the file is not there
 		err := file.Sync() // on disk before it takes the name: a power cut leaves no empty file there
 		final := filepath.Join(base, relativePath)
-		if _, before := fsys.Lstat(final); err == nil && before != nil { // a new file only: the owner set for Files' new files, by its descriptor
+		if err == nil { // new or replacing one: the owner set for Files' new files, by its descriptor
 			ufile.NewChown().ApplyFile(file)
 		}
 		if closeErr := file.Close(); err == nil {
