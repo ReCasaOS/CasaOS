@@ -2,9 +2,11 @@ package service
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/ReCasaOS/CasaOS/model"
+	"github.com/ReCasaOS/CasaOS/pkg/fileroots"
 	"github.com/ReCasaOS/CasaOS/pkg/utils/file"
 )
 
@@ -122,5 +124,60 @@ func TestTheOwnersProgressIsMeasuredInItsFolder(t *testing.T) {
 	}
 	if _, err := progressOf(model.FileOperate{To: dir + "/link"}, "/elsewhere/Album"); err == nil {
 		t.Error("progress measured through a link")
+	}
+}
+
+// [file] ManagementRoots: a link that leaves the roots is skipped, one inside is copied; the
+// links of a root copied whole are followed inside it only. Unconfined, a link to the item's
+// folder is followed as before.
+func TestTheOwnersCopyKeepsLinksInsideTheRoots(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, secret := base+"/data", base+"/secret"
+	writeFiles(t, map[string]string{data + "/Photos/a.jpg": "a", data + "/Backup/.keep": "", data + "/other.jpg": "o", secret + "/shadow": "s", base + "/outside": "x"})
+	for link, target := range map[string]string{
+		data + "/Photos/shadow": "../../secret/shadow", data + "/Photos/same": "a.jpg", data + "/Photos/beside": "../other.jpg",
+		data + "/top": "../secret/shadow",
+	} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code := operated(t, "copy", "overwrite", data+"/Photos", base+"/unconfined"); code != "outside_roots" {
+		t.Errorf("unconfined copy: %q", code)
+	}
+	if got := readOr(base + "/unconfined/Photos/beside"); got != "o" {
+		t.Errorf("unconfined, a link in the item's folder: %q", got)
+	}
+
+	roots, err := fileroots.Open([]string{data})
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := fileroots.Default
+	fileroots.Default = roots
+	t.Cleanup(func() { fileroots.Default = previous })
+
+	if code := operated(t, "copy", "overwrite", data+"/Photos", data+"/Backup"); code != "outside_roots" {
+		t.Errorf("copy: %q, want the link out said", code)
+	}
+	for name, want := range map[string]string{"same": "a", "beside": "o"} {
+		if got := readOr(data + "/Backup/Photos/" + name); got != want {
+			t.Errorf("%s: %q, want %q", name, got, want)
+		}
+	}
+	if _, err := os.Lstat(data + "/Backup/Photos/shadow"); err == nil {
+		t.Error("a link out of the roots was copied")
+	}
+	if code := operated(t, "copy", "overwrite", data, base+"/whole"); code != "outside_roots" {
+		t.Errorf("copy of the root: %q, want the link out said", code)
+	}
+	if _, err := os.Lstat(base + "/whole/data/top"); err == nil {
+		t.Error("the root's link out of it was copied")
+	}
+	if got := readOr(base + "/whole/data/Photos/a.jpg"); got != "a" {
+		t.Errorf("the root's copy: %q", got)
 	}
 }

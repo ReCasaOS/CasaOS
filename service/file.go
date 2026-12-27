@@ -269,13 +269,21 @@ func ownerOperate(ctx context.Context, kind, style, from, to string) error {
 	if file.Overlap(from, to) { // the route refuses these: never remove or overwrite the source
 		return errSamePath
 	}
-	dst, err := fileroots.OpenWrite(to)
+	name := filepath.Base(from)
+	var dst, src *os.Root
+	var err error
+	target := name
+	if kind == "move" {
+		dst, err = fileroots.OpenWrite(to)
+	} else { // a copy makes the folders of to that are missing, as it did
+		var dir string
+		dst, dir, err = fileroots.OpenWriteBelow(to)
+		target = path.Join(fileroots.Rel(dir, to), name)
+	}
 	if err != nil {
 		return err
 	}
 	defer dst.Close()
-	name := filepath.Base(from)
-	var src *os.Root
 	if kind == "move" {
 		src, err = fileroots.OpenWrite(filepath.Dir(from))
 	} else {
@@ -306,7 +314,7 @@ func ownerOperate(ctx context.Context, kind, style, from, to string) error {
 		if err := checkHeld(src, name); err != nil {
 			return err
 		}
-		if err := fileCopyIn(ctx, src, name, dst, name, style); err != nil {
+		if err := copyFrom(ctx, src, filepath.Dir(from), name, dst, name, style); err != nil {
 			if !coreStopping.Load() {
 				removeTree(whole, dst, name)
 			}
@@ -315,12 +323,27 @@ func ownerOperate(ctx context.Context, kind, style, from, to string) error {
 		return removeHeld(whole, src, name)
 	}
 
-	_, statErr := dst.Lstat(name) // a link to nothing there is there too
-	err = fileCopyIn(ctx, src, name, dst, name, style)
+	_, statErr := dst.Lstat(target) // a link to nothing there is there too
+	err = copyFrom(ctx, src, filepath.Dir(from), name, dst, target, style)
 	if err != nil && ctx.Err() != nil && statErr != nil && !coreStopping.Load() {
-		removeTree(whole, dst, name) // the half copy of a cancelled task
+		removeTree(whole, dst, target) // the half copy of a cancelled task
 	}
 	return err
+}
+
+// copyFrom copies name of src (the folder srcDir) to target of dst. A link is followed inside
+// the folder that holds name; when that folder is outside [file] ManagementRoots (name is one
+// of them), inside name only.
+func copyFrom(ctx context.Context, src *os.Root, srcDir, name string, dst *os.Root, target, style string) error {
+	if fileroots.Default.Confined() {
+		if _, err := fileroots.Default.Check(srcDir); err != nil {
+			if sub, err := src.OpenRoot(name); err == nil { // a folder; a file holds no link to follow
+				defer sub.Close()
+				return fileCopyIn(ctx, sub, ".", dst, target, style)
+			}
+		}
+	}
+	return fileCopyIn(ctx, src, name, dst, target, style)
 }
 
 // accountOperate copies or moves from into the folder to for an account, checked against

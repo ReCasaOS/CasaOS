@@ -9,6 +9,22 @@ import (
 	"testing"
 )
 
+// copyPath copies src into the folder dst under its own name, through the two folders, as the
+// owner's task does.
+func copyPath(ctx context.Context, src, dst, style string) error {
+	from, err := os.OpenRoot(filepath.Dir(src))
+	if err != nil {
+		return err
+	}
+	defer from.Close()
+	to, err := os.OpenRoot(dst)
+	if err != nil {
+		return err
+	}
+	defer to.Close()
+	return CopyInRoots(ctx, from, filepath.Base(src), to, ".", style)
+}
+
 // backupsWithABrokenLink makes backups/01..12, each with a file; 02 also holds a link to
 // nothing, as a backup tool leaves (a "latest" link to a path that is gone).
 func backupsWithABrokenLink(t *testing.T) (root string, sets []string) {

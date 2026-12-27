@@ -11,22 +11,6 @@ import (
 	"time"
 )
 
-// copyPath copies src into the folder dst under its own name, through the two folders, as the
-// owner's task does.
-func copyPath(ctx context.Context, src, dst, style string) error {
-	from, err := os.OpenRoot(filepath.Dir(src))
-	if err != nil {
-		return err
-	}
-	defer from.Close()
-	to, err := os.OpenRoot(dst)
-	if err != nil {
-		return err
-	}
-	defer to.Close()
-	return CopyInRoots(ctx, from, filepath.Base(src), to, ".", style)
-}
-
 func writeTestFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
