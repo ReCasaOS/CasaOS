@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ReCasaOS/CasaOS/model"
+	"github.com/ReCasaOS/CasaOS/pkg/fileroots"
 )
 
 // holdCopy makes the copy of the folder dir/src (a.txt, c.txt) wait once begun, until release is called; then it goes on, or sees that it was cancelled.
@@ -24,18 +25,18 @@ func holdCopy(t *testing.T, dir string) (src string, begun <-chan struct{}, rele
 	writeOperateFile(t, filepath.Join(src, "c.txt"), "c")
 	started, held := make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	was := fileCopyDir
-	fileCopyDir = func(ctx context.Context, from, to, style string) error {
-		if from == src {
+	was := fileCopyIn
+	fileCopyIn = func(ctx context.Context, from *os.Root, fromRel string, to *os.Root, toRel, style string) error {
+		if at, _ := fileroots.Held(from); filepath.Join(at, fromRel) == src {
 			close(started)
 			select {
 			case <-held:
 			case <-time.After(10 * time.Second):
 			}
 		}
-		return was(ctx, from, to, style)
+		return was(ctx, from, fromRel, to, toRel, style)
 	}
-	t.Cleanup(func() { fileCopyDir = was })
+	t.Cleanup(func() { fileCopyIn = was })
 	return src, started, func() { once.Do(func() { close(held) }) }
 }
 
@@ -326,14 +327,14 @@ func TestAnOperationThatPanicsFailsItsTaskAndTheQueueGoesOn(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	was := fileCopyDir
-	fileCopyDir = func(ctx context.Context, from, dst, style string) error {
-		if filepath.Base(from) == "boom" {
+	was := fileCopyIn
+	fileCopyIn = func(ctx context.Context, from *os.Root, fromRel string, to *os.Root, toRel, style string) error {
+		if fromRel == "boom" {
 			panic("a copy that panics")
 		}
-		return was(ctx, from, dst, style)
+		return was(ctx, from, fromRel, to, toRel, style)
 	}
-	t.Cleanup(func() { fileCopyDir = was })
+	t.Cleanup(func() { fileCopyIn = was })
 	useMessageBus(t, true)
 	useFileQueue(t, []string{"boom", "next"}, map[string]model.FileOperate{
 		"boom": {Type: "copy", Style: "overwrite", To: to, TotalSize: 1, Item: []model.FileItem{{From: filepath.Join(root, "boom")}}},
@@ -358,9 +359,12 @@ func TestStoppingTheCoreStopsTheCopyAndKeepsWhatIsCopied(t *testing.T) {
 	to := filepath.Join(root, "to")
 	begun := make(chan struct{})
 	var ended atomic.Bool
-	was := fileCopyDir
-	t.Cleanup(func() { fileCopyDir = was; coreStopping.Store(false) })
-	fileCopyDir = func(ctx context.Context, _, to, _ string) error {
+	if err := os.Mkdir(to, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	was := fileCopyIn
+	t.Cleanup(func() { fileCopyIn = was; coreStopping.Store(false) })
+	fileCopyIn = func(ctx context.Context, _ *os.Root, _ string, _ *os.Root, _, _ string) error {
 		writeOperateFile(t, filepath.Join(to, "src", "whole.txt"), "whole")
 		close(begun)
 		<-ctx.Done()

@@ -19,7 +19,6 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -45,11 +44,12 @@ var FileQueueLock sync.Mutex
 // fileOperateCancels stops the operation of a running task, by its id: the queue runs one at a time, and starts none while one is in it.
 var fileOperateCancels = map[string]context.CancelFunc{}
 
-// fileMoveRename is how a move is first tried, a var for the tests that make it cross two disks.
-var fileMoveRename = os.Rename
+// fileMoveRename is how the owner's move is first tried, between the two folders it holds, a
+// var for the tests that make it cross two disks.
+var fileMoveRename = fileroots.RenameBetween
 
-// fileCopyDir is how a task copies, a var for the tests that hold a copy while it runs.
-var fileCopyDir = file.CopyDirContext
+// fileCopyIn is how the owner's task copies, a var for the tests that hold a copy while it runs.
+var fileCopyIn = file.CopyInRootsAs
 
 var errSamePath = errors.New("the destination is the source or holds it")
 
@@ -191,50 +191,10 @@ func fileOperate(ctx context.Context, k string) {
 			}
 			continue
 		}
-		target := temp.To + "/" + v.From[strings.LastIndex(v.From, "/")+1:]
-		if file.Overlap(v.From, temp.To) { // the route refuses these: never remove or overwrite the source
-			fail(v.From, errSamePath)
-			continue
-		}
-		if temp.Type == "move" {
-			if !file.CheckNotExist(target) {
-				if temp.Style == "skip" {
-					temp.Item[i].Finished = true
-					continue
-				}
-				if err := file.RemoveAllNoCross(target); err != nil {
-					fail(v.From, err)
-					continue
-				}
-			}
-			// a rename on the same disk; on another one a copy, and the source is removed only once all of it is copied
-			err := fileMoveRename(v.From, target)
-			if errors.Is(err, syscall.EXDEV) {
-				// a disk mounted in the source stops its removal: then it is not copied either, rather than left whole in two places
-				if err = file.CheckNoMountPoint(v.From); err == nil {
-					if err = fileCopyDir(ctx, v.From, temp.To, temp.Style); err == nil {
-						err = file.RemoveAllNoCross(v.From)
-					} else if !coreStopping.Load() {
-						file.RemoveAllNoCross(target)
-					}
-				}
-			}
-			if err != nil {
-				fail(v.From, err)
-			} else {
-				temp.Item[i].Finished, temp.Item[i].ProcessedSize = true, temp.Item[i].Size
-			}
-		} else if temp.Type == "copy" {
-			_, statErr := os.Lstat(target) // a link to nothing there is there too
-			existed := statErr == nil
-			if err := fileCopyDir(ctx, v.From, temp.To, temp.Style); err != nil {
-				if ctx.Err() != nil && !existed && !coreStopping.Load() {
-					file.RemoveAllNoCross(target) // the half copy of a cancelled task
-				}
-				fail(v.From, err)
-			} else {
-				temp.Item[i].Finished, temp.Item[i].ProcessedSize = true, temp.Item[i].Size
-			}
+		if err := ownerOperate(ctx, temp.Type, temp.Style, v.From, temp.To); err != nil {
+			fail(v.From, err)
+		} else {
+			temp.Item[i].Finished, temp.Item[i].ProcessedSize = true, temp.Item[i].Size
 		}
 	}
 	var done int64
@@ -283,7 +243,12 @@ func failureCode(kind string, err error) string {
 // task, measured through the root of the destination folder, links not followed.
 func progressOf(task model.FileOperate, from string) (int64, error) {
 	if task.Account == "" {
-		return file.GetFileOrDirSize(task.To + "/" + filepath.Base(from))
+		root, err := fileroots.OpenWrite(task.To) // the folder the copy writes in
+		if err != nil {
+			return 0, err
+		}
+		defer root.Close()
+		return file.SizeIn(root, filepath.Base(from))
 	}
 	access, err := fileaccess.For(config.CommonInfo.RuntimePath, task.Account, false)
 	if err != nil {
@@ -295,6 +260,91 @@ func progressOf(task model.FileOperate, from string) (int64, error) {
 	}
 	defer root.Close()
 	return file.SizeIn(root, path.Join(rel, path.Base(from)))
+}
+
+// ownerOperate copies or moves from into the folder to for the owner, through the folders it
+// holds: to, and the folder of a move's source, opened without following a link that is not
+// declared ([file] TrustedLinks); the folder of a copy's source opened as it is read today.
+func ownerOperate(ctx context.Context, kind, style, from, to string) error {
+	if file.Overlap(from, to) { // the route refuses these: never remove or overwrite the source
+		return errSamePath
+	}
+	name := filepath.Base(from)
+	var dst, src *os.Root
+	var err error
+	target := name
+	if kind == "move" {
+		dst, err = fileroots.OpenWrite(to)
+	} else { // a copy makes the folders of to that are missing, as it did
+		var dir string
+		dst, dir, err = fileroots.OpenWriteBelow(to)
+		target = path.Join(fileroots.Rel(dir, to), name)
+	}
+	if err != nil {
+		return err
+	}
+	defer dst.Close()
+	if kind == "move" {
+		src, err = fileroots.OpenWrite(filepath.Dir(from))
+	} else {
+		src, err = os.OpenRoot(filepath.Dir(from))
+	}
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	// what a move removes is removed whole, a cancel aside, as it was
+	whole := context.WithoutCancel(ctx)
+
+	if kind == "move" {
+		if _, err := dst.Lstat(name); err == nil {
+			if style == "skip" {
+				return nil
+			}
+			if err := removeHeld(whole, dst, name); err != nil {
+				return err
+			}
+		}
+		// a rename on the same disk; on another one a copy, and the source is removed only once all of it is copied
+		err := fileMoveRename(src, name, dst, name)
+		if !errors.Is(err, syscall.EXDEV) {
+			return err
+		}
+		// a disk mounted in the source stops its removal: then it is not copied either, rather than left whole in two places
+		if err := checkHeld(src, name); err != nil {
+			return err
+		}
+		// nothing was there: whatever appears meanwhile is copied over, never skipped while the source goes
+		if err := copyFrom(ctx, src, filepath.Dir(from), name, dst, name, "overwrite"); err != nil {
+			if !coreStopping.Load() {
+				removeTree(whole, dst, name)
+			}
+			return err
+		}
+		return removeHeld(whole, src, name)
+	}
+
+	_, statErr := dst.Lstat(target) // a link to nothing there is there too
+	err = copyFrom(ctx, src, filepath.Dir(from), name, dst, target, style)
+	if err != nil && ctx.Err() != nil && statErr != nil && !coreStopping.Load() {
+		removeTree(whole, dst, target) // the half copy of a cancelled task
+	}
+	return err
+}
+
+// copyFrom copies name of src (the folder srcDir) to target of dst. A link is followed inside
+// the folder that holds name; when that folder is outside [file] ManagementRoots (name is one
+// of them), inside name only.
+func copyFrom(ctx context.Context, src *os.Root, srcDir, name string, dst *os.Root, target, style string) error {
+	if fileroots.Default.Confined() {
+		if _, err := fileroots.Default.Check(srcDir); err != nil {
+			if sub, err := src.OpenRoot(name); err == nil { // a folder; a file holds no link to follow
+				defer sub.Close()
+				return fileCopyIn(ctx, sub, ".", dst, target, style)
+			}
+		}
+	}
+	return fileCopyIn(ctx, src, name, dst, target, style)
 }
 
 // accountOperate copies or moves from into the folder to for an account, checked against
@@ -358,7 +408,8 @@ func accountOperate(ctx context.Context, access *fileaccess.Scope, kind, style, 
 		if err := file.CheckNoMountPoint(path.Join(srcFolder, srcRel)); err != nil {
 			return err
 		}
-		if err := file.CopyInRootsAs(ctx, src, srcRel, dst, target, style); err != nil {
+		// nothing was there: whatever appears meanwhile is copied over, never skipped while the source goes
+		if err := file.CopyInRootsAs(ctx, src, srcRel, dst, target, "overwrite"); err != nil {
 			return err
 		}
 		return src.RemoveAll(srcRel)

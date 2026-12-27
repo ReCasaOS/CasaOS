@@ -106,17 +106,10 @@ func SaveOwner(o *Owner) error {
 	return nil
 }
 
-// Lchowner is where a name is chowned: the host's paths (Host) or an account's os.Root.
+// Lchowner is where a name is chowned: an os.Root, the folder an operation holds.
 type Lchowner interface {
 	Lchown(name string, uid, gid int) error
 }
-
-type hostPaths struct{}
-
-func (hostPaths) Lchown(name string, uid, gid int) error { return os.Lchown(name, uid, gid) }
-
-// Host chowns by the host's paths.
-var Host Lchowner = hostPaths{}
 
 // Chown gives what one operation makes the setting's owner. A nil *Chown (no setting) does
 // nothing. A filesystem that keeps no owners (FAT, exFAT, NTFS, a network share) refuses:
@@ -198,7 +191,7 @@ func FirstMissing(lstat func(string) (fs.FileInfo, error), dir string) string {
 
 type chownKey struct{}
 
-// WithChown carries an operation's Chown down to the copies it makes (CopyDirContext, CopyInRoots).
+// WithChown carries an operation's Chown down to the copies it makes (CopyInRoots).
 func WithChown(ctx context.Context, c *Chown) context.Context {
 	return context.WithValue(ctx, chownKey{}, c)
 }

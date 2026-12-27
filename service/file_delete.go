@@ -62,18 +62,41 @@ func deleteOne(ctx context.Context, access *fileaccess.Scope, from string) error
 	}
 	defer root.Close()
 	// the mounts are looked for where the held folder is now, not where from leads
-	held, err := fileroots.Held(root)
+	held, err := heldPath(root, filepath.Base(from))
 	if err != nil {
 		return err
 	}
-	held = filepath.Join(held, filepath.Base(from))
 	if IsMounted(from) || IsMounted(held) {
 		return file.ErrHoldsMountPoint
 	}
-	if err := file.CheckNoMountPoint(held); err != nil {
+	return removeHeld(ctx, root, filepath.Base(from))
+}
+
+// heldPath is the path of name below root where the held folder is now.
+func heldPath(root *os.Root, name string) (string, error) {
+	held, err := fileroots.Held(root)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(held, name), nil
+}
+
+// checkHeld is ErrHoldsMountPoint when a disk or a share is mounted at name below root or under
+// it, looked for where the held folder is now, not where a path to it leads.
+func checkHeld(root *os.Root, name string) error {
+	held, err := heldPath(root, name)
+	if err != nil {
 		return err
 	}
-	return removeTree(ctx, root, filepath.Base(from))
+	return file.CheckNoMountPoint(held)
+}
+
+// removeHeld removes name below root as the owner's delete does: never a tree that holds a mount.
+func removeHeld(ctx context.Context, root *os.Root, name string) error {
+	if err := checkHeld(root, name); err != nil {
+		return err
+	}
+	return removeTree(ctx, root, name)
 }
 
 // DeleteForOwner deletes from for good for the owner, as the queue's delete task does.

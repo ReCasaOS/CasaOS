@@ -174,7 +174,7 @@ func TestTheNotifierReportsAFailedTaskAsFailed(t *testing.T) {
 	if err := os.MkdirAll(src, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(root, "missing"), filepath.Join(src, "broken.jpg")); err != nil {
+	if err := os.Symlink("missing", filepath.Join(src, "broken.jpg")); err != nil {
 		t.Fatal(err)
 	}
 	useFileQueue(t, []string{"failing"}, map[string]model.FileOperate{

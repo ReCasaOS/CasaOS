@@ -78,7 +78,7 @@ func TestAMoveIntoItsOwnFolderKeepsTheSource(t *testing.T) {
 func acrossDisks(t *testing.T) {
 	t.Helper()
 	was := fileMoveRename
-	fileMoveRename = func(from, to string) error {
+	fileMoveRename = func(_ *os.Root, from string, _ *os.Root, to string) error {
 		return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EXDEV}
 	}
 	t.Cleanup(func() { fileMoveRename = was })

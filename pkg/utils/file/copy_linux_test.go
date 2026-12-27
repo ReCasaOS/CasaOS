@@ -19,7 +19,7 @@ func writeTestFile(t *testing.T, path, content string) {
 }
 
 // A move removes its source once the copy says it is done: a copy that fails halfway (a full disk, a file it cannot read) must say so.
-func TestCopyDirStopsAtTheFirstErrorAndReportsIt(t *testing.T) {
+func TestACopyStopsAtTheFirstErrorAndReportsIt(t *testing.T) {
 	src := filepath.Join(t.TempDir(), "Photos")
 	if err := os.MkdirAll(filepath.Join(src, "b"), 0o755); err != nil {
 		t.Fatal(err)
@@ -36,31 +36,31 @@ func TestCopyDirStopsAtTheFirstErrorAndReportsIt(t *testing.T) {
 	writeTestFile(t, filepath.Join(src, "c.jpg"), "c")
 	dst := t.TempDir()
 
-	if err := CopyDir(src, dst, "overwrite"); err == nil {
-		t.Fatal("CopyDir() = nil, want the error of b/locked.jpg")
+	if err := copyPath(context.Background(), src, dst, "overwrite"); err == nil {
+		t.Fatal("copy = nil, want the error of b/locked.jpg")
 	}
 	if Exists(filepath.Join(dst, "Photos", "c.jpg")) {
-		t.Error("CopyDir() went on after the error")
+		t.Error("the copy went on after the error")
 	}
 }
 
-func TestCopyDirReportsTheErrorOfASingleFile(t *testing.T) {
+func TestACopyReportsTheErrorOfASingleFile(t *testing.T) {
 	src := filepath.Join(t.TempDir(), "a.jpg")
 	writeTestFile(t, src, "a")
 
-	if err := CopyDir(src, filepath.Join(t.TempDir(), "missing"), "overwrite"); err == nil {
-		t.Fatal("CopyDir() = nil, want the error of a destination that does not exist")
+	if err := copyPath(context.Background(), src, filepath.Join(t.TempDir(), "missing"), "overwrite"); err == nil {
+		t.Fatal("copy = nil, want the error of a destination that does not exist")
 	}
 }
 
 // Copying a file into its own folder is copying it onto itself: the "old copy" it would remove first is the file.
-func TestCopyDirNeverRemovesTheFileItCopies(t *testing.T) {
+func TestACopyNeverRemovesTheFileItCopies(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "a.jpg")
 	writeTestFile(t, src, "a")
 
-	if err := CopyDir(src, dir, "overwrite"); err == nil {
-		t.Error("CopyDir() = nil, want an error: the file is its own destination")
+	if err := copyPath(context.Background(), src, dir, "overwrite"); err == nil {
+		t.Error("copy = nil, want an error: the file is its own destination")
 	}
 	if got, err := os.ReadFile(src); err != nil || string(got) != "a" {
 		t.Errorf("the file holds %q (%v), want a", got, err)
@@ -124,50 +124,20 @@ func fakeMountPoints(t *testing.T, points ...string) {
 	t.Cleanup(func() { mountPointsUnder = was })
 }
 
-func TestRemoveAllNoCrossRemovesNothingOfATreeThatHoldsAMountPoint(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "folder")
+func TestCheckNoMountPointSeesAMountInTheTree(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "folder")
 	if err := os.MkdirAll(filepath.Join(dir, "usb"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	writeTestFile(t, filepath.Join(dir, "a.txt"), "a")
-	writeTestFile(t, filepath.Join(dir, "usb", "keep.txt"), "k")
+	writeTestFile(t, filepath.Join(root, "folder2"), "next to it") // a name that only starts like it
 	fakeMountPoints(t, filepath.Join(dir, "usb"))
 
-	if err := RemoveAllNoCross(dir); !errors.Is(err, ErrHoldsMountPoint) {
-		t.Errorf("RemoveAllNoCross() = %v, want ErrHoldsMountPoint", err)
-	}
-	for _, name := range []string{"a.txt", "usb/keep.txt"} {
-		if !Exists(filepath.Join(dir, name)) {
-			t.Errorf("%s was removed", name)
+	for p, want := range map[string]bool{dir: true, dir + "/usb": true, dir + "/a.txt": false, root + "/folder2": false, root + "/missing": false} {
+		if err := CheckNoMountPoint(p); errors.Is(err, ErrHoldsMountPoint) != want || (!want && err != nil) {
+			t.Errorf("CheckNoMountPoint(%s) = %v, want a mount: %v", p, err, want)
 		}
-	}
-
-	if err := RemoveAllNoCross(filepath.Join(dir, "a.txt")); err != nil || Exists(filepath.Join(dir, "a.txt")) {
-		t.Errorf("RemoveAllNoCross(a file next to the mount point) = %v, exists %v", err, Exists(filepath.Join(dir, "a.txt")))
-	}
-	if err := RemoveAllNoCross(filepath.Join(dir, "usb")); !errors.Is(err, ErrHoldsMountPoint) {
-		t.Errorf("RemoveAllNoCross(the mount point) = %v, want ErrHoldsMountPoint", err)
-	}
-}
-
-func TestRemoveAllNoCrossRemovesATreeWithoutMountPoint(t *testing.T) {
-	root := t.TempDir()
-	dir := filepath.Join(root, "folder")
-	writeTestFile(t, filepath.Join(root, "folder2"), "next to it") // a name that only starts like it
-	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeTestFile(t, filepath.Join(dir, "sub", "a.txt"), "a")
-	fakeMountPoints(t, filepath.Join(root, "folder2"))
-
-	if err := RemoveAllNoCross(dir); err != nil {
-		t.Fatal(err)
-	}
-	if Exists(dir) {
-		t.Error("the folder is still there")
-	}
-	if err := RemoveAllNoCross(dir); err != nil {
-		t.Errorf("RemoveAllNoCross(a missing path) = %v, want nil as os.RemoveAll", err)
 	}
 }
 
@@ -210,7 +180,7 @@ func TestOverlapSeesThroughLinks(t *testing.T) {
 	}
 }
 
-func TestCopyDirKeepsTheOldCopyWhenTheSourceCannotBeRead(t *testing.T) {
+func TestACopyKeepsTheOldCopyWhenTheSourceCannotBeRead(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "Photos")
 	if err := os.Mkdir(src, 0o755); err != nil {
@@ -225,8 +195,8 @@ func TestCopyDirKeepsTheOldCopyWhenTheSourceCannotBeRead(t *testing.T) {
 	}
 	writeTestFile(t, filepath.Join(dst, "Photos", "a.jpg"), "old")
 
-	if err := CopyDir(src, dst, "overwrite"); err == nil {
-		t.Error("CopyDir() = nil, want the error of a.jpg")
+	if err := copyPath(context.Background(), src, dst, "overwrite"); err == nil {
+		t.Error("copy = nil, want the error of a.jpg")
 	}
 	if got, err := os.ReadFile(filepath.Join(dst, "Photos", "a.jpg")); err != nil || string(got) != "old" {
 		t.Errorf("the old copy holds %q (%v), want old", got, err)
@@ -234,7 +204,7 @@ func TestCopyDirKeepsTheOldCopyWhenTheSourceCannotBeRead(t *testing.T) {
 }
 
 // A link on the way to the destination leads into the source: the copy meets the folder it made and stops there.
-func TestCopyDirNeverCopiesIntoItself(t *testing.T) {
+func TestACopyNeverCopiesIntoItself(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "Photos")
 	if err := os.MkdirAll(filepath.Join(src, "sub"), 0o755); err != nil {
@@ -245,15 +215,18 @@ func TestCopyDirNeverCopiesIntoItself(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := CopyDir(src, filepath.Join(root, "link", "new"), "overwrite"); err == nil {
-		t.Error("CopyDir() = nil, want an error: the copy goes into itself")
+	if err := os.Mkdir(filepath.Join(src, "sub", "new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyPath(context.Background(), src, filepath.Join(root, "link", "new"), "overwrite"); err == nil || !strings.Contains(err.Error(), "itself") {
+		t.Errorf("copy = %v, want the copy into itself refused", err)
 	}
 	if Exists(filepath.Join(src, "sub", "new", "Photos", "sub", "new", "Photos")) {
 		t.Error("the copy went on into what it had copied")
 	}
 }
 
-func TestCopyDirContextStopsWhenCancelled(t *testing.T) {
+func TestACopyStopsWhenCancelled(t *testing.T) {
 	src := filepath.Join(t.TempDir(), "Photos")
 	if err := os.Mkdir(src, 0o755); err != nil {
 		t.Fatal(err)
@@ -263,8 +236,8 @@ func TestCopyDirContextStopsWhenCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	if err := CopyDirContext(ctx, src, dst, "overwrite"); !errors.Is(err, context.Canceled) {
-		t.Errorf("CopyDirContext() = %v, want context.Canceled", err)
+	if err := copyPath(ctx, src, dst, "overwrite"); !errors.Is(err, context.Canceled) {
+		t.Errorf("copy = %v, want context.Canceled", err)
 	}
 	if Exists(filepath.Join(dst, "Photos", "a.jpg")) {
 		t.Error("a.jpg was copied after the cancel")
@@ -302,8 +275,8 @@ func TestACancelledOverwriteKeepsTheOldFile(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // as it is seen inside the copy of the file
 
-	if err := copyFile(ctx, src, dst, "overwrite"); !errors.Is(err, context.Canceled) {
-		t.Errorf("copyFile() = %v, want context.Canceled", err)
+	if err := copyPath(ctx, src, dst, "overwrite"); !errors.Is(err, context.Canceled) {
+		t.Errorf("copy = %v, want context.Canceled", err)
 	}
 	if got, err := os.ReadFile(filepath.Join(dst, "a.txt")); err != nil || string(got) != "the old content" {
 		t.Errorf("the old file holds %q (%v), want it as it was", got, err)
@@ -315,7 +288,7 @@ func TestACancelledOverwriteKeepsTheOldFile(t *testing.T) {
 
 // A FIFO would hold the copy at its open until a writer came (a device or a socket is no file to copy either): it is skipped, the rest is copied,
 // and the copy says so.
-func TestCopyDirSkipsWhatIsNotARegularFile(t *testing.T) {
+func TestACopySkipsWhatIsNotARegularFile(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "src")
 	if err := os.Mkdir(src, 0o755); err != nil {
@@ -326,7 +299,7 @@ func TestCopyDirSkipsWhatIsNotARegularFile(t *testing.T) {
 	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(fifo, filepath.Join(src, "c.link")); err != nil { // a link is followed, to what it leads to
+	if err := os.Symlink("b.fifo", filepath.Join(src, "c.link")); err != nil { // a link is followed, to what it leads to
 		t.Fatal(err)
 	}
 	writeTestFile(t, filepath.Join(src, "d.txt"), "d")
@@ -336,14 +309,17 @@ func TestCopyDirSkipsWhatIsNotARegularFile(t *testing.T) {
 		}
 	})
 	dst := filepath.Join(root, "dst")
+	if err := os.Mkdir(dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 
-	go func() { done <- CopyDir(src, dst, "overwrite") }()
+	go func() { done <- copyPath(context.Background(), src, dst, "overwrite") }()
 
 	select {
 	case err := <-done:
 		if !errors.Is(err, ErrNotRegular) {
-			t.Errorf("CopyDir() = %v, want ErrNotRegular", err)
+			t.Errorf("copy = %v, want ErrNotRegular", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the copy is held at the open of the FIFO")
@@ -370,8 +346,8 @@ func TestCopiesAndSavesTakeALongName(t *testing.T) {
 	}
 	writeTestFile(t, filepath.Join(dst, name), "old")
 
-	if err := CopyDir(src, dst, "overwrite"); err != nil {
-		t.Errorf("CopyDir() = %v", err)
+	if err := copyPath(context.Background(), src, dst, "overwrite"); err != nil {
+		t.Errorf("copy = %v", err)
 	}
 	if got, _ := os.ReadFile(filepath.Join(dst, name)); string(got) != "new" {
 		t.Errorf("the copy holds %q, want new", got)
