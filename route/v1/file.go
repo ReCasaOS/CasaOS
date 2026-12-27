@@ -1,10 +1,13 @@
 package v1
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"io/ioutil"
 	"log"
 	"net/http"
@@ -23,6 +26,7 @@ import (
 	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
 	"github.com/ReCasaOS/CasaOS/model"
 	"github.com/ReCasaOS/CasaOS/pkg/fileaccess"
+	"github.com/ReCasaOS/CasaOS/pkg/fileroots"
 	"github.com/gorilla/websocket"
 	"github.com/labstack/echo/v4"
 	"github.com/robfig/cron/v3"
@@ -468,8 +472,20 @@ func RenamePath(ctx echo.Context) error {
 	if mounted {
 		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.MOUNTED_DIRECTIORIES, Message: common_err.GetMsg(common_err.MOUNTED_DIRECTIORIES), Data: common_err.GetMsg(common_err.MOUNTED_DIRECTIORIES)})
 	}
-
-	success, err := service.MyService.System().RenameFile(op, np)
+	// each name through the root of its folder; renameat between them when they differ
+	from, err := fileroots.OpenWrite(filepath.Dir(op))
+	if err != nil {
+		return ownerRefused(ctx, err)
+	}
+	defer from.Close()
+	to := from
+	if filepath.Dir(np) != filepath.Dir(op) {
+		if to, err = fileroots.OpenWrite(filepath.Dir(np)); err != nil {
+			return ownerRefused(ctx, err)
+		}
+		defer to.Close()
+	}
+	success, err := ownerRename(from, filepath.Base(op), to, filepath.Base(np))
 	return ctx.JSON(common_err.SUCCESS, model.Result{Success: success, Message: common_err.GetMsg(success), Data: err})
 }
 
@@ -498,12 +514,12 @@ func MkdirAll(ctx echo.Context) error {
 		code = accountMkdir(root, rel)
 		return ctx.JSON(common_err.SUCCESS, model.Result{Success: code, Message: common_err.GetMsg(code)})
 	}
-	// decodedPath, err := url.QueryUnescape(path)
-	// if err != nil {
-	// 	return ctx.JSON(http.StatusOK, model.Result{Success: common_err.INVALID_PARAMS, Message: common_err.GetMsg(common_err.INVALID_PARAMS)})
-	// 	return
-	// }
-	code, _ = service.MyService.System().MkdirAll(path)
+	root, dir, err := fileroots.OpenWriteBelow(filepath.Dir(path))
+	if err != nil {
+		return ownerRefused(ctx, err)
+	}
+	defer root.Close()
+	code = accountMkdir(root, fileroots.Rel(dir, path))
 	return ctx.JSON(common_err.SUCCESS, model.Result{Success: code, Message: common_err.GetMsg(code)})
 }
 
@@ -532,12 +548,12 @@ func PostCreateFile(ctx echo.Context) error {
 		code = accountCreate(root, rel)
 		return ctx.JSON(common_err.SUCCESS, model.Result{Success: code, Message: common_err.GetMsg(code)})
 	}
-	// decodedPath, err := url.QueryUnescape(path)
-	// if err != nil {
-	// 	return ctx.JSON(http.StatusOK, model.Result{Success: common_err.INVALID_PARAMS, Message: common_err.GetMsg(common_err.INVALID_PARAMS)})
-	// 	return
-	// }
-	code, _ = service.MyService.System().CreateFile(path)
+	root, dir, err := fileroots.OpenWriteBelow(filepath.Dir(path))
+	if err != nil {
+		return ownerRefused(ctx, err)
+	}
+	defer root.Close()
+	code = accountCreate(root, fileroots.Rel(dir, path))
 	return ctx.JSON(common_err.SUCCESS, model.Result{Success: code, Message: common_err.GetMsg(code)})
 }
 
@@ -561,7 +577,12 @@ func GetFileUpload(ctx echo.Context) error {
 		return outsideRoots(ctx, err)
 	}
 	dirPath := ""
-	if file.Exists(path + "/" + relative) {
+	root, dir, err := fileroots.OpenWriteBelow(path)
+	if err != nil {
+		return ownerRefused(ctx, err)
+	}
+	defer root.Close()
+	if _, err := root.Stat(fileroots.Rel(dir, target)); err == nil {
 		return ctx.JSON(http.StatusConflict, model.Result{Success: http.StatusConflict, Message: common_err.GetMsg(common_err.FILE_ALREADY_EXISTS)})
 	}
 	chunk, ok := chunkName(chunkNumber, totalChunks)
@@ -578,10 +599,10 @@ func GetFileUpload(ctx echo.Context) error {
 		return outsideRoots(ctx, err)
 	}
 	if dirPath != "" {
-		file.MkDir(path + "/" + dirPath)
+		root.MkdirAll(fileroots.Rel(dir, path+"/"+dirPath), 0o755)
 	}
 	tempDir += chunk
-	if !file.CheckNotExist(tempDir) {
+	if _, err := root.Stat(fileroots.Rel(dir, tempDir)); err == nil {
 		return ctx.JSON(200, model.Result{Success: 200, Message: common_err.GetMsg(common_err.FILE_ALREADY_EXISTS)})
 	}
 
@@ -621,6 +642,13 @@ func PostFileUpload(ctx echo.Context) error {
 	if err := managed(ctx, fileaccess.Write, &path, &target); err != nil {
 		return outsideRoots(ctx, err)
 	}
+	// every file of the upload through the root of the folder (fileroots.OpenWriteBelow)
+	root, dir, err := fileroots.OpenWriteBelow(path)
+	if err != nil {
+		return ownerRefused(ctx, err)
+	}
+	defer root.Close()
+	rel := func(p string) string { return fileroots.Rel(dir, p) }
 	tempDir := chunksDir(path, fileName, ctx.FormValue("identifier"), totalChunks)
 
 	if fileName != relative {
@@ -632,12 +660,13 @@ func PostFileUpload(ctx echo.Context) error {
 		return outsideRoots(ctx, err)
 	}
 	if dirPath != "" {
-		made := file.FirstMissing(os.Lstat, path+"/"+dirPath)
-		if err := file.MkDir(path + "/" + dirPath); err != nil {
+		folder := rel(path + "/" + dirPath)
+		made := file.FirstMissing(root.Lstat, folder)
+		if err := root.MkdirAll(folder, 0o755); err != nil {
 			logger.Error("error when trying to create `"+path+"/"+dirPath+"`", zap.Error(err))
 			return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: err.Error()})
 		}
-		file.NewChown().ApplyDown(file.Host, made, path+"/"+dirPath)
+		file.NewChown().ApplyDown(root, made, folder)
 	}
 
 	path += "/" + relative
@@ -647,13 +676,13 @@ func PostFileUpload(ctx echo.Context) error {
 		if !ok {
 			return ctx.JSON(http.StatusBadRequest, model.Result{Success: common_err.INVALID_PARAMS, Message: common_err.GetMsg(common_err.INVALID_PARAMS), Data: "chunkNumber must be a number from 1 to totalChunks"})
 		}
-		if !file.CheckNotExist(tempDir + chunkNumber) {
-			if err := file.RMDir(tempDir + chunkNumber); err != nil {
+		if _, err := root.Stat(rel(tempDir + chunkNumber)); err == nil { // followed as before: a link out is refused below
+			if err := root.RemoveAll(rel(tempDir + chunkNumber)); err != nil {
 				logger.Error("error when trying to remove existing `"+tempDir+chunkNumber+"`", zap.Error(err))
 				return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: err.Error()})
 			}
 		}
-		if err := file.IsNotExistMkDir(tempDir); err != nil {
+		if err := root.MkdirAll(rel(tempDir), 0o755); err != nil {
 			logger.Error("error when trying to create `"+tempDir+"`", zap.Error(err))
 			return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: err.Error()})
 		}
@@ -665,7 +694,7 @@ func PostFileUpload(ctx echo.Context) error {
 		}
 		// written under a name of its own (made new, never through a link) and given its chunk's
 		// name once whole: a chunk in flight is never counted, nor two copies of it written into one
-		if err := writeChunk(tempDir, chunkNumber, f); err != nil {
+		if err := writeChunk(root, rel(tempDir), chunkNumber, f); err != nil {
 			logger.Error("error when trying to write to `"+tempDir+chunkNumber+"`", zap.Error(err))
 			return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: err.Error()})
 		}
@@ -673,21 +702,26 @@ func PostFileUpload(ctx echo.Context) error {
 		// shortcut: one lock for every chunked v1 upload (the dashboard uploads through v2); a lock per folder if this path gets busy
 		chunkAssembly.Lock()
 		defer chunkAssembly.Unlock()
-		if chunksComplete(tempDir, totalChunks, chunkSize, totalSize) {
-			chunks := file.ChunksReader(tempDir, totalChunks)
-			err := writeUploaded(path, chunks)
+		if chunksComplete(root, rel(tempDir), totalChunks, chunkSize, totalSize) {
+			chunks := file.ChunksReaderIn(root, rel(tempDir), totalChunks)
+			err := writeUploaded(root, rel(path), chunks)
 			chunks.Close()
+			if linkRefused(err) {
+				return ownerRefused(ctx, err)
+			}
 			if err != nil {
 				logger.Error("error when trying to assemble the chunks under `"+tempDir+"`", zap.Error(err))
 				return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: err.Error()})
 			}
 			// gone before the lock is let go: a last chunk answered at the same time assembles nothing twice
-			if err := file.RMDir(tempDir); err != nil {
+			if err := root.RemoveAll(rel(tempDir)); err != nil {
 				logger.Error("error when trying to remove `"+tempDir+"`", zap.Error(err))
 			}
 		}
 	} else {
-		if err := writeUploaded(path, f); err != nil {
+		if err := writeUploaded(root, rel(path), f); linkRefused(err) {
+			return ownerRefused(ctx, err)
+		} else if err != nil {
 			logger.Error("error when trying to write to `"+path+"`", zap.Error(err))
 			return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: err.Error()})
 		}
@@ -695,22 +729,24 @@ func PostFileUpload(ctx echo.Context) error {
 	return ctx.JSON(http.StatusOK, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS)})
 }
 
-// writeUploaded writes the uploaded file at path from r: a temporary file renamed into place, so an
-// upload cut short leaves the old file whole.
-func writeUploaded(path string, r io.Reader) error {
-	if _, err := os.Stat(path); err == nil {
+// writeUploaded writes the uploaded file name below root from r: a temporary file renamed into
+// place, so an upload cut short leaves the old file whole.
+func writeUploaded(root *os.Root, name string, r io.Reader) error {
+	if _, err := file.SameFolderTarget(root, name); err == nil {
 		// an existing file keeps its mode and its other names, and its owner unless one is set for Files' new files
-		return file.ReplaceFileFromAs(path, r, file.NewChown())
+		return file.ReplaceFileIn(root, name, r, file.NewChown())
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
-	made := file.FirstMissing(os.Lstat, filepath.Dir(path)) // the folders the write makes on its way
-	if err := file.WriteFileAtomicFrom(path, r, 0o644); err != nil {
+	made := file.FirstMissing(root.Lstat, filepath.Dir(name)) // the folders the write makes on its way
+	if err := file.WriteFileAtomicIn(root, name, r, 0o644); err != nil {
 		return err
 	}
 	// a new file only, and the folders made for it: the owner set for Files' new files
 	if c := file.NewChown(); made == "" {
-		c.Apply(file.Host, path)
+		c.Apply(root, name)
 	} else {
-		c.ApplyDown(file.Host, made, path)
+		c.ApplyDown(root, made, name)
 	}
 	return nil
 }
@@ -728,28 +764,33 @@ func chunksDir(path, fileName, identifier string, totalChunks int) string {
 	return filepath.Join(path, ".temp", file.GetHashByContent([]byte(name))+strconv.Itoa(totalChunks)) + "/"
 }
 
-// writeChunk writes chunk number of the upload in dir from r.
-func writeChunk(dir, number string, r io.Reader) error {
-	out, err := os.CreateTemp(dir, number+".*.part")
+// writeChunk writes chunk number of the upload in dir below root from r.
+func writeChunk(root *os.Root, dir, number string, r io.Reader) error {
+	random := make([]byte, 6)
+	if _, err := rand.Read(random); err != nil {
+		return err
+	}
+	part := filepath.Join(dir, number+"."+hex.EncodeToString(random)+".part")
+	out, err := root.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(out.Name()) // nothing left to remove once renamed
-	_, err = io.Copy(out, r)    // recommend to use https://github.com/iceber/iouring-go for faster copy
+	defer root.Remove(part)  // nothing left to remove once renamed
+	_, err = io.Copy(out, r) // recommend to use https://github.com/iceber/iouring-go for faster copy
 	if closeErr := out.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
 		return err
 	}
-	return os.Rename(out.Name(), dir+number)
+	return root.Rename(part, filepath.Join(dir, number))
 }
 
 // chunksComplete says whether every chunk of the upload is written whole: a regular file, of the
 // size the client gave when it gave one (its last chunk takes the remainder).
-func chunksComplete(dir string, total int, chunkSize, totalSize int64) bool {
+func chunksComplete(root *os.Root, dir string, total int, chunkSize, totalSize int64) bool {
 	for n := 1; n <= total; n++ {
-		info, err := os.Lstat(dir + strconv.Itoa(n))
+		info, err := root.Lstat(filepath.Join(dir, strconv.Itoa(n)))
 		if err != nil || !info.Mode().IsRegular() {
 			return false
 		}
@@ -813,9 +854,16 @@ func PostFileOctet(ctx echo.Context) error {
 		if err := managed(ctx, fileaccess.Write, &target); err != nil {
 			return outsideRoots(ctx, err)
 		}
-		f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE, 0o644)
+		// through the root of its folder, as every write of the owner
+		root, dir, err := fileroots.OpenWriteBelow(filepath.Dir(target))
+		if err != nil {
+			return ownerRefused(ctx, err)
+		}
+		f, err := root.OpenFile(fileroots.Rel(dir, target), os.O_WRONLY|os.O_CREATE, 0o644)
+		root.Close()
 		if err != nil {
 			log.Printf("create file fail:%v\n", err)
+			return ownerRefused(ctx, err)
 		}
 		f.Write(file_data)
 		file_data = nil
@@ -1004,7 +1052,9 @@ func DeleteFile(ctx echo.Context) error {
 	}
 
 	for _, v := range paths {
-		if err := file.RemoveAllNoCross(v); err != nil {
+		if err := service.DeleteForOwner(ctx.Request().Context(), v); linkRefused(err) {
+			return ownerRefused(ctx, err)
+		} else if err != nil {
 			return notDeleted(ctx, err)
 		}
 	}
@@ -1041,8 +1091,16 @@ func PutFileContent(ctx echo.Context) error {
 	if !file.Exists(fi.FilePath) {
 		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.FILE_ALREADY_EXISTS, Message: common_err.GetMsg(common_err.FILE_ALREADY_EXISTS)})
 	}
-	// err := os.Remove(path)
-	err = file.ReplaceFile(fi.FilePath, []byte(fi.FileContent))
+	// through the root of its folder: a link is followed to a file of that folder only
+	root, err = fileroots.OpenWrite(filepath.Dir(fi.FilePath))
+	if err != nil {
+		return ownerRefused(ctx, err)
+	}
+	defer root.Close()
+	err = file.ReplaceFileIn(root, filepath.Base(fi.FilePath), strings.NewReader(fi.FileContent), nil)
+	if errors.Is(err, file.ErrLinkOutOfFolder) {
+		return outsideRoots(ctx, err)
+	}
 	if err != nil {
 		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: err.Error()})
 	}

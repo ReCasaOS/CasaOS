@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **The owner's extract, compress and delete open their folder without following a link, except links declared in `casaos.conf`.** A path that goes through any other symlink is refused with the new failure code `link_in_path`. `[file] TrustedLinks` (comma-separated) names the links that are followed; each must sit directly in `/` or `/DATA` and be owned by root, and its target is held to the same rule. At the first start after the update the list is filled once with the root-owned links found at `/DATA` (`/DATA` itself, or the links directly in it); a list emptied by hand stays empty. Accounts are unchanged.
+- **The owner's other changes in Files open their folder the same way.** A new folder, a new file, a rename (to another folder too), the editor's save, the dashboard's upload and its cancel, the two older upload routes (`/v1/file/upload`, `/v1/file/octet`) and the direct delete (`DELETE /v1/file/delete`) go through the folder opened as extract and compress do, and through the same code as an account's: a path through a link not declared in `[file] TrustedLinks` is refused (403, its reason in `data`). The editor follows a file that is a link only to a file of the same folder, and still writes a file with other names in place. A delete no longer goes into a folder on another disk than the folder it is in, and looks for mounts at the folder it holds open. Copy and move are unchanged, as are accounts.
 
 ### Fixed
 

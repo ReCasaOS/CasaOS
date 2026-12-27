@@ -59,7 +59,7 @@ func TestAccountsWritesGetTheChosenOwner(t *testing.T) {
 	if err := os.WriteFile(dir+"/old.txt", []byte("old"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeUploaded(dir+"/old.txt", bytes.NewReader([]byte("new"))); err != nil {
+	if err := writeUploaded(root, "old.txt", bytes.NewReader([]byte("new"))); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(dir + "/old.txt"); string(b) != "new" {
