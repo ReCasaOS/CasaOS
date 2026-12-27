@@ -244,7 +244,10 @@ func TestACopyInRootsGivesTheOwnerToWhatItMakesOnly(t *testing.T) {
 	}
 	wantOwner(t, filepath.Join(dstDir, "Album"), 0, 0)
 	wantOwner(t, filepath.Join(dstDir, "Album", "a.jpg"), testUID, testGID) // copied over: the owner too
-	wantOwner(t, filepath.Join(dstDir, "Album", "gone.jpg"), testUID, testGID)
+	wantOwner(t, filepath.Join(dstDir, "Album", "b.jpg"), testUID, testGID) // the link gives way to the file, as in CopyDirContext
+	if _, err := os.Lstat(filepath.Join(dstDir, "Album", "gone.jpg")); err == nil {
+		t.Error("the copy wrote through the link")
+	}
 }
 
 // A file replaced in place (it has other names) gets the chosen owner and keeps its mode,

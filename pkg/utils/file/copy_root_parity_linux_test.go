@@ -67,7 +67,7 @@ func TestACancelledCopyInRootsKeepsTheOldFile(t *testing.T) {
 	noTempLeft(t, base+"/dst")
 }
 
-// D6: the permission bits only, files and folders: no setuid, setgid or sticky bit.
+// The permission bits only, files and folders: no setuid, setgid or sticky bit.
 func TestACopyInRootsKeepsThePermissionBitsOnly(t *testing.T) {
 	base := t.TempDir()
 	writeIn(t, base+"/src/Album/run", "x")
@@ -124,7 +124,7 @@ func TestACopyInRootsGivesWayAsCopyDirDoes(t *testing.T) {
 	}
 }
 
-// D2: a link is followed inside the folder that holds the copied item only, never when it
+// A link is followed inside the folder that holds the copied item only, never when it
 // is spelled from /; a link to nothing is ErrLinkBroken. The rest is copied.
 func TestACopyInRootsFollowsLinksInTheItemsFolderOnly(t *testing.T) {
 	base := t.TempDir()
@@ -159,6 +159,78 @@ func TestACopyInRootsFollowsLinksInTheItemsFolderOnly(t *testing.T) {
 	}
 	if err := CopyInRootsAs(context.Background(), src, "Folder/Album/abs", dst, "abs", "overwrite"); !errors.Is(err, ErrLinkOutside) {
 		t.Errorf("a link from /: %v, want ErrLinkOutside", err)
+	}
+}
+
+// A link to a folder inside a copied folder is skipped, as CopyDirContext does: a link to the
+// folder itself does not copy it again and again; a link to a file in it is copied.
+func TestACopyInRootsSkipsALinkToAFolder(t *testing.T) {
+	base := t.TempDir()
+	writeIn(t, base+"/src/Album/a.txt", "a")
+	writeIn(t, base+"/src/Album/Sub/b.txt", "b")
+	if err := os.MkdirAll(base+"/dst", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{"loop": ".", "sub": "Sub", "file": "Sub/b.txt"} {
+		if err := os.Symlink(target, base+"/src/Album/"+link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src, dst := openRoots(t, base)
+	if err := CopyInRoots(context.Background(), src, "Album", dst, ".", "overwrite"); !errors.Is(err, ErrNotRegular) {
+		t.Errorf("copy = %v, want the links to folders said", err)
+	}
+	for _, name := range []string{"loop", "sub"} {
+		if _, err := os.Lstat(base + "/dst/Album/" + name); err == nil {
+			t.Errorf("%s was copied", name)
+		}
+	}
+	for p, want := range map[string]string{"a.txt": "a", "Sub/b.txt": "b", "file": "b"} {
+		if b, err := os.ReadFile(base + "/dst/Album/" + p); err != nil || string(b) != want {
+			t.Errorf("%s holds %q (%v)", p, b, err)
+		}
+	}
+	if err := os.Symlink("Album", base+"/src/Link"); err != nil {
+		t.Fatal(err)
+	}
+	if err := CopyInRootsAs(context.Background(), src, "Link", dst, "Link", "overwrite"); !errors.Is(err, ErrNotRegular) {
+		t.Errorf("the copied item a link to a folder: %v", err) // followed: its own loop and sub are said
+	}
+	if b, err := os.ReadFile(base + "/dst/Link/a.txt"); err != nil || string(b) != "a" {
+		t.Errorf("the copied item a link to a folder: %q %v", b, err)
+	}
+}
+
+// A file larger than one 64 MB step, ending on a step, is copied whole.
+func TestACopyInRootsCopiesAFileOfSeveralSteps(t *testing.T) {
+	base := t.TempDir()
+	writeIn(t, base+"/src/big", "")
+	if err := os.Truncate(base+"/src/big", 128<<20-1); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(base+"/src/big", os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Write([]byte("z")) // the last byte of the second step
+	f.Close()
+	if err := os.MkdirAll(base+"/dst", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src, dst := openRoots(t, base)
+	if err := CopyInRootsAs(context.Background(), src, "big", dst, "big", "overwrite"); err != nil {
+		t.Fatal(err)
+	}
+	g, err := os.Open(base + "/dst/big")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	last := make([]byte, 1)
+	if info, _ := g.Stat(); info.Size() != 128<<20 {
+		t.Errorf("size %d, want %d", info.Size(), 128<<20)
+	} else if _, err := g.ReadAt(last, 128<<20-1); err != nil || last[0] != 'z' {
+		t.Errorf("last byte %q %v", last, err)
 	}
 }
 

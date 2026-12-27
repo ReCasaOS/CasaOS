@@ -38,12 +38,13 @@ func CopyInRootsAs(ctx context.Context, src *os.Root, srcRel string, dst *os.Roo
 		defer sub.Close()
 		src, srcRel = sub, path.Base(srcRel)
 	}
-	return copyRootEntry(ctx, src, srcRel, dst, dstRel, style, map[[2]uint64]bool{})
+	return copyRootEntry(ctx, src, srcRel, dst, dstRel, style, map[[2]uint64]bool{}, false)
 }
 
 // copyRootEntry copies s to d; made holds the folders this copy made, which it never copies:
-// the destination may have been moved inside the source while it runs.
-func copyRootEntry(ctx context.Context, src *os.Root, s string, dst *os.Root, d, style string, made map[[2]uint64]bool) error {
+// the destination may have been moved inside the source while it runs. A link to a folder
+// inside a copied folder (nested) is skipped, as CopyDirContext does.
+func copyRootEntry(ctx context.Context, src *os.Root, s string, dst *os.Root, d, style string, made map[[2]uint64]bool, nested bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -62,6 +63,8 @@ func copyRootEntry(ctx context.Context, src *os.Root, s string, dst *os.Root, d,
 			return fmt.Errorf("%s: %w", s, ErrLinkBroken)
 		} else if err != nil {
 			return fmt.Errorf("%s: %w", s, ErrLinkOutside)
+		} else if nested && info.IsDir() {
+			return fmt.Errorf("%s: %w", s, ErrNotRegular)
 		}
 	}
 	switch {
@@ -97,9 +100,7 @@ func copyRootDir(ctx context.Context, src *os.Root, s string, dst *os.Root, d, s
 	if err := dst.MkdirAll(d, perm); err != nil {
 		return err
 	}
-	// once what it holds is copied: until then the folder is root's, and its new owner cannot
-	// swap a folder inside it for a link that the copy would follow
-	defer chownOf(ctx).ApplyDown(dst, newFrom, d)
+	defer chownOf(ctx).ApplyDown(dst, newFrom, d) // once what it holds is copied, as CopyDirContext does
 	if info, err := dst.Stat(d); err == nil {
 		if key, ok := fileKey(info); ok {
 			made[key] = true
@@ -117,7 +118,7 @@ func copyRootDir(ctx context.Context, src *os.Root, s string, dst *os.Root, d, s
 	slices.Sort(names) // in the order CopyDirContext reads them
 	var skipped error
 	for _, name := range names {
-		err := copyRootEntry(ctx, src, path.Join(s, name), dst, path.Join(d, name), style, made)
+		err := copyRootEntry(ctx, src, path.Join(s, name), dst, path.Join(d, name), style, made, true)
 		if errors.Is(err, ErrLinkOutside) || errors.Is(err, ErrLinkBroken) || errors.Is(err, ErrNotRegular) {
 			skipped = err // the copy goes on, and says so at its end
 			continue
