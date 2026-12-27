@@ -62,7 +62,7 @@ var OtherDevice = func(a, b os.FileInfo) bool {
 	return okA && okB && ka[0] != kb[0]
 }
 
-// ErrHoldsMountPoint is the error of RemoveAllNoCross when a disk or a share is mounted in the tree.
+// ErrHoldsMountPoint: a removal stopped because a disk or a share is mounted in the tree.
 var ErrHoldsMountPoint = errors.New("a disk or a share is mounted there")
 
 // mountPointsUnder lists the mount points at dir or under it, a var for the tests.
@@ -78,15 +78,7 @@ var mountPointsUnder = func(dir string) ([]string, error) {
 	return points, nil
 }
 
-// RemoveAllNoCross is os.RemoveAll that never goes into a mounted disk or share: when one is mounted at path or under it, it removes nothing.
-func RemoveAllNoCross(path string) error {
-	if err := CheckNoMountPoint(path); err != nil {
-		return err
-	}
-	return os.RemoveAll(path)
-}
-
-// CheckNoMountPoint is the rule of RemoveAllNoCross: ErrHoldsMountPoint when a disk or a share is mounted at the folder path or under it.
+// CheckNoMountPoint: ErrHoldsMountPoint when a disk or a share is mounted at the folder path or under it.
 func CheckNoMountPoint(path string) error {
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) || (err == nil && !info.IsDir()) { // missing, or a file or a link: nothing mounted to go into

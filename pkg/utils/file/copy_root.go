@@ -14,13 +14,13 @@ import (
 	"syscall"
 )
 
-// Copying for an account (CasaOS#168), inside os.Root: the source is read below the folder
+// Copying in Files (an account's, CasaOS#168, and the owner's), inside os.Root: the source is read below the folder
 // it is in, the destination written below its own, by the kernel's resolution relative to
 // each root. Whatever is renamed while the copy runs (a folder swapped for a link to /etc),
 // nothing is read or written outside the two folders.
 
-// CopyInRoots copies srcRel of src into the folder dstDir of dst, under its own name, as
-// CopyDirContext does. A link is copied as what it points to when that stays inside the
+// CopyInRoots copies srcRel of src into the folder dstDir of dst, under its own name.
+// A link is copied as what it points to when that stays inside the
 // folder that holds srcRel and is not spelled from /; skipped otherwise (ErrLinkOutside), as
 // a link to nothing is (ErrLinkBroken) and a device or a pipe (ErrNotRegular), each said at
 // the end. style "skip" leaves what is already there; anything else copies over it.
@@ -43,10 +43,15 @@ func CopyInRootsAs(ctx context.Context, src *os.Root, srcRel string, dst *os.Roo
 
 // copyRootEntry copies s to d; made holds the folders this copy made, which it never copies:
 // the destination may have been moved inside the source while it runs. A link to a folder
-// inside a copied folder (nested) is skipped, as CopyDirContext does.
+// inside a copied folder (nested) is skipped.
 func copyRootEntry(ctx context.Context, src *os.Root, s string, dst *os.Root, d, style string, made map[[2]uint64]bool, nested bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if style == "skip" { // what is already there is left, whatever the source is
+		if _, err := dst.Lstat(d); err == nil {
+			return nil
+		}
 	}
 	info, err := src.Lstat(s)
 	if err != nil {
@@ -74,11 +79,6 @@ func copyRootEntry(ctx context.Context, src *os.Root, s string, dst *os.Root, d,
 		}
 		return copyRootDir(ctx, src, s, dst, d, style, info.Mode().Perm(), made)
 	case info.Mode().IsRegular():
-		if style == "skip" {
-			if _, err := dst.Lstat(d); err == nil {
-				return nil
-			}
-		}
 		return copyRootFile(ctx, src, s, dst, d, info.Mode().Perm())
 	default:
 		return fmt.Errorf("%s: %w", s, ErrNotRegular)
@@ -90,9 +90,6 @@ func copyRootEntry(ctx context.Context, src *os.Root, s string, dst *os.Root, d,
 // something is copied into and keeps its mode.
 func copyRootDir(ctx context.Context, src *os.Root, s string, dst *os.Root, d, style string, perm fs.FileMode, made map[[2]uint64]bool) (err error) {
 	newFrom := FirstMissing(dst.Lstat, d) // read before the Remove: a folder that was there is not made by this copy
-	if newFrom == "" && style == "skip" {
-		return nil
-	}
 	// opened before anything at d gives way; read once d is made, so a copy into itself is seen
 	dir, err := src.Open(s)
 	if err != nil {
@@ -105,7 +102,7 @@ func copyRootDir(ctx context.Context, src *os.Root, s string, dst *os.Root, d, s
 		dir.Close()
 		return err
 	}
-	defer chownOf(ctx).ApplyDown(dst, newFrom, d) // once what it holds is copied, as CopyDirContext does
+	defer chownOf(ctx).ApplyDown(dst, newFrom, d) // once what it holds is copied
 	if newFrom != "" {
 		defer func() {
 			if err != nil && !isSkipped(err) {
@@ -126,7 +123,7 @@ func copyRootDir(ctx context.Context, src *os.Root, s string, dst *os.Root, d, s
 	if err != nil {
 		return err
 	}
-	slices.Sort(names) // in the order CopyDirContext reads them
+	slices.Sort(names) // in name order
 	var skipped error
 	for _, name := range names {
 		err := copyRootEntry(ctx, src, path.Join(s, name), dst, path.Join(d, name), style, made, true)

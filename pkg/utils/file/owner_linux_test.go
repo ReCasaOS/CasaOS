@@ -121,12 +121,17 @@ func TestApplyDownChownsTheNewFoldersOnlyAndNoLink(t *testing.T) {
 	if err := os.Mkdir(old, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	leaf := filepath.Join(old, "new", "deeper")
-	made := FirstMissing(os.Lstat, leaf)
-	if err := os.MkdirAll(leaf, 0o755); err != nil {
+	root, err := os.OpenRoot(base)
+	if err != nil {
 		t.Fatal(err)
 	}
-	NewChown().ApplyDown(Host, made, leaf)
+	defer root.Close()
+	made := FirstMissing(root.Lstat, "old/new/deeper")
+	if err := root.MkdirAll("old/new/deeper", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	leaf := filepath.Join(old, "new", "deeper")
+	NewChown().ApplyDown(root, made, "old/new/deeper")
 	wantOwner(t, old, 0, 0)
 	wantOwner(t, filepath.Join(old, "new"), testUID, testGID)
 	wantOwner(t, leaf, testUID, testGID)
@@ -137,7 +142,7 @@ func TestApplyDownChownsTheNewFoldersOnlyAndNoLink(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	NewChown().Apply(Host, link)
+	NewChown().Apply(root, "link")
 	wantOwner(t, target, 0, 0)
 	wantOwner(t, link, testUID, testGID)
 }
@@ -145,10 +150,16 @@ func TestApplyDownChownsTheNewFoldersOnlyAndNoLink(t *testing.T) {
 func TestNoSettingChownsNothing(t *testing.T) {
 	needRoot(t)
 	useOwner(t, nil)
-	name := filepath.Join(t.TempDir(), "f")
+	dir := t.TempDir()
+	name := filepath.Join(dir, "f")
 	writeTestFile(t, name, "x")
-	NewChown().Apply(Host, name)
-	NewChown().ApplyDown(Host, name, name)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	NewChown().Apply(root, "f")
+	NewChown().ApplyDown(root, "f", "f")
 	wantOwner(t, name, 0, 0)
 }
 
@@ -184,7 +195,7 @@ func TestACopyGivesTheOwnerToWhatItMakesOnly(t *testing.T) {
 	}
 
 	ctx := WithChown(context.Background(), NewChown())
-	if err := CopyDirContext(ctx, src, dst, "overwrite"); err != nil {
+	if err := copyPath(ctx, src, dst, "overwrite"); err != nil {
 		t.Fatal(err)
 	}
 	wantOwner(t, dst, 0, 0)
@@ -192,20 +203,20 @@ func TestACopyGivesTheOwnerToWhatItMakesOnly(t *testing.T) {
 	wantOwner(t, filepath.Join(dst, "Album", "a.jpg"), testUID, testGID)
 	wantOwner(t, filepath.Join(dst, "Album", "empty"), testUID, testGID)
 	wantOwner(t, filepath.Join(dst, "Album", "suid"), testUID, testGID)
-	if info, _ := os.Stat(filepath.Join(dst, "Album", "suid")); info.Mode() != 0o755|os.ModeSetuid|os.ModeSetgid {
-		t.Errorf("the copy of a setuid file is %v: the chown took its bits", info.Mode())
+	if info, _ := os.Stat(filepath.Join(dst, "Album", "suid")); info.Mode() != 0o755 {
+		t.Errorf("the copy of a setuid file is %v, want its permission bits only", info.Mode())
 	}
 	wantOwner(t, filepath.Join(dst, "Album", "sub"), testUID, testGID)
 	wantOwner(t, filepath.Join(dst, "Album", "sub", "b.jpg"), testUID, testGID)
 	wantOwner(t, filepath.Join(dst, "Album", "sub", "c.jpg"), testUID, testGID)
 	wantOwner(t, filepath.Join(dst, "Album", "d.jpg"), testUID, testGID)
 
-	// a copy without the operation's Chown (another caller of CopyDir) chowns nothing
+	// a copy without the operation's Chown chowns nothing
 	other := filepath.Join(base, "other")
 	if err := os.Mkdir(other, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := CopyDir(src, other, "overwrite"); err != nil {
+	if err := copyPath(context.Background(), src, other, "overwrite"); err != nil {
 		t.Fatal(err)
 	}
 	wantOwner(t, filepath.Join(other, "Album", "sub", "b.jpg"), 0, 0)
@@ -244,7 +255,7 @@ func TestACopyInRootsGivesTheOwnerToWhatItMakesOnly(t *testing.T) {
 	}
 	wantOwner(t, filepath.Join(dstDir, "Album"), 0, 0)
 	wantOwner(t, filepath.Join(dstDir, "Album", "a.jpg"), testUID, testGID) // copied over: the owner too
-	wantOwner(t, filepath.Join(dstDir, "Album", "b.jpg"), testUID, testGID) // the link gives way to the file, as in CopyDirContext
+	wantOwner(t, filepath.Join(dstDir, "Album", "b.jpg"), testUID, testGID) // the link gives way to the file, as it did by path
 	if _, err := os.Lstat(filepath.Join(dstDir, "Album", "gone.jpg")); err == nil {
 		t.Error("the copy wrote through the link")
 	}

@@ -170,10 +170,10 @@ func TestACopyInRootsSkipsFirstAndLeavesAStoppedFolderWritable(t *testing.T) {
 	}
 }
 
-// What is at the destination gives way as CopyDirContext lets it: an empty folder to a file,
+// What is at the destination gives way as it did by path: an empty folder to a file,
 // a file or a link to a folder; a folder that holds something is copied into; "skip" leaves
 // a folder already there whole.
-func TestACopyInRootsGivesWayAsCopyDirDoes(t *testing.T) {
+func TestACopyInRootsGivesWay(t *testing.T) {
 	base := t.TempDir()
 	writeIn(t, base+"/src/a.txt", "a")
 	writeIn(t, base+"/src/Album/b.txt", "b")
@@ -241,7 +241,7 @@ func TestACopyInRootsFollowsLinksInTheItemsFolderOnly(t *testing.T) {
 	}
 }
 
-// A link to a folder inside a copied folder is skipped, as CopyDirContext does: a link to the
+// A link to a folder inside a copied folder is skipped: a link to the
 // folder itself does not copy it again and again; a link to a file in it is copied.
 func TestACopyInRootsSkipsALinkToAFolder(t *testing.T) {
 	base := t.TempDir()
