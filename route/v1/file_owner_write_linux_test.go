@@ -76,6 +76,10 @@ func TestTheOwnersChangesDoNotGoThroughALink(t *testing.T) {
 	refused("upload", postChunk(t, up, "b.txt", "new"))
 	refused("upload into a subfolder", postChunk(t, up+"/sub", "b.txt", "new"))
 	refused("octet", postOctet(t, up, "b.txt", "new"))
+	if err := os.Symlink(other+"/kept.txt", data+"/Media/out.conf"); err != nil {
+		t.Fatal(err)
+	}
+	refused("upload onto a link out", postChunk(t, data+"/Media", "out.conf", "new"))
 
 	body, _ := json.Marshal([]string{up + "/kept.txt"})
 	req := httptest.NewRequest(http.MethodDelete, "/v1/file/delete", bytes.NewReader(body))
@@ -84,9 +88,7 @@ func TestTheOwnersChangesDoNotGoThroughALink(t *testing.T) {
 	if err := DeleteFile(echo.New().NewContext(req, rec)); err != nil {
 		t.Fatal(err)
 	}
-	if got := resultCode(t, rec); got != common_err.FILE_DELETE_ERROR || !strings.Contains(rec.Body.String(), "link") {
-		t.Errorf("delete: %d %s, want refused", got, rec.Body.String())
-	}
+	refused("delete", rec)
 	untouchedOther(t, other)
 	if _, err := os.Stat(data + "/Media/a.txt"); err != nil {
 		t.Errorf("a.txt was moved: %v", err)

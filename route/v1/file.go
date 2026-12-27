@@ -706,6 +706,9 @@ func PostFileUpload(ctx echo.Context) error {
 			chunks := file.ChunksReaderIn(root, rel(tempDir), totalChunks)
 			err := writeUploaded(root, rel(path), chunks)
 			chunks.Close()
+			if linkRefused(err) {
+				return ownerRefused(ctx, err)
+			}
 			if err != nil {
 				logger.Error("error when trying to assemble the chunks under `"+tempDir+"`", zap.Error(err))
 				return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: err.Error()})
@@ -716,7 +719,9 @@ func PostFileUpload(ctx echo.Context) error {
 			}
 		}
 	} else {
-		if err := writeUploaded(root, rel(path), f); err != nil {
+		if err := writeUploaded(root, rel(path), f); linkRefused(err) {
+			return ownerRefused(ctx, err)
+		} else if err != nil {
 			logger.Error("error when trying to write to `"+path+"`", zap.Error(err))
 			return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: err.Error()})
 		}
@@ -1047,7 +1052,9 @@ func DeleteFile(ctx echo.Context) error {
 	}
 
 	for _, v := range paths {
-		if err := service.DeleteForOwner(ctx.Request().Context(), v); err != nil {
+		if err := service.DeleteForOwner(ctx.Request().Context(), v); linkRefused(err) {
+			return ownerRefused(ctx, err)
+		} else if err != nil {
 			return notDeleted(ctx, err)
 		}
 	}

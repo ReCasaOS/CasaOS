@@ -10,6 +10,7 @@ import (
 	"github.com/ReCasaOS/CasaOS/codegen"
 	"github.com/ReCasaOS/CasaOS/pkg/config"
 	"github.com/ReCasaOS/CasaOS/pkg/fileaccess"
+	"github.com/ReCasaOS/CasaOS/pkg/fileroots"
 	"github.com/ReCasaOS/CasaOS/service"
 	"github.com/labstack/echo/v4"
 )
@@ -90,6 +91,9 @@ func (c *CasaOS) CancelUpload(ctx echo.Context, params codegen.CancelUploadParam
 	} else {
 		err = c.fileUploadService.CancelUpload(path, params.RelativePath, params.Identifier)
 	}
+	if errors.Is(err, fileroots.ErrLinkInPath) {
+		return uploadRefused(ctx, err)
+	}
 	if err != nil {
 		return ctx.JSON(http.StatusInternalServerError, map[string]string{"message": err.Error(), "data": err.Error()})
 	}
@@ -159,6 +163,9 @@ func (c *CasaOS) PostUploadFile(ctx echo.Context) error {
 	}
 	if errors.Is(err, service.ErrInvalidChunk) {
 		return ctx.JSON(http.StatusBadRequest, err.Error())
+	}
+	if errors.Is(err, fileroots.ErrLinkInPath) {
+		return uploadRefused(ctx, err)
 	}
 	if err != nil {
 		return ctx.JSON(http.StatusInternalServerError, err)

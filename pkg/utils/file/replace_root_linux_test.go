@@ -5,7 +5,9 @@ import (
 	"io"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // A link is followed to a file of its own folder only, relative or absolute; the file keeps
@@ -20,7 +22,7 @@ func TestReplaceFileIn(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for link, target := range map[string]string{"rel": "a.txt", "abs": dir + "/a.txt", "chain": "rel", "down": "sub/b.txt", "up": "../a.txt", "far": dir + "/sub/b.txt"} {
+	for link, target := range map[string]string{"rel": "a.txt", "abs": dir + "/a.txt", "chain": "rel", "dot": "./a.txt", "back": "sub/../a.txt", "down": "sub/b.txt", "up": "../a.txt", "far": dir + "/sub/b.txt"} {
 		if err := os.Symlink(target, dir+"/"+link); err != nil {
 			t.Fatal(err)
 		}
@@ -34,7 +36,7 @@ func TestReplaceFileIn(t *testing.T) {
 	}
 	defer root.Close()
 
-	for _, name := range []string{"rel", "abs", "chain"} {
+	for _, name := range []string{"rel", "abs", "chain", "dot"} {
 		if err := ReplaceFileIn(root, name, strings.NewReader(name), nil); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -48,7 +50,7 @@ func TestReplaceFileIn(t *testing.T) {
 	if info, _ := os.Stat(dir + "/a.txt"); info.Mode().Perm() != 0o640 {
 		t.Errorf("a.txt is %v, want its mode kept", info.Mode())
 	}
-	for _, name := range []string{"down", "up", "far"} {
+	for _, name := range []string{"down", "up", "far", "back"} {
 		if err := ReplaceFileIn(root, name, strings.NewReader("x"), nil); !errors.Is(err, ErrLinkOutOfFolder) {
 			t.Errorf("%s: %v, want ErrLinkOutOfFolder", name, err)
 		}
@@ -90,5 +92,37 @@ func TestWriteFileAtomicInAndChunksReaderIn(t *testing.T) {
 	entries, _ := os.ReadDir(dir + "/new")
 	if len(entries) != 4 {
 		t.Errorf("new holds %d entries, want no temporary file left", len(entries))
+	}
+}
+
+// A chunk swapped for a link to a pipe between its look and its open is refused at once.
+func TestAChunkSwappedForAPipeIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(dir+"/1", []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(dir+"/pipe", 0o600); err != nil {
+		t.Skip("no pipe here:", err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	previous := chunkSwap
+	chunkSwap = func(string) {
+		os.Remove(dir + "/1")
+		os.Symlink("pipe", dir+"/1")
+	}
+	t.Cleanup(func() { chunkSwap = previous })
+	done := make(chan error, 1)
+	go func() { _, err := io.ReadAll(ChunksReaderIn(root, ".", 1)); done <- err }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrNotRegular) {
+			t.Errorf("read: %v, want ErrNotRegular", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the read waits on the pipe")
 	}
 }

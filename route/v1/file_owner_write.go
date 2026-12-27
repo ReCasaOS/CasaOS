@@ -20,12 +20,17 @@ import (
 // followed as a path outside the roots, a file on the way as a name taken, else the error.
 func ownerRefused(ctx echo.Context, err error) error {
 	switch {
-	case errors.Is(err, fileroots.ErrLinkInPath), errors.Is(err, file.ErrLinkOutOfFolder):
+	case linkRefused(err):
 		return outsideRoots(ctx, err)
 	case errors.Is(err, syscall.ENOTDIR):
 		return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.FILE_OR_DIR_EXISTS, Message: common_err.GetMsg(common_err.FILE_OR_DIR_EXISTS), Data: err.Error()})
 	}
 	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: err.Error()})
+}
+
+// linkRefused: an owner's change refused for a link it does not follow.
+func linkRefused(err error) bool {
+	return errors.Is(err, fileroots.ErrLinkInPath) || errors.Is(err, file.ErrLinkOutOfFolder)
 }
 
 // ownerRename renames fromName in the folder of from to toName in the folder of to; a name

@@ -9,7 +9,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -88,6 +90,8 @@ func SameFolderTarget(root *os.Root, name string) (string, error) {
 		}
 		if filepath.IsAbs(target) && sameFolder(root, path.Dir(name), filepath.Dir(target)) {
 			target = filepath.Base(target)
+		} else if !filepath.IsAbs(target) && !slices.Contains(strings.Split(target, "/"), "..") {
+			target = path.Clean(target) // ./a.txt is a.txt; a .. on the way is never taken away
 		}
 		if hops == 40 || target == "." || target == ".." || path.Base(target) != target {
 			return "", &fs.PathError{Op: "replace", Path: name, Err: ErrLinkOutOfFolder}
@@ -160,6 +164,9 @@ func ChunksReaderIn(root *os.Root, dir string, length int) io.ReadCloser {
 
 // appendChunkIn copies the chunk name, a regular file and never a link planted at its name
 // (os.Root follows a link inside it, so the entry is looked at first, then matched).
+// chunkSwap runs between the look at a chunk and its open, a var for the tests.
+var chunkSwap = func(string) {}
+
 func appendChunkIn(w io.Writer, root *os.Root, name string) error {
 	entry, err := root.Lstat(name)
 	if err != nil {
@@ -168,7 +175,9 @@ func appendChunkIn(w io.Writer, root *os.Root, name string) error {
 	if !entry.Mode().IsRegular() {
 		return &fs.PathError{Op: "read", Path: name, Err: ErrNotRegular}
 	}
-	chunk, err := root.Open(name)
+	chunkSwap(name)
+	// nonblocking: something other than a file swapped in meanwhile is opened at once, then refused
+	chunk, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
