@@ -35,3 +35,7 @@ ModuleCatalogue =
 ; a root not mounted yet: its paths answer 403 until it is; an invalid value: every path 403
 ; first install, "apps on /": creating /var/lib/docker gets 403 unless it is below a root
 ManagementRoots =
+; symlinks the owner's extract, compress and delete follow, comma-separated (e.g. /DATA/AppData);
+; each must sit directly in / or /DATA and be owned by root; any other link in such a path is refused
+; filled once at the first start with the root-owned links found at /DATA; an emptied list stays empty
+TrustedLinks =

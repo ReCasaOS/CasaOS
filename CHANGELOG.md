@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - check before the operation (path-based), not descriptor-relative operations
   - ported from EdmundFu-233/ReCasaOS `pkg/filesecurity` (Apache-2.0)
 
+### Changed
+
+- **The owner's extract, compress and delete open their folder without following a link, except links declared in `casaos.conf`.** A path that goes through any other symlink is refused with the new failure code `link_in_path`. `[file] TrustedLinks` (comma-separated) names the links that are followed; each must sit directly in `/` or `/DATA` and be owned by root, and its target is held to the same rule. At the first start after the update the list is filled once with the root-owned links found at `/DATA` (`/DATA` itself, or the links directly in it); a list emptied by hand stays empty. Accounts are unchanged.
+
 ### Fixed
 
 - **A protected share no longer shuts the guest shares.** Creating a share protected by an account set Samba's global `map to guest = never`, so a client that sends a user name the box does not know (macOS, Time Machine, `smbclient`) was refused at login on every guest share (CasaOS#283). `never` is now set only when every share is protected; with a guest share left it stays `bad user`, and the protected share still refuses the guest account (`guest ok = No`, `valid users`). At every start the core now puts that one line back in step with the shares (smbd restarts only if it changed), so a box left on `never` is fixed by the update.

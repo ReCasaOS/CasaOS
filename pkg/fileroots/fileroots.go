@@ -39,6 +39,8 @@ var (
 	ErrRootNotReal = errors.New("the managed file root is spelled through a symlink: use its real path")
 	// ErrRoot: a root itself, or a folder above one, is not deleted or renamed.
 	ErrRoot = errors.New("a managed file root is not deleted or renamed")
+	// ErrLinkInPath: OpenWrite met a symlink that is not one of TrustedLinks.
+	ErrLinkInPath = errors.New("the path goes through a link that is not followed")
 )
 
 // Parse reads the comma-separated setting. Empty: no roots, the file API is
@@ -213,6 +215,9 @@ func (r *Roots) CheckAll(paths []string) ([]string, error) {
 // Default: the roots of this process ([file] ManagementRoots), set at start.
 // nil: unconfined.
 var Default *Roots
+
+// TrustedLinks: the symlinks OpenWrite follows ([file] TrustedLinks), set at start.
+var TrustedLinks []string
 
 // CheckEach replaces each *path with its canonical spelling, or returns the
 // first error.
