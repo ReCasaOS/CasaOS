@@ -45,20 +45,6 @@ func (fakeListing) GetDirPath(path string) ([]model.Path, []string, error) {
 	return out, fakeUnreadable, nil
 }
 
-func (fakeListing) MkdirAll(path string) (int, error) {
-	if err := os.MkdirAll(path, 0o755); err != nil {
-		return common_err.SERVICE_ERROR, err
-	}
-	return common_err.SUCCESS, nil
-}
-
-func (fakeListing) RenameFile(oldF, newF string) (int, error) {
-	if err := os.Rename(oldF, newF); err != nil {
-		return common_err.SERVICE_ERROR, err
-	}
-	return common_err.SUCCESS, nil
-}
-
 type fakeNoShares struct{ service.SharesService }
 
 func (fakeNoShares) GetSharesList() []model2.SharesDBModel { return nil }

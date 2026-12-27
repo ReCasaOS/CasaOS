@@ -152,3 +152,35 @@ func RootLinks(data string) []string {
 	}
 	return links
 }
+
+// RenameBetween renames fromName in the folder of from to toName in the folder of to, both
+// single names, the two folders held by their roots (renameat): neither path is read again.
+func RenameBetween(from *os.Root, fromName string, to *os.Root, toName string) error {
+	if strings.Contains(fromName, "/") || strings.Contains(toName, "/") {
+		return &os.LinkError{Op: "rename", Old: fromName, New: toName, Err: fs.ErrInvalid}
+	}
+	src, err := from.Open(".")
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := to.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dst.Close()
+	if err := unix.Renameat(int(src.Fd()), fromName, int(dst.Fd()), toName); err != nil {
+		return &os.LinkError{Op: "rename", Old: fromName, New: toName, Err: err}
+	}
+	return nil
+}
+
+// Held is the path the folder of root has now, read from its descriptor.
+func Held(root *os.Root) (string, error) {
+	dir, err := root.Open(".")
+	if err != nil {
+		return "", err
+	}
+	defer dir.Close()
+	return os.Readlink(fmt.Sprintf("/proc/self/fd/%d", dir.Fd()))
+}

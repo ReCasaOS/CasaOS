@@ -8,7 +8,10 @@
 
 package fileroots
 
-import "os"
+import (
+	"os"
+	"path/filepath"
+)
 
 // Open: confinement needs openat2; no roots stays unconfined.
 func Open(paths []string) (*Roots, error) {
@@ -45,3 +48,11 @@ func OpenWrite(dir string) (*os.Root, error) { return os.OpenRoot(dir) }
 
 // RootLinks: none here.
 func RootLinks(string) []string { return nil }
+
+// RenameBetween: os.Rename by the roots' names (development only).
+func RenameBetween(from *os.Root, fromName string, to *os.Root, toName string) error {
+	return os.Rename(filepath.Join(from.Name(), fromName), filepath.Join(to.Name(), toName))
+}
+
+// Held: the root's name (development only).
+func Held(root *os.Root) (string, error) { return root.Name(), nil }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
+	"github.com/ReCasaOS/CasaOS/pkg/fileroots"
 	ufile "github.com/ReCasaOS/CasaOS/pkg/utils/file"
 	"github.com/labstack/echo/v4"
 	"go.uber.org/zap"
@@ -112,9 +113,8 @@ func (s *FileUploadService) TestChunk(
 	return nil
 }
 
-// uploadFS is where an upload writes: the host's paths for the owner, the os.Root of an
-// account's folder for an account (CasaOS#168), whose every name the kernel resolves
-// relative to that folder.
+// uploadFS is where an upload writes: the os.Root of the folder it writes in (CasaOS#168),
+// whose every name the kernel resolves relative to that folder.
 type uploadFS interface {
 	Stat(name string) (fs.FileInfo, error)
 	MkdirAll(name string, perm fs.FileMode) error
@@ -125,21 +125,15 @@ type uploadFS interface {
 	Lchown(name string, uid, gid int) error
 }
 
-type hostFS struct{}
-
-func (hostFS) Stat(name string) (fs.FileInfo, error)        { return os.Stat(name) }
-func (hostFS) MkdirAll(name string, perm fs.FileMode) error { return os.MkdirAll(name, perm) }
-func (hostFS) Rename(oldname, newname string) error         { return os.Rename(oldname, newname) }
-func (hostFS) Remove(name string) error                     { return os.Remove(name) }
-func (hostFS) Lstat(name string) (fs.FileInfo, error)       { return os.Lstat(name) }
-func (hostFS) Lchown(name string, uid, gid int) error       { return os.Lchown(name, uid, gid) }
-func (hostFS) OpenFile(name string, flag int, perm fs.FileMode) (*os.File, error) {
-	return os.OpenFile(name, flag, perm)
-}
-
-// UploadFile writes a chunk of an upload into the folder path, by the host's paths.
+// UploadFile writes a chunk of an upload into the folder path for the owner, through the
+// root of its deepest folder that exists (fileroots.OpenWriteBelow).
 func (s *FileUploadService) UploadFile(c echo.Context, path string, chunkNumber, chunkSize, currentChunkSize, totalChunks, totalSize int64, identifier, relativePath, fileName string, bin *multipart.FileHeader) error {
-	return s.upload(c, hostFS{}, path, path, chunkNumber, chunkSize, currentChunkSize, totalChunks, totalSize, identifier, relativePath, fileName, bin)
+	root, dir, err := fileroots.OpenWriteBelow(path)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return s.upload(c, root, fileroots.Rel(dir, path), path, chunkNumber, chunkSize, currentChunkSize, totalChunks, totalSize, identifier, relativePath, fileName, bin)
 }
 
 // UploadFileIn is UploadFile for an account: the folder path is rel below root, and every
@@ -148,10 +142,15 @@ func (s *FileUploadService) UploadFileIn(c echo.Context, root *os.Root, rel, pat
 	return s.upload(c, root, rel, path, chunkNumber, chunkSize, currentChunkSize, totalChunks, totalSize, identifier, relativePath, fileName, bin)
 }
 
-// CancelUpload ends an upload into the folder path that will not go on, by the host's paths, and
-// removes the file it was written to.
+// CancelUpload ends an upload into the folder path that will not go on, and
+// removes the file it was written to, for the owner as UploadFile writes it.
 func (s *FileUploadService) CancelUpload(path, relativePath, identifier string) error {
-	return s.cancel(hostFS{}, path, path, relativePath, identifier)
+	root, dir, err := fileroots.OpenWriteBelow(path)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return s.cancel(root, fileroots.Rel(dir, path), path, relativePath, identifier)
 }
 
 // CancelUploadIn is CancelUpload for an account: the folder path is rel below root.

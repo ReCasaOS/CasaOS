@@ -61,18 +61,30 @@ func deleteOne(ctx context.Context, access *fileaccess.Scope, from string) error
 		return err
 	}
 	defer root.Close()
-	if IsMounted(from) {
+	// the mounts are looked for where the held folder is now, not where from leads
+	held, err := fileroots.Held(root)
+	if err != nil {
+		return err
+	}
+	held = filepath.Join(held, filepath.Base(from))
+	if IsMounted(from) || IsMounted(held) {
 		return file.ErrHoldsMountPoint
 	}
-	if err := file.CheckNoMountPoint(from); err != nil {
+	if err := file.CheckNoMountPoint(held); err != nil {
 		return err
 	}
 	return removeTree(ctx, root, filepath.Base(from))
 }
 
+// DeleteForOwner deletes from for good for the owner, as the queue's delete task does.
+func DeleteForOwner(ctx context.Context, from string) error {
+	return goneIsRemoved(deleteOne(ctx, nil, from))
+}
+
 // removeTree removes rel below root, what it holds first, and stops between two entries once
 // ctx is done. A link is removed, never followed, and each folder is walked through its own
-// handle, checked to be the folder that was listed: one swapped for a link meanwhile is refused.
+// handle, checked to be the folder that was listed: one swapped for a link meanwhile is refused,
+// and one on another disk than the folder it is in (a mount) is not gone into.
 // What is already gone counts as removed.
 func removeTree(ctx context.Context, root *os.Root, rel string) error {
 	dir, name := root, path.Base(rel)
@@ -101,6 +113,11 @@ func removeEntry(ctx context.Context, dir *os.Root, name string) error {
 	}
 	if dir.Remove(name) == nil { // empty, even one it cannot read
 		return nil
+	}
+	if parent, err := dir.Stat("."); err != nil {
+		return err
+	} else if file.OtherDevice(parent, info) {
+		return file.ErrHoldsMountPoint
 	}
 	sub, err := dir.OpenRoot(name)
 	if err != nil {

@@ -54,6 +54,14 @@ func isSameOrInside(path, dir string) bool {
 	return err != nil || (rel != ".." && !strings.HasPrefix(rel, "../"))
 }
 
+// OtherDevice says whether a and b are on two devices, a disk mounted between them; a var for
+// the tests.
+var OtherDevice = func(a, b os.FileInfo) bool {
+	ka, okA := fileKey(a)
+	kb, okB := fileKey(b)
+	return okA && okB && ka[0] != kb[0]
+}
+
 // ErrHoldsMountPoint is the error of RemoveAllNoCross when a disk or a share is mounted in the tree.
 var ErrHoldsMountPoint = errors.New("a disk or a share is mounted there")
 

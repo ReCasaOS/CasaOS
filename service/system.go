@@ -37,7 +37,6 @@ import (
 	"github.com/ReCasaOS/CasaOS/pkg/osplan"
 	"github.com/ReCasaOS/CasaOS/pkg/osreadiness"
 	"github.com/ReCasaOS/CasaOS/pkg/ossupport"
-	"github.com/ReCasaOS/CasaOS/pkg/utils/common_err"
 	ufile "github.com/ReCasaOS/CasaOS/pkg/utils/file"
 	"github.com/ReCasaOS/CasaOS/pkg/utils/httper"
 	"github.com/ReCasaOS/CasaOS/pkg/utils/ip_helper"
@@ -164,9 +163,6 @@ type SystemService interface {
 	GetSysInfo() host.InfoStat
 	GetDeviceTree() string
 	GetDeviceInfo() model.DeviceInfo
-	CreateFile(path string) (int, error)
-	RenameFile(oldF, newF string) (int, error)
-	MkdirAll(path string) (int, error)
 	GetCPUTemperature() int
 	GetCPUPower() map[string]string
 	GetCPUFrequency() int
@@ -308,56 +304,6 @@ func (c *systemService) GetMacAddress() (string, error) {
 		}
 	}
 	return "", errors.New("not found")
-}
-
-func (c *systemService) MkdirAll(path string) (int, error) {
-	_, err := os.Stat(path)
-	if err == nil {
-		return common_err.DIR_ALREADY_EXISTS, nil
-	} else {
-		if os.IsNotExist(err) {
-			made := ufile.FirstMissing(os.Lstat, path)
-			os.MkdirAll(path, os.ModePerm)
-			ufile.NewChown().ApplyDown(ufile.Host, made, path)
-			return common_err.SUCCESS, nil
-		} else if strings.Contains(err.Error(), ": not a directory") {
-			return common_err.FILE_OR_DIR_EXISTS, err
-		}
-	}
-	return common_err.SERVICE_ERROR, err
-}
-
-func (c *systemService) RenameFile(oldF, newF string) (int, error) {
-	_, err := os.Stat(newF)
-	if err == nil {
-		return common_err.DIR_ALREADY_EXISTS, nil
-	} else {
-		if os.IsNotExist(err) {
-			err := os.Rename(oldF, newF)
-			if err != nil {
-				return common_err.SERVICE_ERROR, err
-			}
-			return common_err.SUCCESS, nil
-		}
-	}
-	return common_err.SERVICE_ERROR, err
-}
-
-func (c *systemService) CreateFile(path string) (int, error) {
-	_, err := os.Stat(path)
-	if err == nil {
-		return common_err.FILE_OR_DIR_EXISTS, nil
-	} else {
-		if os.IsNotExist(err) {
-			// by its descriptor: a link to nothing at path makes the file it points to
-			if f, err := os.Create(path); err == nil {
-				ufile.NewChown().ApplyFile(f)
-				f.Close()
-			}
-			return common_err.SUCCESS, nil
-		}
-	}
-	return common_err.SERVICE_ERROR, err
 }
 
 func (c *systemService) GetDeviceTree() string {
