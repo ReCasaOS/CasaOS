@@ -89,28 +89,29 @@ func copyRootEntry(ctx context.Context, src *os.Root, s string, dst *os.Root, d,
 // copied; what is at d (a file, a link, an empty folder) gives way, a folder that holds
 // something is copied into and keeps its mode.
 func copyRootDir(ctx context.Context, src *os.Root, s string, dst *os.Root, d, style string, perm fs.FileMode, made map[[2]uint64]bool) (err error) {
+	newFrom := FirstMissing(dst.Lstat, d) // read before the Remove: a folder that was there is not made by this copy
+	if newFrom == "" && style == "skip" {
+		return nil
+	}
 	// opened before anything at d gives way; read once d is made, so a copy into itself is seen
 	dir, err := src.Open(s)
 	if err != nil {
 		return err
 	}
-	defer dir.Close()
-	newFrom := FirstMissing(dst.Lstat, d) // read before the Remove: a folder that was there is not made by this copy
-	if newFrom == "" {
-		if style == "skip" {
-			return nil
-		}
-		if dst.Remove(d) == nil {
-			newFrom = d // what gave way: the folder made in its place is new
-		}
+	if newFrom == "" && dst.Remove(d) == nil {
+		newFrom = d // what gave way: the folder made in its place is new
 	}
 	if err := dst.MkdirAll(d, perm|0o700); err != nil { // its owner fills it whatever its mode
+		dir.Close()
 		return err
 	}
 	defer chownOf(ctx).ApplyDown(dst, newFrom, d) // once what it holds is copied, as CopyDirContext does
 	if newFrom != "" {
 		defer func() {
-			if chmodErr := dst.Chmod(d, perm); chmodErr != nil && (err == nil || isSkipped(err)) {
+			if err != nil && !isSkipped(err) {
+				return // left writable by its owner, for the cleanup of a cancel or an error
+			}
+			if chmodErr := dst.Chmod(d, perm); chmodErr != nil {
 				err = chmodErr
 			}
 		}()
@@ -121,6 +122,7 @@ func copyRootDir(ctx context.Context, src *os.Root, s string, dst *os.Root, d, s
 		}
 	}
 	names, err := dir.Readdirnames(-1)
+	dir.Close()
 	if err != nil {
 		return err
 	}

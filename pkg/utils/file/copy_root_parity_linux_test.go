@@ -144,6 +144,32 @@ func TestAFolderThatCannotBeReadLeavesTheFileThere(t *testing.T) {
 	}
 }
 
+// With "skip", a folder already there is left before the source is read; a copy that stops
+// on an error leaves the folder it made writable by its owner, for its cleanup.
+func TestACopyInRootsSkipsFirstAndLeavesAStoppedFolderWritable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	base := t.TempDir()
+	writeIn(t, base+"/src/Album/a.txt", "a")
+	writeIn(t, base+"/dst/Album/kept.txt", "kept")
+	writeIn(t, base+"/src/Locked/bad.txt", "x")
+	os.Chmod(base+"/src/Album", 0o000)
+	os.Chmod(base+"/src/Locked/bad.txt", 0o000)
+	os.Chmod(base+"/src/Locked", 0o555)
+	t.Cleanup(func() { os.Chmod(base+"/src/Album", 0o755); os.Chmod(base+"/src/Locked", 0o755) })
+	src, dst := openRoots(t, base)
+	if err := CopyInRoots(context.Background(), src, "Album", dst, ".", "skip"); err != nil {
+		t.Errorf("skip: %v", err)
+	}
+	if err := CopyInRoots(context.Background(), src, "Locked", dst, ".", "overwrite"); err == nil {
+		t.Error("an unreadable file was copied")
+	}
+	if info, err := os.Stat(base + "/dst/Locked"); err != nil || info.Mode().Perm()&0o200 == 0 {
+		t.Errorf("the stopped folder: %v %v, want writable by its owner", info.Mode(), err)
+	}
+}
+
 // What is at the destination gives way as CopyDirContext lets it: an empty folder to a file,
 // a file or a link to a folder; a folder that holds something is copied into; "skip" leaves
 // a folder already there whole.
