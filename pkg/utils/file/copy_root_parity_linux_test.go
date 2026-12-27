@@ -91,6 +91,59 @@ func TestACopyInRootsKeepsThePermissionBitsOnly(t *testing.T) {
 	}
 }
 
+// A folder made by the copy gets the source's permission bits once filled, whatever the umask,
+// even bits that leave its owner no write; a folder already there keeps its mode.
+func TestACopyInRootsSetsAFoldersModeOnceFilled(t *testing.T) {
+	base := t.TempDir()
+	writeIn(t, base+"/src/Locked/a.txt", "a")
+	writeIn(t, base+"/src/Open/b.txt", "b")
+	writeIn(t, base+"/dst/Open/kept.txt", "kept")
+	os.Chmod(base+"/src/Locked", 0o555)
+	t.Cleanup(func() { os.Chmod(base+"/src/Locked", 0o755); os.Chmod(base+"/dst/Locked", 0o755) })
+	os.Chmod(base+"/src/Open", 0o777)
+	os.Chmod(base+"/dst/Open", 0o750)
+	src, dst := openRoots(t, base)
+	for _, name := range []string{"Locked", "Open"} {
+		if err := CopyInRoots(context.Background(), src, name, dst, ".", "overwrite"); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if b, err := os.ReadFile(base + "/dst/Locked/a.txt"); err != nil || string(b) != "a" {
+		t.Errorf("a.txt: %q %v", b, err)
+	}
+	for p, want := range map[string]os.FileMode{"Locked": 0o555, "Open": 0o750} {
+		if info, err := os.Stat(base + "/dst/" + p); err != nil || info.Mode().Perm() != want {
+			t.Errorf("%s: %v %v, want %v", p, info.Mode(), err, want)
+		}
+	}
+	os.Chmod(base+"/src/Open", 0o777)
+	if err := CopyInRootsAs(context.Background(), src, "Open", dst, "New", "overwrite"); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := os.Stat(base + "/dst/New"); info.Mode().Perm() != 0o777 {
+		t.Errorf("New: %v, want 0777 past the umask", info.Mode())
+	}
+}
+
+// A folder that cannot be read is not copied over the file of its name: the file stays.
+func TestAFolderThatCannotBeReadLeavesTheFileThere(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any folder")
+	}
+	base := t.TempDir()
+	writeIn(t, base+"/src/Album/a.txt", "a")
+	writeIn(t, base+"/dst/Album", "a file")
+	os.Chmod(base+"/src/Album", 0o000)
+	t.Cleanup(func() { os.Chmod(base+"/src/Album", 0o755) })
+	src, dst := openRoots(t, base)
+	if err := CopyInRoots(context.Background(), src, "Album", dst, ".", "overwrite"); err == nil {
+		t.Error("an unreadable folder was copied")
+	}
+	if b, err := os.ReadFile(base + "/dst/Album"); err != nil || string(b) != "a file" {
+		t.Errorf("the file there: %q %v", b, err)
+	}
+}
+
 // What is at the destination gives way as CopyDirContext lets it: an empty folder to a file,
 // a file or a link to a folder; a folder that holds something is copied into; "skip" leaves
 // a folder already there whole.

@@ -60,7 +60,7 @@ func ReplaceFileIn(root *os.Root, name string, r io.Reader, c *Chown) error {
 		}
 		return err
 	}
-	return writeAtomicIn(root, name, func(tmp *os.File) error {
+	return writeAtomicIn(root, name, nil, func(tmp *os.File) error {
 		if c != nil {
 			c.ApplyFile(tmp) // the chosen owner; a disk that keeps none refuses it, and the write goes on
 		} else if err := tmp.Chown(int(st.Uid), int(st.Gid)); err != nil {
@@ -110,7 +110,7 @@ func sameFolder(root *os.Root, dir, abs string) bool {
 
 // WriteFileAtomicIn is WriteFileAtomicFrom for name below root, the folders on its way made.
 func WriteFileAtomicIn(root *os.Root, name string, r io.Reader, perm os.FileMode) error {
-	return writeAtomicIn(root, name, func(tmp *os.File) error {
+	return writeAtomicIn(root, name, nil, func(tmp *os.File) error {
 		if err := tmp.Chmod(perm); err != nil {
 			return err
 		}

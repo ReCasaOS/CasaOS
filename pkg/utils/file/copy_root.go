@@ -85,9 +85,16 @@ func copyRootEntry(ctx context.Context, src *os.Root, s string, dst *os.Root, d,
 	}
 }
 
-// copyRootDir copies the folder s to d, made with the permission bits of s; what is at d
-// (a file, a link, an empty folder) gives way, a folder that holds something is copied into.
-func copyRootDir(ctx context.Context, src *os.Root, s string, dst *os.Root, d, style string, perm fs.FileMode, made map[[2]uint64]bool) error {
+// copyRootDir copies the folder s to d, given the permission bits of s once what it holds is
+// copied; what is at d (a file, a link, an empty folder) gives way, a folder that holds
+// something is copied into and keeps its mode.
+func copyRootDir(ctx context.Context, src *os.Root, s string, dst *os.Root, d, style string, perm fs.FileMode, made map[[2]uint64]bool) (err error) {
+	// opened before anything at d gives way; read once d is made, so a copy into itself is seen
+	dir, err := src.Open(s)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
 	newFrom := FirstMissing(dst.Lstat, d) // read before the Remove: a folder that was there is not made by this copy
 	if newFrom == "" {
 		if style == "skip" {
@@ -97,21 +104,23 @@ func copyRootDir(ctx context.Context, src *os.Root, s string, dst *os.Root, d, s
 			newFrom = d // what gave way: the folder made in its place is new
 		}
 	}
-	if err := dst.MkdirAll(d, perm); err != nil {
+	if err := dst.MkdirAll(d, perm|0o700); err != nil { // its owner fills it whatever its mode
 		return err
 	}
 	defer chownOf(ctx).ApplyDown(dst, newFrom, d) // once what it holds is copied, as CopyDirContext does
+	if newFrom != "" {
+		defer func() {
+			if chmodErr := dst.Chmod(d, perm); chmodErr != nil && (err == nil || isSkipped(err)) {
+				err = chmodErr
+			}
+		}()
+	}
 	if info, err := dst.Stat(d); err == nil {
 		if key, ok := fileKey(info); ok {
 			made[key] = true
 		}
 	}
-	dir, err := src.Open(s)
-	if err != nil {
-		return err
-	}
 	names, err := dir.Readdirnames(-1)
-	dir.Close()
 	if err != nil {
 		return err
 	}
@@ -119,7 +128,7 @@ func copyRootDir(ctx context.Context, src *os.Root, s string, dst *os.Root, d, s
 	var skipped error
 	for _, name := range names {
 		err := copyRootEntry(ctx, src, path.Join(s, name), dst, path.Join(d, name), style, made, true)
-		if errors.Is(err, ErrLinkOutside) || errors.Is(err, ErrLinkBroken) || errors.Is(err, ErrNotRegular) {
+		if isSkipped(err) {
 			skipped = err // the copy goes on, and says so at its end
 			continue
 		}
@@ -128,6 +137,11 @@ func copyRootDir(ctx context.Context, src *os.Root, s string, dst *os.Root, d, s
 		}
 	}
 	return skipped
+}
+
+// isSkipped: an entry the copy leaves out and says so at its end.
+func isSkipped(err error) bool {
+	return errors.Is(err, ErrLinkOutside) || errors.Is(err, ErrLinkBroken) || errors.Is(err, ErrNotRegular)
 }
 
 // copyRootFile copies the file s to d: into a file of its own beside d, renamed over d once
@@ -149,7 +163,11 @@ func copyRootFile(ctx context.Context, src *os.Root, s string, dst *os.Root, d s
 	if thereErr == nil && os.SameFile(inInfo, there) {
 		return fmt.Errorf("%s is %s itself", d, s)
 	}
-	return writeAtomicIn(dst, d, func(tmp *os.File) error {
+	var giveWay func() error
+	if thereErr == nil && there.IsDir() {
+		giveWay = func() error { return dst.Remove(d) } // an empty folder of the same name gives way
+	}
+	return writeAtomicIn(dst, d, giveWay, func(tmp *os.File) error {
 		// by parts, to see ctx between them; each part is still copied by the kernel
 		for {
 			if err := ctx.Err(); err != nil {
@@ -164,19 +182,13 @@ func copyRootFile(ctx context.Context, src *os.Root, s string, dst *os.Root, d s
 		// a new file, or one copied over: both are this new file, the owner set for Files' new
 		// files; before the mode, as a chown clears setuid and setgid
 		chownOf(ctx).ApplyFile(tmp)
-		if err := tmp.Chmod(perm); err != nil {
-			return err
-		}
-		if thereErr == nil && there.IsDir() {
-			dst.Remove(d) // an empty folder of the same name gives way
-		}
-		return nil
+		return tmp.Chmod(perm)
 	})
 }
 
 // writeAtomicIn writes name below root as WriteFileAtomic does: a new file beside it, prepared,
-// synced, then renamed over it; the folders on its way made.
-func writeAtomicIn(root *os.Root, name string, prepare func(*os.File) error) error {
+// synced, then renamed over it, giveWay (when not nil) run just before; the folders on its way made.
+func writeAtomicIn(root *os.Root, name string, giveWay func() error, prepare func(*os.File) error) error {
 	if err := root.MkdirAll(path.Dir(name), 0o755); err != nil {
 		return err
 	}
@@ -199,6 +211,11 @@ func writeAtomicIn(root *os.Root, name string, prepare func(*os.File) error) err
 	}
 	if err != nil {
 		return err
+	}
+	if giveWay != nil {
+		if err := giveWay(); err != nil {
+			return err
+		}
 	}
 	return root.Rename(tmpName, name)
 }
