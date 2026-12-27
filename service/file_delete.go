@@ -54,12 +54,6 @@ func deleteOne(ctx context.Context, access *fileaccess.Scope, from string) error
 		}
 		return removeTree(ctx, root, rel)
 	}
-	if IsMounted(from) {
-		return file.ErrHoldsMountPoint
-	}
-	if err := file.CheckNoMountPoint(from); err != nil {
-		return err
-	}
 	// the folder it is in, without following a link that is not declared; from itself may be
 	// a link, removed as one
 	root, err := fileroots.OpenWrite(filepath.Dir(from))
@@ -67,6 +61,12 @@ func deleteOne(ctx context.Context, access *fileaccess.Scope, from string) error
 		return err
 	}
 	defer root.Close()
+	if IsMounted(from) {
+		return file.ErrHoldsMountPoint
+	}
+	if err := file.CheckNoMountPoint(from); err != nil {
+		return err
+	}
 	return removeTree(ctx, root, filepath.Base(from))
 }
 

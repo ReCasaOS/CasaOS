@@ -146,7 +146,7 @@ func RootLinks(data string) []string {
 	var links []string
 	for _, e := range entries {
 		// a name the comma-separated setting cannot hold is left out
-		if info, err := e.Info(); err == nil && owned(info) && !strings.ContainsAny(e.Name(), ",;# \t") {
+		if info, err := e.Info(); err == nil && owned(info) && !strings.ContainsAny(e.Name(), ",;# \t\r\n") {
 			links = append(links, filepath.Join(data, e.Name()))
 		}
 	}

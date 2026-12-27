@@ -88,3 +88,39 @@ func TestFillTrustedLinksKeepsAndAdds(t *testing.T) {
 		t.Errorf("casaos.conf: %q", data)
 	}
 }
+
+// The marker's folder is made if missing, a conf that is a link stays one and its file is
+// written, with its mode kept whatever the umask.
+func TestFillTrustedLinksMarkerFolderAndLinkedConf(t *testing.T) {
+	dir := t.TempDir()
+	real, conf := filepath.Join(dir, "real.conf"), filepath.Join(dir, "casaos.conf")
+	if err := os.WriteFile(real, []byte("[file]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(real, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, conf); err != nil {
+		t.Skip("no symlinks here:", err)
+	}
+	marker := filepath.Join(dir, "db", "sub", "filled")
+	path, setting := ConfigFilePath, *FileSettingInfo
+	t.Cleanup(func() { ConfigFilePath, *FileSettingInfo = path, setting })
+	ConfigFilePath, FileSettingInfo.TrustedLinks = conf, ""
+
+	if err := FillTrustedLinks(marker, func() []string { return []string{"/DATA/AppData"} }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("no marker: %v", err)
+	}
+	if info, err := os.Lstat(conf); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("the conf is no longer a link: %v", err)
+	}
+	if data, _ := os.ReadFile(real); string(data) != "[file]\nTrustedLinks = /DATA/AppData\n" {
+		t.Errorf("the linked file: %q", data)
+	}
+	if info, _ := os.Stat(real); info.Mode().Perm() != 0o666 {
+		t.Errorf("mode %v, want 0666 kept", info.Mode().Perm())
+	}
+}

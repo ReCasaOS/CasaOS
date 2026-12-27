@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -12,6 +13,10 @@ import (
 // a list emptied by hand stays empty. Only that line of the file is written.
 func FillTrustedLinks(marker string, found func() []string) error {
 	if _, err := os.Stat(marker); err == nil || !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	// before the file is changed, so the marker can be written after it
+	if err := os.MkdirAll(filepath.Dir(marker), 0o755); err != nil {
 		return err
 	}
 	merged := FileSettingInfo.TrustedLinks
@@ -34,7 +39,12 @@ func FillTrustedLinks(marker string, found func() []string) error {
 
 // setFileKey sets key in the [file] section of the ini file at path, every other line kept
 // as it is: the key's line replaced, else one added under the section, else the section.
+// A path that is a link keeps it: the file it points to is the one replaced.
 func setFileKey(path, key, value string) error {
+	path, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
@@ -70,6 +80,10 @@ func setFileKey(path, key, value string) error {
 	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, []byte(strings.Join(lines, "\n")), info.Mode().Perm()); err != nil {
+		return err
+	}
+	// WriteFile's mode is cut by the umask and left as is on a file already there
+	if err := os.Chmod(tmp, info.Mode().Perm()); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)

@@ -189,6 +189,8 @@ func TestRootLinks(t *testing.T) {
 	link(t, other, data+"/AppData")
 	link(t, other, data+"/Media/Deep") // not directly in /DATA
 	link(t, other, data+"/a,b")        // a name the setting cannot hold
+	link(t, other, data+"/a\nb")
+	link(t, other, data+"/a\rb")
 	if got := RootLinks(data); len(got) != 1 || got[0] != data+"/AppData" {
 		t.Errorf("RootLinks = %v, want only %s", got, data+"/AppData")
 	}
