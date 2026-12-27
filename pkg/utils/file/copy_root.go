@@ -2,12 +2,15 @@ package file
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path"
+	"slices"
 	"syscall"
 )
 
@@ -16,68 +19,57 @@ import (
 // each root. Whatever is renamed while the copy runs (a folder swapped for a link to /etc),
 // nothing is read or written outside the two folders.
 
-// copyDepthMax stops a copy that would go on into what it makes (a destination moved
-// inside its source while it runs).
-const copyDepthMax = 64
-
 // CopyInRoots copies srcRel of src into the folder dstDir of dst, under its own name, as
-// CopyDirContext does. A link is copied as what it points to when that stays inside src,
-// skipped otherwise (ErrLinkOutside, said at the end, as a device or a pipe is,
-// ErrNotRegular). style "skip" leaves a file already there; anything else overwrites it.
+// CopyDirContext does. A link is copied as what it points to when that stays inside the
+// folder that holds srcRel and is not spelled from /; skipped otherwise (ErrLinkOutside), as
+// a link to nothing is (ErrLinkBroken) and a device or a pipe (ErrNotRegular), each said at
+// the end. style "skip" leaves what is already there; anything else copies over it.
 func CopyInRoots(ctx context.Context, src *os.Root, srcRel string, dst *os.Root, dstDir, style string) error {
 	return CopyInRootsAs(ctx, src, srcRel, dst, path.Join(dstDir, path.Base(srcRel)), style)
 }
 
 // CopyInRootsAs is CopyInRoots to the name dstRel itself.
 func CopyInRootsAs(ctx context.Context, src *os.Root, srcRel string, dst *os.Root, dstRel, style string) error {
-	return copyRootEntry(ctx, src, srcRel, dst, dstRel, style, 0)
+	if parent := path.Dir(srcRel); parent != "." { // links are followed inside the item's folder only
+		sub, err := src.OpenRoot(parent)
+		if err != nil {
+			return err
+		}
+		defer sub.Close()
+		src, srcRel = sub, path.Base(srcRel)
+	}
+	return copyRootEntry(ctx, src, srcRel, dst, dstRel, style, map[[2]uint64]bool{})
 }
 
-func copyRootEntry(ctx context.Context, src *os.Root, s string, dst *os.Root, d, style string, depth int) error {
+// copyRootEntry copies s to d; made holds the folders this copy made, which it never copies:
+// the destination may have been moved inside the source while it runs.
+func copyRootEntry(ctx context.Context, src *os.Root, s string, dst *os.Root, d, style string, made map[[2]uint64]bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	if depth > copyDepthMax {
-		return fmt.Errorf("%s: deeper than %d folders: it would copy into itself", s, copyDepthMax)
 	}
 	info, err := src.Lstat(s)
 	if err != nil {
 		return err
 	}
 	if info.Mode()&fs.ModeSymlink != 0 {
+		if target, err := src.Readlink(s); err != nil {
+			return err
+		} else if path.IsAbs(target) { // spelled from /: not followed, wherever it leads
+			return fmt.Errorf("%s: %w", s, ErrLinkOutside)
+		}
 		// os.Root follows a link only while it stays below the root
-		if info, err = src.Stat(s); err != nil {
+		if info, err = src.Stat(s); errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%s: %w", s, ErrLinkBroken)
+		} else if err != nil {
 			return fmt.Errorf("%s: %w", s, ErrLinkOutside)
 		}
 	}
 	switch {
 	case info.IsDir():
-		if err := dst.Mkdir(d, 0o755); err == nil {
-			defer chownOf(ctx).Apply(dst, d) // once what it holds is copied, as CopyDirContext does
-		} else if !errors.Is(err, fs.ErrExist) {
-			return err
+		if key, ok := fileKey(info); ok && made[key] {
+			return fmt.Errorf("%s is a folder this copy made: it would copy into itself", s)
 		}
-		dir, err := src.Open(s)
-		if err != nil {
-			return err
-		}
-		names, err := dir.Readdirnames(-1)
-		dir.Close()
-		if err != nil {
-			return err
-		}
-		var skipped error
-		for _, name := range names {
-			err := copyRootEntry(ctx, src, path.Join(s, name), dst, path.Join(d, name), style, depth+1)
-			if errors.Is(err, ErrLinkOutside) || errors.Is(err, ErrNotRegular) {
-				skipped = err
-				continue
-			}
-			if err != nil {
-				return err
-			}
-		}
-		return skipped
+		return copyRootDir(ctx, src, s, dst, d, style, info.Mode().Perm(), made)
 	case info.Mode().IsRegular():
 		if style == "skip" {
 			if _, err := dst.Lstat(d); err == nil {
@@ -90,48 +82,124 @@ func copyRootEntry(ctx context.Context, src *os.Root, s string, dst *os.Root, d,
 	}
 }
 
-func copyRootFile(ctx context.Context, src *os.Root, s string, dst *os.Root, d string, mode fs.FileMode) error {
+// copyRootDir copies the folder s to d, made with the permission bits of s; what is at d
+// (a file, a link, an empty folder) gives way, a folder that holds something is copied into.
+func copyRootDir(ctx context.Context, src *os.Root, s string, dst *os.Root, d, style string, perm fs.FileMode, made map[[2]uint64]bool) error {
+	newFrom := FirstMissing(dst.Lstat, d) // read before the Remove: a folder that was there is not made by this copy
+	if newFrom == "" {
+		if style == "skip" {
+			return nil
+		}
+		if dst.Remove(d) == nil {
+			newFrom = d // what gave way: the folder made in its place is new
+		}
+	}
+	if err := dst.MkdirAll(d, perm); err != nil {
+		return err
+	}
+	// once what it holds is copied: until then the folder is root's, and its new owner cannot
+	// swap a folder inside it for a link that the copy would follow
+	defer chownOf(ctx).ApplyDown(dst, newFrom, d)
+	if info, err := dst.Stat(d); err == nil {
+		if key, ok := fileKey(info); ok {
+			made[key] = true
+		}
+	}
+	dir, err := src.Open(s)
+	if err != nil {
+		return err
+	}
+	names, err := dir.Readdirnames(-1)
+	dir.Close()
+	if err != nil {
+		return err
+	}
+	slices.Sort(names) // in the order CopyDirContext reads them
+	var skipped error
+	for _, name := range names {
+		err := copyRootEntry(ctx, src, path.Join(s, name), dst, path.Join(d, name), style, made)
+		if errors.Is(err, ErrLinkOutside) || errors.Is(err, ErrLinkBroken) || errors.Is(err, ErrNotRegular) {
+			skipped = err // the copy goes on, and says so at its end
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return skipped
+}
+
+// copyRootFile copies the file s to d: into a file of its own beside d, renamed over d once
+// whole, so a cancel or an error leaves what d was; the permission bits of s only.
+func copyRootFile(ctx context.Context, src *os.Root, s string, dst *os.Root, d string, perm fs.FileMode) error {
 	// O_NONBLOCK: a pipe put in the file's place since it was looked at does not hold the copy
 	in, err := src.OpenFile(s, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	if info, err := in.Stat(); err != nil {
+	inInfo, err := in.Stat()
+	if err != nil {
 		return err
-	} else if !info.Mode().IsRegular() {
+	} else if !inInfo.Mode().IsRegular() {
 		return fmt.Errorf("%s: %w", s, ErrNotRegular)
 	}
-	out, err := dst.OpenFile(d, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NONBLOCK, mode)
+	there, thereErr := dst.Lstat(d)
+	if thereErr == nil && os.SameFile(inInfo, there) {
+		return fmt.Errorf("%s is %s itself", d, s)
+	}
+	return writeAtomicIn(dst, d, func(tmp *os.File) error {
+		// by parts, to see ctx between them; each part is still copied by the kernel
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if _, err := io.CopyN(tmp, in, 64<<20); err == io.EOF {
+				break
+			} else if err != nil {
+				return err
+			}
+		}
+		// a new file, or one copied over: both are this new file, the owner set for Files' new
+		// files; before the mode, as a chown clears setuid and setgid
+		chownOf(ctx).ApplyFile(tmp)
+		if err := tmp.Chmod(perm); err != nil {
+			return err
+		}
+		if thereErr == nil && there.IsDir() {
+			dst.Remove(d) // an empty folder of the same name gives way
+		}
+		return nil
+	})
+}
+
+// writeAtomicIn writes name below root as WriteFileAtomic does: a new file beside it, prepared,
+// synced, then renamed over it; the folders on its way made.
+func writeAtomicIn(root *os.Root, name string, prepare func(*os.File) error) error {
+	if err := root.MkdirAll(path.Dir(name), 0o755); err != nil {
+		return err
+	}
+	random := make([]byte, 6)
+	if _, err := rand.Read(random); err != nil {
+		return err
+	}
+	tmpName := path.Join(path.Dir(name), ".casaos-"+hex.EncodeToString(random))
+	tmp, err := root.OpenFile(tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	if info, err := out.Stat(); err != nil || !info.Mode().IsRegular() {
-		out.Close()
-		if err == nil {
-			err = fmt.Errorf("%s: %w", d, ErrNotRegular)
-		}
-		return err
+	defer root.Remove(tmpName) // nothing left to remove once renamed
+	err = prepare(tmp)
+	if err == nil {
+		err = tmp.Sync()
 	}
-	chownOf(ctx).ApplyFile(out) // new or copied over, by its descriptor: the owner set for Files' new files
-	_, err = io.Copy(out, ctxReader{ctx, in})
-	if closeErr := out.Close(); err == nil {
+	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}
-	return err
-}
-
-// ctxReader stops a copy once its context is done.
-type ctxReader struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-func (r ctxReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
+	if err != nil {
+		return err
 	}
-	return r.r.Read(p)
+	return root.Rename(tmpName, name)
 }
 
 // SizeIn is the size of rel below root, a folder counted with all it holds: entries are

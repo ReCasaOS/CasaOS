@@ -1,8 +1,6 @@
 package file
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"io"
 	"io/fs"
@@ -119,34 +117,6 @@ func WriteFileAtomicIn(root *os.Root, name string, r io.Reader, perm os.FileMode
 		_, err := io.Copy(tmp, r)
 		return err
 	})
-}
-
-// writeAtomicIn is writeFileAtomic below root: a new file beside name, synced, renamed over it.
-func writeAtomicIn(root *os.Root, name string, prepare func(*os.File) error) error {
-	if err := root.MkdirAll(path.Dir(name), 0o755); err != nil {
-		return err
-	}
-	random := make([]byte, 6)
-	if _, err := rand.Read(random); err != nil {
-		return err
-	}
-	tmpName := path.Join(path.Dir(name), ".casaos-"+hex.EncodeToString(random))
-	tmp, err := root.OpenFile(tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	defer root.Remove(tmpName) // nothing left to remove once renamed
-	err = prepare(tmp)
-	if err == nil {
-		err = tmp.Sync()
-	}
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return root.Rename(tmpName, name)
 }
 
 // ChunksReaderIn is ChunksReader for the chunks dir/1..dir/length below root.

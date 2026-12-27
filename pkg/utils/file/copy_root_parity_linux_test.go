@@ -1,0 +1,196 @@
+package file
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// writeIn writes the file at p, the folders on its way made.
+func writeIn(t *testing.T, p, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, p, content)
+}
+
+// openRoots opens base/src and base/dst for a copy between them.
+func openRoots(t *testing.T, base string) (src, dst *os.Root) {
+	t.Helper()
+	var err error
+	if src, err = os.OpenRoot(filepath.Join(base, "src")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { src.Close() })
+	if dst, err = os.OpenRoot(filepath.Join(base, "dst")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { dst.Close() })
+	return src, dst
+}
+
+func noTempLeft(t *testing.T, dir string) {
+	t.Helper()
+	filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err == nil && strings.HasPrefix(d.Name(), ".casaos-") {
+			t.Errorf("a temporary file is left: %s", p)
+		}
+		return nil
+	})
+}
+
+// A copy cancelled while a file is written leaves the file it was copying over as it was.
+func TestACancelledCopyInRootsKeepsTheOldFile(t *testing.T) {
+	base := t.TempDir()
+	writeIn(t, base+"/src/a.txt", "new content")
+	writeIn(t, base+"/dst/a.txt", "old")
+	src, dst := openRoots(t, base)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := copyRootFile(ctx, src, "a.txt", dst, "a.txt", 0o644); !errors.Is(err, context.Canceled) {
+		t.Errorf("copy = %v, want cancelled", err)
+	}
+	if b, _ := os.ReadFile(base + "/dst/a.txt"); string(b) != "old" {
+		t.Errorf("a.txt holds %q, want old", b)
+	}
+	noTempLeft(t, base+"/dst")
+	if err := CopyInRootsAs(context.Background(), src, "a.txt", dst, "a.txt", "overwrite"); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(base + "/dst/a.txt"); string(b) != "new content" {
+		t.Errorf("a.txt holds %q", b)
+	}
+	noTempLeft(t, base+"/dst")
+}
+
+// D6: the permission bits only, files and folders: no setuid, setgid or sticky bit.
+func TestACopyInRootsKeepsThePermissionBitsOnly(t *testing.T) {
+	base := t.TempDir()
+	writeIn(t, base+"/src/Album/run", "x")
+	if err := os.MkdirAll(base+"/dst", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(base+"/src/Album/run", 0o755|os.ModeSetuid|os.ModeSetgid); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(base+"/src/Album", 0o750|os.ModeSetgid|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	src, dst := openRoots(t, base)
+	if err := CopyInRoots(context.Background(), src, "Album", dst, ".", "overwrite"); err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]os.FileMode{base + "/dst/Album/run": 0o755, base + "/dst/Album": os.ModeDir | 0o750} {
+		if info, err := os.Lstat(p); err != nil || info.Mode() != want {
+			t.Errorf("%s: %v (%v), want %v", p, info.Mode(), err, want)
+		}
+	}
+}
+
+// What is at the destination gives way as CopyDirContext lets it: an empty folder to a file,
+// a file or a link to a folder; a folder that holds something is copied into; "skip" leaves
+// a folder already there whole.
+func TestACopyInRootsGivesWayAsCopyDirDoes(t *testing.T) {
+	base := t.TempDir()
+	writeIn(t, base+"/src/a.txt", "a")
+	writeIn(t, base+"/src/Album/b.txt", "b")
+	writeIn(t, base+"/src/Full/c.txt", "c")
+	writeIn(t, base+"/dst/Album", "a file named like the folder")
+	writeIn(t, base+"/dst/Full/kept.txt", "kept")
+	if err := os.MkdirAll(base+"/dst/a.txt", 0o755); err != nil { // an empty folder named like the file
+		t.Fatal(err)
+	}
+	src, dst := openRoots(t, base)
+	for _, name := range []string{"a.txt", "Album", "Full"} {
+		if err := CopyInRoots(context.Background(), src, name, dst, ".", "overwrite"); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	for p, want := range map[string]string{"a.txt": "a", "Album/b.txt": "b", "Full/c.txt": "c", "Full/kept.txt": "kept"} {
+		if b, err := os.ReadFile(base + "/dst/" + p); err != nil || string(b) != want {
+			t.Errorf("%s holds %q (%v), want %q", p, b, err, want)
+		}
+	}
+	writeIn(t, base+"/src/Full/d.txt", "d")
+	if err := CopyInRoots(context.Background(), src, "Full", dst, ".", "skip"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(base + "/dst/Full/d.txt"); err == nil {
+		t.Error("skip copied into a folder already there")
+	}
+}
+
+// D2: a link is followed inside the folder that holds the copied item only, never when it
+// is spelled from /; a link to nothing is ErrLinkBroken. The rest is copied.
+func TestACopyInRootsFollowsLinksInTheItemsFolderOnly(t *testing.T) {
+	base := t.TempDir()
+	writeIn(t, base+"/src/top.txt", "top")
+	writeIn(t, base+"/src/Folder/beside.txt", "beside")
+	writeIn(t, base+"/src/Folder/Album/a.txt", "a")
+	if err := os.MkdirAll(base+"/dst", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		"beside": "../beside.txt", "up": "../../top.txt", "abs": base + "/src/Folder/Album/a.txt", "none": "missing",
+	} {
+		if err := os.Symlink(target, base+"/src/Folder/Album/"+link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src, dst := openRoots(t, base)
+	err := CopyInRoots(context.Background(), src, "Folder/Album", dst, ".", "overwrite")
+	if !errors.Is(err, ErrLinkOutside) && !errors.Is(err, ErrLinkBroken) {
+		t.Errorf("copy = %v, want a skipped link said", err)
+	}
+	if b, err := os.ReadFile(base + "/dst/Album/beside"); err != nil || string(b) != "beside" {
+		t.Errorf("the link in the item's folder: %q %v", b, err)
+	}
+	for _, name := range []string{"up", "abs", "none"} {
+		if _, err := os.Lstat(base + "/dst/Album/" + name); err == nil {
+			t.Errorf("%s was copied", name)
+		}
+	}
+	if err := CopyInRootsAs(context.Background(), src, "Folder/Album/none", dst, "none", "overwrite"); !errors.Is(err, ErrLinkBroken) {
+		t.Errorf("a link to nothing: %v, want ErrLinkBroken", err)
+	}
+	if err := CopyInRootsAs(context.Background(), src, "Folder/Album/abs", dst, "abs", "overwrite"); !errors.Is(err, ErrLinkOutside) {
+		t.Errorf("a link from /: %v, want ErrLinkOutside", err)
+	}
+}
+
+// A copy never copies what it made: a file onto itself, a folder into itself. A tree deeper
+// than any fixed limit is copied whole.
+func TestACopyInRootsIntoItselfIsRefused(t *testing.T) {
+	base := t.TempDir()
+	writeIn(t, base+"/src/a.txt", "a")
+	writeIn(t, base+"/src/A/b.txt", "b")
+	deep := base + "/src/Deep"
+	for i := 0; i < 70; i++ {
+		deep += "/d"
+	}
+	writeIn(t, deep+"/leaf.txt", "leaf")
+	src, err := os.OpenRoot(base + "/src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if err := CopyInRootsAs(context.Background(), src, "a.txt", src, "a.txt", "overwrite"); err == nil || !strings.Contains(err.Error(), "itself") {
+		t.Errorf("a file onto itself: %v", err)
+	}
+	if b, _ := os.ReadFile(base + "/src/a.txt"); string(b) != "a" {
+		t.Errorf("a.txt holds %q", b)
+	}
+	if err := CopyInRootsAs(context.Background(), src, "A", src, "A/B", "overwrite"); err == nil || !strings.Contains(err.Error(), "itself") {
+		t.Errorf("a folder into itself: %v", err)
+	}
+	if err := CopyInRootsAs(context.Background(), src, "Deep", src, "Copy", "overwrite"); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(strings.Replace(deep, "/Deep/", "/Copy/", 1) + "/leaf.txt"); err != nil || string(b) != "leaf" {
+		t.Errorf("the deep leaf: %q %v", b, err)
+	}
+}
