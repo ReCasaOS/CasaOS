@@ -345,3 +345,44 @@ func TestACopyInRootsIntoItselfIsRefused(t *testing.T) {
 		t.Errorf("the deep leaf: %q %v", b, err)
 	}
 }
+
+// The filesystem of the destination is synced once per copied item, once it is copied
+// (skipped entries aside); not after a copy that failed.
+func TestACopyInRootsSyncsOncePerItem(t *testing.T) {
+	base := t.TempDir()
+	writeIn(t, base+"/src/Album/a.txt", "a")
+	writeIn(t, base+"/src/Album/sub/b.txt", "b")
+	writeIn(t, base+"/src/c.txt", "c")
+	if err := os.Symlink("missing", base+"/src/Album/none"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(base+"/dst", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	syncs := 0
+	previous := SyncFolder
+	SyncFolder = func(*os.Root) error { syncs++; return nil }
+	t.Cleanup(func() { SyncFolder = previous })
+	src, dst := openRoots(t, base)
+	if err := CopyInRoots(context.Background(), src, "Album", dst, ".", "overwrite"); !errors.Is(err, ErrLinkBroken) {
+		t.Fatalf("copy: %v", err)
+	}
+	if err := CopyInRoots(context.Background(), src, "c.txt", dst, ".", "overwrite"); err != nil {
+		t.Fatal(err)
+	}
+	if syncs != 2 {
+		t.Errorf("%d syncs for two items, want 2", syncs)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := CopyInRoots(ctx, src, "Album", dst, ".", "overwrite"); err == nil {
+		t.Fatal("a cancelled copy went through")
+	}
+	if syncs != 2 {
+		t.Errorf("a failed copy synced (%d)", syncs)
+	}
+	SyncFolder = func(*os.Root) error { return errors.New("the disk failed") }
+	if err := CopyInRoots(context.Background(), src, "c.txt", dst, ".", "overwrite"); err == nil {
+		t.Error("the sync's error was not the copy's")
+	}
+}

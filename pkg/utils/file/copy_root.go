@@ -38,7 +38,13 @@ func CopyInRootsAs(ctx context.Context, src *os.Root, srcRel string, dst *os.Roo
 		defer sub.Close()
 		src, srcRel = sub, path.Base(srcRel)
 	}
-	return copyRootEntry(ctx, src, srcRel, dst, dstRel, style, map[[2]uint64]bool{}, false)
+	err := copyRootEntry(ctx, src, srcRel, dst, dstRel, style, map[[2]uint64]bool{}, false)
+	if err == nil || isSkipped(err) { // what is copied is on the disk before the copy is done
+		if syncErr := SyncFolder(dst); syncErr != nil {
+			return syncErr
+		}
+	}
+	return err
 }
 
 // copyRootEntry copies s to d; made holds the folders this copy made, which it never copies:
@@ -162,6 +168,14 @@ func copyRootFile(ctx context.Context, src *os.Root, s string, dst *os.Root, d s
 	if thereErr == nil && os.SameFile(inInfo, there) {
 		return fmt.Errorf("%s is %s itself", d, s)
 	}
+	if dir := path.Dir(d); dir != "." { // folders made on the way get the owner too, deepest first
+		if newFrom := FirstMissing(dst.Lstat, dir); newFrom != "" {
+			if err := dst.MkdirAll(dir, 0o755); err != nil {
+				return err
+			}
+			defer chownOf(ctx).ApplyDown(dst, newFrom, dir)
+		}
+	}
 	var giveWay func() error
 	if thereErr == nil && there.IsDir() {
 		giveWay = func() error { return dst.Remove(d) } // an empty folder of the same name gives way
@@ -185,8 +199,8 @@ func copyRootFile(ctx context.Context, src *os.Root, s string, dst *os.Root, d s
 	})
 }
 
-// writeAtomicIn writes name below root as WriteFileAtomic does: a new file beside it, prepared,
-// synced, then renamed over it, giveWay (when not nil) run just before; the folders on its way made.
+// writeAtomicIn writes name below root: a new file beside it, prepared (synced there when it
+// is to be on the disk at once), then renamed over it, giveWay (when not nil) run just before; the folders on its way made.
 func writeAtomicIn(root *os.Root, name string, giveWay func() error, prepare func(*os.File) error) error {
 	if err := root.MkdirAll(path.Dir(name), 0o755); err != nil {
 		return err
@@ -202,9 +216,6 @@ func writeAtomicIn(root *os.Root, name string, giveWay func() error, prepare fun
 	}
 	defer root.Remove(tmpName) // nothing left to remove once renamed
 	err = prepare(tmp)
-	if err == nil {
-		err = tmp.Sync()
-	}
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}

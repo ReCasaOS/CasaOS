@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -179,5 +180,51 @@ func TestTheOwnersCopyKeepsLinksInsideTheRoots(t *testing.T) {
 	}
 	if got := readOr(base + "/whole/data/Photos/a.jpg"); got != "a" {
 		t.Errorf("the root's copy: %q", got)
+	}
+}
+
+// A move to another disk removes its source only once the copy is synced.
+func TestAMoveAcrossDisksRemovesItsSourceAfterTheSync(t *testing.T) {
+	acrossDisks(t)
+	dir := t.TempDir()
+	writeFiles(t, map[string]string{dir + "/Photos/a.jpg": "a", dir + "/to/.keep": ""})
+	var sourceAtSync []bool
+	previous := file.SyncFolder
+	file.SyncFolder = func(*os.Root) error {
+		_, err := os.Stat(dir + "/Photos/a.jpg")
+		sourceAtSync = append(sourceAtSync, err == nil)
+		return nil
+	}
+	t.Cleanup(func() { file.SyncFolder = previous })
+
+	if code := operated(t, "move", "overwrite", dir+"/Photos", dir+"/to"); code != "" {
+		t.Fatalf("move: %q", code)
+	}
+	if len(sourceAtSync) != 1 || !sourceAtSync[0] {
+		t.Errorf("syncs %v, want one, the source still there", sourceAtSync)
+	}
+	if _, err := os.Stat(dir + "/Photos"); err == nil {
+		t.Error("the source is still there")
+	}
+}
+
+// A move with "skip" to another disk: what appears at the destination once it was looked at
+// is copied over, and the source goes only once copied.
+func TestAMoveAcrossDisksNeverSkipsWhatAppearsMeanwhile(t *testing.T) {
+	acrossDisks(t)
+	dir := t.TempDir()
+	writeFiles(t, map[string]string{dir + "/Photos/a.jpg": "a", dir + "/to/.keep": ""})
+	was := fileCopyIn
+	fileCopyIn = func(ctx context.Context, from *os.Root, fromRel string, to *os.Root, toRel, style string) error {
+		writeFiles(t, map[string]string{dir + "/to/Photos/a.jpg": "meanwhile"})
+		return was(ctx, from, fromRel, to, toRel, style)
+	}
+	t.Cleanup(func() { fileCopyIn = was })
+
+	if code := operated(t, "move", "skip", dir+"/Photos", dir+"/to"); code != "" {
+		t.Fatalf("move: %q", code)
+	}
+	if got := readOr(dir + "/to/Photos/a.jpg"); got != "a" {
+		t.Errorf("the destination holds %q, want the moved file", got)
 	}
 }

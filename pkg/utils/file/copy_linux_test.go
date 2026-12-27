@@ -215,8 +215,11 @@ func TestACopyNeverCopiesIntoItself(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := copyPath(context.Background(), src, filepath.Join(root, "link", "new"), "overwrite"); err == nil {
-		t.Error("copy = nil, want an error: the copy goes into itself")
+	if err := os.Mkdir(filepath.Join(src, "sub", "new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyPath(context.Background(), src, filepath.Join(root, "link", "new"), "overwrite"); err == nil || !strings.Contains(err.Error(), "itself") {
+		t.Errorf("copy = %v, want the copy into itself refused", err)
 	}
 	if Exists(filepath.Join(src, "sub", "new", "Photos", "sub", "new", "Photos")) {
 		t.Error("the copy went on into what it had copied")

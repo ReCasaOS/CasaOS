@@ -340,3 +340,33 @@ func TestARefusedChownLeavesAnInPlaceReplaceDone(t *testing.T) {
 		t.Errorf("the other name holds %q", b)
 	}
 }
+
+// A file copied to a folder that is not there yet: the folders made on the way get the owner,
+// the folder already there keeps its own.
+func TestACopiedFileGivesTheOwnerToTheFoldersItMakes(t *testing.T) {
+	needRoot(t)
+	useOwner(t, &Owner{UID: testUID, GID: testGID})
+	base := t.TempDir()
+	writeTestFile(t, filepath.Join(base, "a.txt"), "a")
+	if err := os.Mkdir(filepath.Join(base, "dst"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.OpenRoot(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	dst, err := os.OpenRoot(filepath.Join(base, "dst"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	ctx := WithChown(context.Background(), NewChown())
+	if err := CopyInRootsAs(ctx, src, "a.txt", dst, "new/deeper/a.txt", "overwrite"); err != nil {
+		t.Fatal(err)
+	}
+	wantOwner(t, filepath.Join(base, "dst"), 0, 0)
+	for _, p := range []string{"new", "new/deeper", "new/deeper/a.txt"} {
+		wantOwner(t, filepath.Join(base, "dst", p), testUID, testGID)
+	}
+}

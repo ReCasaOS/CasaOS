@@ -314,7 +314,8 @@ func ownerOperate(ctx context.Context, kind, style, from, to string) error {
 		if err := checkHeld(src, name); err != nil {
 			return err
 		}
-		if err := copyFrom(ctx, src, filepath.Dir(from), name, dst, name, style); err != nil {
+		// nothing was there: whatever appears meanwhile is copied over, never skipped while the source goes
+		if err := copyFrom(ctx, src, filepath.Dir(from), name, dst, name, "overwrite"); err != nil {
 			if !coreStopping.Load() {
 				removeTree(whole, dst, name)
 			}
@@ -407,7 +408,8 @@ func accountOperate(ctx context.Context, access *fileaccess.Scope, kind, style, 
 		if err := file.CheckNoMountPoint(path.Join(srcFolder, srcRel)); err != nil {
 			return err
 		}
-		if err := file.CopyInRootsAs(ctx, src, srcRel, dst, target, style); err != nil {
+		// nothing was there: whatever appears meanwhile is copied over, never skipped while the source goes
+		if err := file.CopyInRootsAs(ctx, src, srcRel, dst, target, "overwrite"); err != nil {
 			return err
 		}
 		return src.RemoveAll(srcRel)

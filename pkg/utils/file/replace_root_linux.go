@@ -69,8 +69,10 @@ func ReplaceFileIn(root *os.Root, name string, r io.Reader, c *Chown) error {
 		if err := tmp.Chmod(info.Mode()); err != nil { // after Chown, which clears setuid and setgid
 			return err
 		}
-		_, err := io.Copy(tmp, r)
-		return err
+		if _, err := io.Copy(tmp, r); err != nil {
+			return err
+		}
+		return tmp.Sync()
 	})
 }
 
@@ -114,8 +116,10 @@ func WriteFileAtomicIn(root *os.Root, name string, r io.Reader, perm os.FileMode
 		if err := tmp.Chmod(perm); err != nil {
 			return err
 		}
-		_, err := io.Copy(tmp, r)
-		return err
+		if _, err := io.Copy(tmp, r); err != nil {
+			return err
+		}
+		return tmp.Sync()
 	})
 }
 
