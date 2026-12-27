@@ -11,6 +11,7 @@ import (
 
 	"github.com/ReCasaOS/CasaOS/model"
 	"github.com/ReCasaOS/CasaOS/pkg/fileaccess"
+	"github.com/ReCasaOS/CasaOS/pkg/fileroots"
 	"github.com/ReCasaOS/CasaOS/pkg/utils/file"
 )
 
@@ -53,17 +54,19 @@ func deleteOne(ctx context.Context, access *fileaccess.Scope, from string) error
 		}
 		return removeTree(ctx, root, rel)
 	}
+	// the folder it is in, without following a link that is not declared; from itself may be
+	// a link, removed as one
+	root, err := fileroots.OpenWrite(filepath.Dir(from))
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	if IsMounted(from) {
 		return file.ErrHoldsMountPoint
 	}
 	if err := file.CheckNoMountPoint(from); err != nil {
 		return err
 	}
-	root, err := os.OpenRoot(filepath.Dir(from))
-	if err != nil {
-		return err
-	}
-	defer root.Close()
 	return removeTree(ctx, root, filepath.Base(from))
 }
 

@@ -39,3 +39,9 @@ func (r *Roots) Check(path string) (string, error) {
 
 // OpenFolder: confinement needs openat2.
 func OpenFolder(string) (*os.Root, error) { return nil, ErrUnsupported }
+
+// OpenWrite: os.OpenRoot, links followed (development only).
+func OpenWrite(dir string) (*os.Root, error) { return os.OpenRoot(dir) }
+
+// RootLinks: none here.
+func RootLinks(string) []string { return nil }

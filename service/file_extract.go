@@ -22,6 +22,7 @@ import (
 	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
 	"github.com/ReCasaOS/CasaOS/model"
 	"github.com/ReCasaOS/CasaOS/pkg/fileaccess"
+	"github.com/ReCasaOS/CasaOS/pkg/fileroots"
 	"github.com/ReCasaOS/CasaOS/pkg/utils/file"
 	"github.com/bodgit/sevenzip"
 	"github.com/klauspost/compress/zip"
@@ -242,10 +243,11 @@ func openArchive(access *fileaccess.Scope, from string) (f *os.File, err error) 
 }
 
 // openTarget is the root the new folder is made in, and to relative to it: for an account
-// the root of its writable folder, checked as it is now.
+// the root of its writable folder, checked as it is now; for the owner to itself, opened
+// without following a link that is not declared (fileroots.OpenWrite).
 func openTarget(access *fileaccess.Scope, to string) (*os.Root, string, error) {
 	if access == nil {
-		root, err := os.OpenRoot(to)
+		root, err := fileroots.OpenWrite(to)
 		return root, ".", err
 	}
 	root, _, rel, err := access.Root(fileaccess.Write, to, false)

@@ -126,6 +126,16 @@ func init() {
 		}
 	}
 
+	// [file] TrustedLinks: filled once with the links root owns at /DATA, then read
+	if err := config.FillTrustedLinks(filepath.Join(config.AppInfo.DBPath, "file-trusted-links.filled"), func() []string { return fileroots.RootLinks("/DATA") }); err != nil {
+		logger.Error("[file] TrustedLinks could not be filled", zap.Error(err))
+	}
+	if links, err := fileroots.Parse(config.FileSettingInfo.TrustedLinks); err != nil {
+		logger.Error("[file] TrustedLinks is not usable: the owner's file writes follow no link", zap.Error(err))
+	} else {
+		fileroots.TrustedLinks = links
+	}
+
 	sqliteDB = sqlite.GetDb(*dbFlag)
 
 	service.MyService = service.NewService(sqliteDB, config.CommonInfo.RuntimePath)

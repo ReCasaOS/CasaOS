@@ -64,6 +64,9 @@ type FileSetting struct {
 	// ManagementRoots: comma-separated directories the file API may touch
 	// (pkg/fileroots); empty: anywhere (unchanged)
 	ManagementRoots string
+	// TrustedLinks: comma-separated symlinks the owner's file writes follow
+	// (fileroots.OpenWrite), each directly in / or /DATA and owned by root
+	TrustedLinks string
 }
 
 // ModulesSetting is the [modules] section. OnlineCatalogue false: the box neither fetches the
