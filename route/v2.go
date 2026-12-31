@@ -29,6 +29,8 @@ var (
 	V2APIPath  string
 	V2DocPath  string
 	V3FilePath string
+	// V3PlaybackPath is below V3FilePath, whose gateway route it takes
+	V3PlaybackPath string
 )
 
 func init() {
@@ -47,6 +49,7 @@ func init() {
 	V2APIPath = strings.TrimRight(u.Path, "/")
 	V2DocPath = "/doc" + V2APIPath
 	V3FilePath = "/v3/file"
+	V3PlaybackPath = V3FilePath + "/playback"
 }
 
 func InitV2Router() http.Handler {
@@ -168,6 +171,10 @@ func InitFile() http.Handler {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(status)
 			_ = json.NewEncoder(w).Encode(map[string]string{"message": err.Error(), "data": err.Error()})
+			return
+		}
+		if r.URL.Path == V3PlaybackPath {
+			servePlayback(w, r, access, filePath)
 			return
 		}
 		fileName := path.Base(filePath)

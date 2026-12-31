@@ -1,0 +1,116 @@
+package playback
+
+import (
+	"context"
+	"errors"
+	"math"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestTheSegmentsCoverTheVideo(t *testing.T) {
+	for duration, want := range map[float64]int{0.4: 1, 6: 1, 6.5: 1, 7: 2, 9.2: 2, 12: 2, 12.262: 2, 13.5: 3, 3600: 600} {
+		if got := segments(duration); got != want {
+			t.Errorf("%v s: %d segments, want %d", duration, got, want)
+		}
+		total := 0.0
+		for n := range segments(duration) {
+			start, length, err := span(duration, n)
+			if err != nil || math.Abs(start-total) > 1e-6 || length <= 0 || length > segmentSeconds+minimumSeconds {
+				t.Errorf("%v s, segment %d: %v + %v, %v", duration, n, start, length, err)
+			}
+			total += length
+		}
+		if math.Abs(total-duration) > 1e-6 {
+			t.Errorf("%v s: the segments last %v", duration, total)
+		}
+		for _, n := range []int{-1, segments(duration)} {
+			if _, _, err := span(duration, n); !errors.Is(err, ErrNoSegment) {
+				t.Errorf("%v s, segment %d: %v", duration, n, err)
+			}
+		}
+	}
+}
+
+func TestThePlaylistKeepsTheQuery(t *testing.T) {
+	query := url.Values{"path": {"/DATA/a b&c\n#.mp4"}, "token": {"t"}}
+	got := Playlist(9.2, query)
+	if strings.Count(got, "#EXTINF:") != 2 || !strings.HasSuffix(got, "#EXT-X-ENDLIST\n") {
+		t.Fatal(got)
+	}
+	for _, line := range strings.Split(got, "\n") {
+		if !strings.HasPrefix(line, "?") {
+			continue
+		}
+		values, err := url.ParseQuery(line[1:])
+		if err != nil || values.Get("path") != query.Get("path") || values.Get("token") != "t" || values.Get("segment") == "" {
+			t.Errorf("%q: %v, %v", line, values, err)
+		}
+	}
+	if query.Has("segment") {
+		t.Error("the caller's query was changed")
+	}
+}
+
+func TestAFileWithoutAVideoHasNoDuration(t *testing.T) {
+	for _, out := range []string{``, `{}`, `{"streams":[],"format":{"duration":"3"}}`, `{"streams":[{}],"format":{}}`, `{"streams":[{}],"format":{"duration":"N/A"}}`, `{"streams":[{}],"format":{"duration":"NaN"}}`} {
+		if _, err := parseDuration([]byte(out)); !errors.Is(err, ErrNotVideo) {
+			t.Errorf("%s: %v", out, err)
+		}
+	}
+}
+
+// With the real ffmpeg, where there is one.
+func TestAVideoIsConverted(t *testing.T) {
+	if !Available() || runtime.GOOS != "linux" {
+		t.Skip("no ffmpeg here")
+	}
+	dir := t.TempDir()
+	video := filepath.Join(dir, "v.mp4")
+	if out, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=321x241:rate=15:duration=8",
+		"-f", "lavfi", "-i", "sine=duration=8", "-pix_fmt", "yuv420p", "-c:v", "mpeg4", "-c:a", "aac", video).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	f, err := os.Open(video)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	for n := range 2 {
+		segment, err := Segment(context.Background(), f, n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		made := filepath.Join(dir, "s.ts")
+		if err := os.WriteFile(made, segment, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command("ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", made).Output()
+		if err != nil || !strings.Contains(string(out), "h264") || !strings.Contains(string(out), "aac") {
+			t.Errorf("segment %d: %s, %v", n, out, err)
+		}
+	}
+	if _, err := Segment(context.Background(), f, 2); !errors.Is(err, ErrNoSegment) {
+		t.Errorf("past the end: %v", err)
+	}
+
+	// a playlist that names another file is not followed
+	list := filepath.Join(dir, "list.mp4")
+	if err := os.WriteFile(list, []byte("ffconcat version 1.0\nfile v.mp4\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := os.Open(list)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if _, err := Duration(context.Background(), l); !errors.Is(err, ErrNotVideo) {
+		t.Errorf("a playlist: %v", err)
+	}
+}
