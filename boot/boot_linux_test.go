@@ -127,6 +127,9 @@ func TestTheAssistantRunsBeforeTheCoreIsInitialised(t *testing.T) {
 			"github.com/ReCasaOS/CasaOS/pkg/powertune",
 			// pkg/netcheck imports only the standard library and only compiles its pattern.
 			"github.com/ReCasaOS/CasaOS/pkg/netcheck",
+			// pkg/playback imports only the standard library and only makes its error values, a channel and a function
+			// that waits for its first call.
+			"github.com/ReCasaOS/CasaOS/pkg/playback",
 			// pkg/ipv4conf imports only the standard library and yaml, compiles its patterns and sets up its Manager
 			// without touching the machine.
 			"github.com/ReCasaOS/CasaOS/pkg/ipv4conf":
