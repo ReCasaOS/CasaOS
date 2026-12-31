@@ -137,6 +137,19 @@ func TestAProbeWaitsForItsTurn(t *testing.T) {
 	if _, err := Duration(ctx, nil); !errors.Is(err, context.Canceled) {
 		t.Errorf("%v, want the request's own end", err)
 	}
+
+	dir := t.TempDir()
+	for _, name := range []string{"ffmpeg", "ffprobe"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho fd\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	was := readsDescriptors.Swap(false)
+	defer readsDescriptors.Store(was)
+	if err := Ready(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("the look at ffmpeg: %v, want the request's own end", err)
+	}
 }
 
 // With the real ffmpeg, where there is one.

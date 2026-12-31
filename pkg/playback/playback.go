@@ -31,6 +31,8 @@ const (
 	maximumSeconds = 24 * 60 * 60.0
 	probeTimeout   = 20 * time.Second
 	segmentTimeout = 2 * time.Minute
+	// what is left of a segment's time is for the processor
+	gpuTimeout = 40 * time.Second
 	renderNode     = "/dev/dri/renderD128"
 	// Containers that hold their own media. Playlists (hls, concat, dash) are left out: one
 	// named .mp4 would have ffmpeg look for files the caller did not ask for.
@@ -51,7 +53,7 @@ var (
 
 	// conversions at the same time, for the whole box; the others wait
 	slots = make(chan struct{}, 2)
-	// files read at the same time for their length: apart, so that one does not wait for a conversion
+	// looks at ffmpeg or at the length of a file at the same time: apart, so that one does not wait for a conversion
 	probes = make(chan struct{}, 4)
 )
 
@@ -68,6 +70,15 @@ func Ready(ctx context.Context) error {
 	}
 	if readsDescriptors.Load() {
 		return nil
+	}
+	select {
+	case probes <- struct{}{}:
+		defer func() { <-probes }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if readsDescriptors.Load() {
+		return nil // found while this one waited
 	}
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
@@ -185,7 +196,10 @@ func Segment(ctx context.Context, f *os.File, n int) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, segmentTimeout)
 	defer cancel()
 	if gpuEncodes() {
-		if out, err := run(ctx, f, true, "ffmpeg", arguments(start, length, true)...); err == nil && len(out) > 0 {
+		gpu, done := context.WithTimeout(ctx, gpuTimeout)
+		out, err := run(gpu, f, true, "ffmpeg", arguments(start, length, true)...)
+		done()
+		if err == nil && len(out) > 0 {
 			return out, nil
 		}
 		if ctx.Err() != nil {

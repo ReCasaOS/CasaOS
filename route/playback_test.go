@@ -15,6 +15,9 @@ import (
 
 // The converted video is behind the same checks as the file itself.
 func TestThePlaybackOfV3StaysInTheFoldersOfAnAccount(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("nobody cannot run the programs of a test's folder")
+	}
 	access, _, _ := theTokensOfTheTests(t, &fakeUpdateSystem{})
 	base, _ := filepath.EvalSymlinks(t.TempDir())
 	kids, other, bin := filepath.Join(base, "Kids"), filepath.Join(base, "Other"), filepath.Join(base, "bin")
@@ -73,6 +76,9 @@ func TestThePlaybackOfV3StaysInTheFoldersOfAnAccount(t *testing.T) {
 
 // The owner of the box has no folders of its own: its files are opened by their path.
 func TestThePlaybackOfV3IsOpenToTheOwner(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("nobody cannot run the programs of a test's folder")
+	}
 	access, _, _ := theTokensOfTheTests(t, &fakeUpdateSystem{})
 	asAccount(t, "admin")
 	dir := t.TempDir()

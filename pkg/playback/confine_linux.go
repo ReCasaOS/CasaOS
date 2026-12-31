@@ -19,10 +19,11 @@ const (
 	niceness = 10
 )
 
-// confine has cmd run as nobody, without a group, a network, or a sight of the other
-// processes: ffmpeg parses files anybody may have made, and all it needs is the descriptor it
-// is given. With gpu it also has the group of the render node. A core that is not root (a
-// developer's) has nothing to give up, and may not make the namespaces.
+// confine has cmd run as nobody, without another group, a network, or a way to signal the
+// other processes: ffmpeg parses files anybody may have made, and all it needs is the
+// descriptor it is given. /proc stays the box's: what any account reads there, it can too.
+// With gpu it also has the group of the render node. A core that is not root (a developer's)
+// has nothing to give up, and may not make the namespaces.
 func confine(cmd *exec.Cmd, gpu bool) error {
 	// a group of its own, for the priority of all its threads
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
