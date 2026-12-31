@@ -114,3 +114,48 @@ func TestAVideoIsConverted(t *testing.T) {
 		t.Errorf("a playlist: %v", err)
 	}
 }
+
+func TestALengthNoVideoHasIsRefused(t *testing.T) {
+	for duration, want := range map[string]error{"86400": nil, "86401": ErrTooLong, "1000000000": ErrTooLong} {
+		if _, err := parseDuration([]byte(`{"streams":[{}],"format":{"duration":"` + duration + `"}}`)); !errors.Is(err, want) {
+			t.Errorf("%s s: %v, want %v", duration, err, want)
+		}
+	}
+}
+
+func TestAProbeWaitsForItsTurn(t *testing.T) {
+	for range cap(probes) {
+		probes <- struct{}{}
+	}
+	defer func() {
+		for range cap(probes) {
+			<-probes
+		}
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Duration(ctx, nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("%v, want the request's own end", err)
+	}
+}
+
+// With the real ffmpeg, where there is one.
+func TestTheVideoFitsIn1080p(t *testing.T) {
+	if !Available() {
+		t.Skip("no ffmpeg here")
+	}
+	for from, want := range map[string]string{
+		"1920x1080": "1920,1080", "3840x2160": "1920,1080", "2560x1440": "1920,1080", "3840x2880": "1440,1080",
+		"2000x2000": "1080,1080", "2160x3840": "1080,1920", "4096x1716": "1920,804", "321x241": "320,240", "640x480": "640,480",
+	} {
+		made := filepath.Join(t.TempDir(), "v.mp4")
+		if out, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size="+from, "-frames:v", "1",
+			"-vf", size+",format=yuv420p", "-c:v", "libx264", "-preset", "ultrafast", made).CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v: %s", from, err, out)
+		}
+		out, err := exec.Command("ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", made).Output()
+		if err != nil || strings.TrimSpace(string(out)) != want {
+			t.Errorf("%s: %s, want %s, %v", from, out, want, err)
+		}
+	}
+}

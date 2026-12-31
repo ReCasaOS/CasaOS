@@ -24,6 +24,8 @@ const (
 	segmentSeconds = 6.0
 	// a last segment shorter than this may hold no frame at all: the one before it takes it
 	minimumSeconds = 1.0
+	// the length is what the file says of itself, and the playlist has a line for each segment
+	maximumSeconds = 24 * 60 * 60.0
 	probeTimeout   = 20 * time.Second
 	segmentTimeout = 2 * time.Minute
 	renderNode     = "/dev/dri/renderD128"
@@ -38,10 +40,13 @@ const (
 var (
 	ErrNoFFmpeg  = errors.New("ffmpeg is not installed on this box")
 	ErrNotVideo  = errors.New("not a video ffmpeg can read")
+	ErrTooLong   = errors.New("the video is longer than a day")
 	ErrNoSegment = errors.New("no such segment")
 
 	// conversions at the same time, for the whole box; the others wait
 	slots = make(chan struct{}, 2)
+	// files read at the same time for their length: apart, so that one does not wait for a conversion
+	probes = make(chan struct{}, 4)
 )
 
 // Available says whether the box has what a conversion needs.
@@ -56,6 +61,12 @@ func Available() bool {
 
 // Duration is the length of the video in seconds.
 func Duration(ctx context.Context, f *os.File) (float64, error) {
+	select {
+	case probes <- struct{}{}:
+		defer func() { <-probes }()
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	out, err := run(ctx, f, "ffprobe", "-v", "error", "-format_whitelist", formats, "-protocol_whitelist", "file",
@@ -82,6 +93,9 @@ func parseDuration(out []byte) (float64, error) {
 	seconds, err := strconv.ParseFloat(probe.Format.Duration, 64)
 	if len(probe.Streams) == 0 || err != nil || !(seconds > 0) || math.IsInf(seconds, 0) {
 		return 0, ErrNotVideo
+	}
+	if seconds > maximumSeconds {
+		return 0, ErrTooLong
 	}
 	return seconds, nil
 }
@@ -165,11 +179,13 @@ func Segment(ctx context.Context, f *os.File, n int) ([]byte, error) {
 	return out, err
 }
 
+// size fits the video in 1920x1080, or 1080x1920 when it is upright, never larger than it
+// is; H.264 wants even sides (the thousandth is for a side that falls just short of one).
+const size = `scale=w='max(2,trunc(iw*min(1,min(1920/max(iw,ih),1080/min(iw,ih)))/2+0.001)*2)'` +
+	`:h='max(2,trunc(ih*min(1,min(1920/max(iw,ih),1080/min(iw,ih)))/2+0.001)*2)'`
+
 func arguments(start, length float64, gpu bool) []string {
 	seconds := func(v float64) string { return strconv.FormatFloat(v, 'f', 6, 64) }
-	// at most 1080p, whichever way the video is turned; H.264 wants even sides
-	filter := `scale=w='if(gt(iw,ih),trunc(min(1920,iw)/2)*2,-2)':h='if(gt(iw,ih),-2,trunc(min(1920,ih)/2)*2)'`
-
 	args := []string{"-v", "error", "-nostdin"}
 	if gpu {
 		// frames come back to memory, so a codec the GPU cannot decode falls back by itself
@@ -179,9 +195,9 @@ func arguments(start, length float64, gpu bool) []string {
 		"-ss", seconds(start), "-i", input, "-t", seconds(length),
 		"-map", "0:V:0", "-map", "0:a:0?", "-sn", "-dn")
 	if gpu {
-		args = append(args, "-vf", filter+",format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "23")
+		args = append(args, "-vf", size+",format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "23")
 	} else {
-		args = append(args, "-vf", filter+",format=yuv420p", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+		args = append(args, "-vf", size+",format=yuv420p", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
 			"-maxrate", "8M", "-bufsize", "16M")
 	}
 	// no B-frames: a segment starts at its own time, not a few frames before

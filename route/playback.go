@@ -63,6 +63,8 @@ func servePlayback(w http.ResponseWriter, r *http.Request, access *fileaccess.Sc
 			refuse(http.StatusNotFound, playback.ErrNoSegment)
 		case errors.Is(err, playback.ErrNotVideo):
 			refuse(http.StatusUnprocessableEntity, playback.ErrNotVideo)
+		case errors.Is(err, playback.ErrTooLong):
+			refuse(http.StatusUnprocessableEntity, playback.ErrTooLong)
 		case errors.Is(err, context.DeadlineExceeded):
 			refuse(http.StatusGatewayTimeout, errors.New("the conversion took too long"))
 		default:
