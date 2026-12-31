@@ -33,7 +33,7 @@ const (
 	segmentTimeout = 2 * time.Minute
 	// what is left of a segment's time is for the processor
 	gpuTimeout = 40 * time.Second
-	renderNode     = "/dev/dri/renderD128"
+	renderNode = "/dev/dri/renderD128"
 	// Containers that hold their own media. Playlists (hls, concat, dash) are left out: one
 	// named .mp4 would have ffmpeg look for files the caller did not ask for.
 	formats = "mov,matroska,avi,mpegts,mpeg,flv,asf,ogg,rm,h264,hevc,mpegvideo,m4v"
