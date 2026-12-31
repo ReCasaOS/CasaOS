@@ -10,13 +10,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -29,15 +32,18 @@ const (
 	probeTimeout   = 20 * time.Second
 	segmentTimeout = 2 * time.Minute
 	renderNode     = "/dev/dri/renderD128"
-	// The descriptor the file is given to ffmpeg as: no name to read an option or a protocol
-	// in, and no second lookup of a path that was checked.
-	input = "/dev/fd/3"
 	// Containers that hold their own media. Playlists (hls, concat, dash) are left out: one
-	// named .mp4 would have ffmpeg, which is root, read files the caller may not.
+	// named .mp4 would have ffmpeg look for files the caller did not ask for.
 	formats = "mov,matroska,avi,mpegts,mpeg,flv,asf,ogg,rm,h264,hevc,mpegvideo,m4v"
 )
 
+// input is the file as ffmpeg gets it: the descriptor the core opened, read as it is. There is
+// no path to look up again, or to read an option or a protocol in, and ffmpeg needs no right
+// on the file. The fd: protocol came with ffmpeg 6.
+var input = []string{"-format_whitelist", formats, "-protocol_whitelist", "fd", "-fd", "3", "-i", "fd:"}
+
 var (
+	ErrOldFFmpeg = errors.New("ffmpeg 6 or later is needed on this box")
 	ErrNoFFmpeg  = errors.New("ffmpeg is not installed on this box")
 	ErrNotVideo  = errors.New("not a video ffmpeg can read")
 	ErrTooLong   = errors.New("the video is longer than a day")
@@ -49,14 +55,31 @@ var (
 	probes = make(chan struct{}, 4)
 )
 
-// Available says whether the box has what a conversion needs.
-func Available() bool {
+// readsDescriptors is set once ffmpeg was seen to know fd:. It is asked again until then, as
+// ffmpeg may be installed or updated while the core runs.
+var readsDescriptors atomic.Bool
+
+// Ready says what the box lacks for a conversion: ErrNoFFmpeg, ErrOldFFmpeg, or nothing.
+func Ready(ctx context.Context) error {
 	for _, name := range []string{"ffmpeg", "ffprobe"} {
 		if _, err := exec.LookPath(name); err != nil {
-			return false
+			return ErrNoFFmpeg
 		}
 	}
-	return true
+	if readsDescriptors.Load() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	out, err := run(ctx, nil, false, "ffmpeg", "-v", "error", "-protocols")
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(strings.Fields(string(out)), "fd") {
+		return ErrOldFFmpeg
+	}
+	readsDescriptors.Store(true)
+	return nil
 }
 
 // Duration is the length of the video in seconds.
@@ -69,8 +92,8 @@ func Duration(ctx context.Context, f *os.File) (float64, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	out, err := run(ctx, f, "ffprobe", "-v", "error", "-format_whitelist", formats, "-protocol_whitelist", "file",
-		"-select_streams", "V:0", "-show_entries", "stream=codec_name:format=duration", "-of", "json", input)
+	out, err := run(ctx, f, false, "ffprobe", append([]string{"-v", "error",
+		"-select_streams", "V:0", "-show_entries", "stream=codec_name:format=duration", "-of", "json"}, input...)...)
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
@@ -162,14 +185,14 @@ func Segment(ctx context.Context, f *os.File, n int) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, segmentTimeout)
 	defer cancel()
 	if gpuEncodes() {
-		if out, err := run(ctx, f, "ffmpeg", arguments(start, length, true)...); err == nil && len(out) > 0 {
+		if out, err := run(ctx, f, true, "ffmpeg", arguments(start, length, true)...); err == nil && len(out) > 0 {
 			return out, nil
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 	}
-	out, err := run(ctx, f, "ffmpeg", arguments(start, length, false)...)
+	out, err := run(ctx, f, false, "ffmpeg", arguments(start, length, false)...)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -191,8 +214,8 @@ func arguments(start, length float64, gpu bool) []string {
 		// frames come back to memory, so a codec the GPU cannot decode falls back by itself
 		args = append(args, "-vaapi_device", renderNode, "-hwaccel", "vaapi")
 	}
-	args = append(args, "-format_whitelist", formats, "-protocol_whitelist", "file",
-		"-ss", seconds(start), "-i", input, "-t", seconds(length),
+	args = append(append(args, "-ss", seconds(start)), input...)
+	args = append(args, "-t", seconds(length),
 		"-map", "0:V:0", "-map", "0:a:0?", "-sn", "-dn")
 	if gpu {
 		args = append(args, "-vf", size+",format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "23")
@@ -212,29 +235,58 @@ var gpuEncodes = sync.OnceValue(func() bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
-	_, err := run(ctx, nil, "ffmpeg", "-v", "error", "-nostdin", "-vaapi_device", renderNode,
+	_, err := run(ctx, nil, true, "ffmpeg", "-v", "error", "-nostdin", "-vaapi_device", renderNode,
 		"-f", "lavfi", "-i", "color=size=320x240", "-frames:v", "1",
 		"-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-f", "null", "-")
 	return err == nil
 })
 
-func run(ctx context.Context, f *os.File, name string, args ...string) ([]byte, error) {
+// run is ffmpeg or ffprobe on f, confined (see confine); gpu gives it the render node.
+func run(ctx context.Context, f *os.File, gpu bool, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	if f != nil {
+		// the offset is shared with whatever read the descriptor before
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
 		cmd.ExtraFiles = []*os.File{f}
 	}
+	cmd.Dir, cmd.Env = "/", environment()
 	cmd.WaitDelay = 5 * time.Second
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		if errors.Is(err, exec.ErrNotFound) {
-			return nil, ErrNoFFmpeg
-		}
+	if err := confine(cmd, gpu); err != nil {
+		return nil, err
+	}
+	err := cmd.Start()
+	if errors.Is(err, exec.ErrNotFound) {
+		return nil, ErrNoFFmpeg
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	limited := limit(cmd.Process.Pid)
+	if limited != nil {
+		_ = cmd.Process.Kill()
+	}
+	if err := cmd.Wait(); err != nil {
 		said := strings.TrimSpace(stderr.String())
 		if len(said) > 500 {
 			said = said[:500]
 		}
-		return nil, fmt.Errorf("%s: %w: %s", name, err, said)
+		return nil, fmt.Errorf("%s: %w: %s", name, errors.Join(err, limited), said)
 	}
 	return stdout.Bytes(), nil
+}
+
+// environment is what ffmpeg needs of the core's: where the programs are, and the choice of
+// a VAAPI driver.
+func environment() []string {
+	kept := []string{}
+	for _, name := range []string{"PATH", "LIBVA_DRIVER_NAME", "LIBVA_DRIVERS_PATH"} {
+		if value, ok := os.LookupEnv(name); ok {
+			kept = append(kept, name+"="+value)
+		}
+	}
+	return kept
 }

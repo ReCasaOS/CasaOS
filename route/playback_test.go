@@ -44,7 +44,7 @@ func TestThePlaybackOfV3StaysInTheFoldersOfAnAccount(t *testing.T) {
 
 	for name, script := range map[string]string{
 		"ffprobe": "#!/bin/sh\necho '{\"streams\":[{}],\"format\":{\"duration\":\"9.2\"}}'\n",
-		"ffmpeg":  "#!/bin/sh\necho converted\n",
+		"ffmpeg":  "#!/bin/sh\necho converted fd\n",
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
@@ -78,7 +78,7 @@ func TestThePlaybackOfV3IsOpenToTheOwner(t *testing.T) {
 	dir := t.TempDir()
 	for name, content := range map[string]string{
 		"ffprobe": "#!/bin/sh\necho '{\"streams\":[{}],\"format\":{\"duration\":\"9.2\"}}'\n",
-		"ffmpeg":  "#!/bin/sh\necho converted\n",
+		"ffmpeg":  "#!/bin/sh\necho converted fd\n",
 		"v.mp4":   "hello",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o755); err != nil {

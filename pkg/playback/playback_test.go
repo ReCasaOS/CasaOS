@@ -67,8 +67,8 @@ func TestAFileWithoutAVideoHasNoDuration(t *testing.T) {
 
 // With the real ffmpeg, where there is one.
 func TestAVideoIsConverted(t *testing.T) {
-	if !Available() || runtime.GOOS != "linux" {
-		t.Skip("no ffmpeg here")
+	if err := Ready(context.Background()); err != nil || runtime.GOOS != "linux" {
+		t.Skip("no ffmpeg for it here: ", err)
 	}
 	dir := t.TempDir()
 	video := filepath.Join(dir, "v.mp4")
@@ -141,8 +141,8 @@ func TestAProbeWaitsForItsTurn(t *testing.T) {
 
 // With the real ffmpeg, where there is one.
 func TestTheVideoFitsIn1080p(t *testing.T) {
-	if !Available() {
-		t.Skip("no ffmpeg here")
+	if err := Ready(context.Background()); err != nil {
+		t.Skip("no ffmpeg for it here: ", err)
 	}
 	for from, want := range map[string]string{
 		"1920x1080": "1920,1080", "3840x2160": "1920,1080", "2560x1440": "1920,1080", "3840x2880": "1440,1080",
@@ -157,5 +157,33 @@ func TestTheVideoFitsIn1080p(t *testing.T) {
 		if err != nil || strings.TrimSpace(string(out)) != want {
 			t.Errorf("%s: %s, want %s, %v", from, out, want, err)
 		}
+	}
+}
+
+func TestWhatTheBoxLacks(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("nobody cannot run the programs of a test's folder")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	was := readsDescriptors.Swap(false)
+	defer readsDescriptors.Store(was)
+	program := func(name, says string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho '"+says+"'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := Ready(context.Background()); !errors.Is(err, ErrNoFFmpeg) {
+		t.Errorf("without ffmpeg: %v", err)
+	}
+	program("ffprobe", "")
+	program("ffmpeg", "Input: file pipe")
+	if err := Ready(context.Background()); !errors.Is(err, ErrOldFFmpeg) {
+		t.Errorf("before ffmpeg 6: %v", err)
+	}
+	program("ffmpeg", "Input: fd file pipe")
+	if err := Ready(context.Background()); err != nil {
+		t.Errorf("updated while the core runs: %v", err)
 	}
 }

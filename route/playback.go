@@ -29,8 +29,15 @@ func servePlayback(w http.ResponseWriter, r *http.Request, access *fileaccess.Sc
 		refuse(http.StatusMethodNotAllowed, errors.New("only GET"))
 		return
 	}
-	if !playback.Available() {
-		refuse(http.StatusNotImplemented, playback.ErrNoFFmpeg)
+	switch err := playback.Ready(r.Context()); {
+	case errors.Is(err, playback.ErrNoFFmpeg), errors.Is(err, playback.ErrOldFFmpeg):
+		refuse(http.StatusNotImplemented, err)
+		return
+	case err != nil:
+		if r.Context().Err() == nil {
+			logger.Error("ffmpeg could not be started", zap.Error(err))
+			refuse(http.StatusInternalServerError, errors.New("ffmpeg could not be started"))
+		}
 		return
 	}
 	var f *os.File
