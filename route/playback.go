@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
+	"syscall"
 
 	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
 	"github.com/ReCasaOS/CasaOS/pkg/fileaccess"
@@ -30,9 +33,21 @@ func servePlayback(w http.ResponseWriter, r *http.Request, access *fileaccess.Sc
 		refuse(http.StatusNotImplemented, playback.ErrNoFFmpeg)
 		return
 	}
-	_, f, err := access.Pin(filePath)
+	var f *os.File
+	var err error
+	if access.User() {
+		// through the root of the account's folder
+		_, f, err = access.Pin(filePath)
+	} else {
+		// O_NONBLOCK: a pipe in the file's place does not hold the request
+		f, err = os.OpenFile(filePath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	}
 	if err != nil {
-		refuse(http.StatusForbidden, errors.New("the file cannot be opened"))
+		status := http.StatusForbidden
+		if errors.Is(err, fs.ErrNotExist) {
+			status = http.StatusNotFound
+		}
+		refuse(status, errors.New("the file cannot be opened"))
 		return
 	}
 	defer f.Close()

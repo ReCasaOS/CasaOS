@@ -70,3 +70,35 @@ func TestThePlaybackOfV3StaysInTheFoldersOfAnAccount(t *testing.T) {
 		}
 	}
 }
+
+// The owner of the box has no folders of its own: its files are opened by their path.
+func TestThePlaybackOfV3IsOpenToTheOwner(t *testing.T) {
+	access, _, _ := theTokensOfTheTests(t, &fakeUpdateSystem{})
+	asAccount(t, "admin")
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"ffprobe": "#!/bin/sh\necho '{\"streams\":[{}],\"format\":{\"duration\":\"9.2\"}}'\n",
+		"ffmpeg":  "#!/bin/sh\necho converted\n",
+		"v.mp4":   "hello",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+
+	for _, c := range []struct {
+		path, segment string
+		want          int
+	}{{"/v.mp4", "", http.StatusOK}, {"/v.mp4", "0", http.StatusOK}, {"", "", http.StatusBadRequest}, {"/none.mp4", "", http.StatusNotFound}} {
+		query := url.Values{"token": {access}, "path": {dir + c.path}}
+		if c.segment != "" {
+			query.Set("segment", c.segment)
+		}
+		recorder := httptest.NewRecorder()
+		InitFile().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, V3PlaybackPath+"?"+query.Encode(), nil))
+		if recorder.Code != c.want {
+			t.Errorf("%q segment %q: %d, want %d: %s", c.path, c.segment, recorder.Code, c.want, recorder.Body)
+		}
+	}
+}
