@@ -69,6 +69,7 @@ type labBox struct {
 	name, ip, root string
 	f              *Fleet
 	srv            *httptest.Server
+	conns          *connList
 	cancel         context.CancelFunc
 	done           chan struct{}
 	cert           *x509.Certificate
@@ -165,9 +166,11 @@ func (l *lab) box(name, ip string) *labBox {
 	mux.HandleFunc("/v1/fleet/tunnel", func(w http.ResponseWriter, r *http.Request) { f.HandleTunnel(w, r) })
 	srv := httptest.NewUnstartedServer(mux)
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{b.cert.Raw}, PrivateKey: b.key}}}
+	conns := &connList{Listener: srv.Listener}
+	srv.Listener = conns
 	srv.StartTLS()
 	ctx, cancel := context.WithCancel(context.Background())
-	b.f, b.srv, b.cancel, b.done = f, srv, cancel, make(chan struct{})
+	b.f, b.srv, b.conns, b.cancel, b.done = f, srv, conns, cancel, make(chan struct{})
 	l.mu.Lock()
 	l.ports[ip+":443"] = srv.Listener.Addr().String()
 	l.mu.Unlock()
@@ -182,12 +185,39 @@ func (b *labBox) stop() {
 	b.srv.CloseClientConnections()
 	b.srv.Close()
 	b.f.dropTunnels()
+	// as a dead process would: a tunnel attached after dropTunnels would keep its box on this one for good
+	b.conns.closeAll()
 	<-b.done
 	// a renewal of the secret, or a write under f.mu, under way ends before the box's files are let go
 	b.f.relayMu.Lock()
 	b.f.relayMu.Unlock() //nolint:staticcheck // an empty section: waiting is the point
 	b.f.mu.Lock()
 	b.f.mu.Unlock() //nolint:staticcheck // as above
+}
+
+// connList keeps every connection its server accepted: httptest forgets the hijacked ones.
+type connList struct {
+	net.Listener
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+func (c *connList) Accept() (net.Conn, error) {
+	conn, err := c.Listener.Accept()
+	if err == nil {
+		c.mu.Lock()
+		c.conns = append(c.conns, conn)
+		c.mu.Unlock()
+	}
+	return conn, err
+}
+
+func (c *connList) closeAll() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, conn := range c.conns {
+		conn.Close()
+	}
 }
 
 // labRoot is a box's disk. A box stopped by the lab is a process that would be
@@ -1158,7 +1188,8 @@ func TestACancelCutBeforeTheRenewalGoesForwardWhenNTookTheRole(t *testing.T) {
 	l.gone = ""
 	l.mu.Unlock()
 	n = l.box("grenier", n.ip)
-	waitAll(t, "N the master", func() bool { _, on := n.f.MasterStatus(); return on })
+	// master.json comes first: until handover-in.json is gone N serves no box, and a cancel of O's would go ahead
+	waitAll(t, "N the master", func() bool { _, on := n.f.MasterStatus(); return on && absent(n.f.handoverInPath()) })
 	l.box("salon", o.ip)
 	if got := waitSettled(t, l); got != "grenier" {
 		t.Fatalf("master is %s", got)
