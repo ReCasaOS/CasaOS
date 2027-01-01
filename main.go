@@ -39,6 +39,7 @@ import (
 	"github.com/ReCasaOS/CasaOS/pkg/fleet"
 	"github.com/ReCasaOS/CasaOS/pkg/gpustats"
 	"github.com/ReCasaOS/CasaOS/pkg/hoststats"
+	"github.com/ReCasaOS/CasaOS/pkg/hwmon"
 	"github.com/ReCasaOS/CasaOS/pkg/ipv4conf"
 	"github.com/ReCasaOS/CasaOS/pkg/modulecmd"
 	"github.com/ReCasaOS/CasaOS/pkg/monitors"
@@ -245,6 +246,7 @@ func main() {
 		return system.DockerUpdateMuted() || system.OSUpgradeMuted()
 	}
 	alerts.Default.LastDockerRun = lastDockerRun
+	alerts.Default.CPUTemperature = func() int { return hwmon.CPUCelsius("/sys/class/hwmon", "/sys/class/thermal") }
 	service.MyService.System().OnDockerUpdateQueued(alerts.Default.WatchDockerUpdate)
 	// What became of an upgrade of the operating system, and that it waits for the owner, is told through the same alerts, once for
 	// each thing (the core keeps its own record, which survives a restart). Set before the loop that looks at the upgrade starts.

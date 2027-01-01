@@ -78,3 +78,32 @@ func TestABoxWithoutHwmonHasNoTemperature(t *testing.T) {
 		t.Errorf("%d %v", got, ok)
 	}
 }
+
+func TestCPUCelsius(t *testing.T) {
+	sensors, zones := t.TempDir(), t.TempDir()
+	// a disk's sensor and an ACPI zone are not the processor
+	chip(t, sensors, "hwmon0", "nvme", map[string]string{"temp1_input": "90000"})
+	zone := func(dir, kind, temp string) {
+		chip(t, zones, dir, "x", map[string]string{"type": kind + "\n", "temp": temp})
+	}
+	zone("thermal_zone0", "acpitz", "99000")
+	if got := CPUCelsius(sensors, zones); got != 0 {
+		t.Fatalf("without a processor sensor = %d", got)
+	}
+	zone("thermal_zone1", "cpu-thermal", "61500")
+	if got := CPUCelsius(sensors, zones); got != 61 {
+		t.Fatalf("thermal zone = %d", got)
+	}
+	chip(t, sensors, "hwmon1", "coretemp", map[string]string{"temp1_input": "72000"})
+	if got := CPUCelsius(sensors, zones); got != 72 {
+		t.Fatalf("chip = %d", got)
+	}
+}
+
+func TestTdieBeforeTheControlTemperature(t *testing.T) {
+	root := t.TempDir()
+	chip(t, root, "hwmon0", "k10temp", map[string]string{"temp1_input": "86000", "temp1_label": "Tctl\n", "temp2_input": "66000", "temp2_label": "Tdie\n"})
+	if got, _ := CPUTemperature(root); got != 66000 {
+		t.Fatalf("got %d", got)
+	}
+}

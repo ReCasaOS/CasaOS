@@ -124,6 +124,8 @@ type Hub struct {
 	Muted func() bool
 	// LastDockerRun is the last run of the Docker update, from the run's log and systemd.
 	LastDockerRun func() DockerRun
+	// CPUTemperature is the processor's temperature in °C, 0 when the box has no sensor of it.
+	CPUTemperature func() int
 	// OSSupport is the operating system and how long its security updates last, as the service says
 	// it: only the last two states that end it are told.
 	OSSupport func() ossupport.Report
@@ -171,6 +173,7 @@ func New(root string) *Hub {
 		AutoUpdates:      func() bool { return true },
 		Muted:            func() bool { return false },
 		LastDockerRun:    func() DockerRun { return DockerRun{} },
+		CPUTemperature:   func() int { return 0 },
 		OSSupport:        func() ossupport.Report { return ossupport.Report{} },
 		OSUpgradeRetries: osUpgradeRetries,
 		sent:             map[string]*record{},
@@ -182,13 +185,15 @@ func New(root string) *Hub {
 // (five minutes after the start, then every day), and looks at the disks and for a
 // newer release five minutes after the start, then every hour, and at the software
 // RAID arrays five minutes after the start, then every five minutes, and at the disks' SMART health
-// five minutes after the start, then every fifteen minutes.
+// five minutes after the start, then every fifteen minutes, and at the processor's
+// temperature every minute.
 func (h *Hub) Run(ctx context.Context) {
 	go h.followBus(ctx)
 	go h.watchDocker(ctx)
 	go h.watchOSSupport(ctx)
 	go h.watchRAID(ctx)
 	go h.watchHealth(ctx)
+	go h.watchCPUTemperature(ctx)
 	timer := time.NewTimer(5 * time.Minute)
 	defer timer.Stop()
 	for {

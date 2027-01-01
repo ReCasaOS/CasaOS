@@ -84,6 +84,7 @@ func TestGetAlertsAnswersTheChannelsWithoutTheirURLs(t *testing.T) {
 		"disk_threshold": float64(90),
 		"disk_temp_hdd":  float64(50),
 		"disk_temp_ssd":  float64(70),
+		"cpu_temp":       float64(85),
 		"dashboard_url":  "",
 		"last_failure":   nil,
 	}
