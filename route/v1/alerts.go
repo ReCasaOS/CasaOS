@@ -28,7 +28,7 @@ func GetAlerts(ctx echo.Context) error {
 	})
 }
 
-// PutAlerts sets channels, categories, disk_threshold, disk_temp_hdd, disk_temp_ssd and
+// PutAlerts sets channels, categories, disk_threshold, disk_temp_hdd, disk_temp_ssd, cpu_temp and
 // dashboard_url, each optional; other fields are ignored. The temperatures are in °C: 35 to 70 for
 // a hard disk, 40 to 90 for an SSD or NVMe drive. dashboard_url is the address the messages link
 // to: an http(s) URL, or a host or IP with an optional port; "" goes back to the address the core

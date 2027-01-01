@@ -34,6 +34,15 @@ func CPUTemperature(root string) (int, bool) {
 // chipTemperature is temp1_input when the chip has one (the package on coretemp, the control temperature on k10temp), and otherwise the hottest of its temp*_input files: a laptop whose
 // coretemp lists only its cores has no temp1.
 func chipTemperature(dir string) int {
+	// Some Ryzen add an offset to their control temperature, and then give the real one as Tdie.
+	labels, _ := filepath.Glob(filepath.Join(dir, "temp*_label"))
+	for _, label := range labels {
+		if name, err := os.ReadFile(label); err == nil && strings.TrimSpace(string(name)) == "Tdie" {
+			if t := milliDegrees(strings.TrimSuffix(label, "_label") + "_input"); t > 0 {
+				return t
+			}
+		}
+	}
 	if t := milliDegrees(filepath.Join(dir, "temp1_input")); t > 0 {
 		return t
 	}
@@ -56,4 +65,31 @@ func milliDegrees(path string) int {
 		return 0
 	}
 	return n
+}
+
+// cpuZones are the starts of the types of the thermal zones that are the processor's.
+var cpuZones = []string{"x86_pkg_temp", "cpu", "CPU", "soc"}
+
+// CPUCelsius is the temperature of the processor in degrees, and 0 when the box has no sensor known to be
+// the processor's: its chip under hwmonRoot, else its thermal zone under thermalRoot (a Raspberry Pi has
+// only that). Unlike the dashboard's figure it never falls back to whatever sensor is first.
+func CPUCelsius(hwmonRoot, thermalRoot string) int {
+	if t, ok := CPUTemperature(hwmonRoot); ok {
+		return t / 1000
+	}
+	zones, _ := filepath.Glob(filepath.Join(thermalRoot, "thermal_zone*"))
+	hottest := 0
+	for _, zone := range zones {
+		name, err := os.ReadFile(filepath.Join(zone, "type"))
+		if err != nil {
+			continue
+		}
+		for _, prefix := range cpuZones {
+			if strings.HasPrefix(string(name), prefix) {
+				hottest = max(hottest, milliDegrees(filepath.Join(zone, "temp")))
+				break
+			}
+		}
+	}
+	return hottest / 1000
 }

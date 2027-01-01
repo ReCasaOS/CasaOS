@@ -39,9 +39,10 @@ func TestTheConfigurationFile(t *testing.T) {
 				DiskThreshold: 80,
 				DiskTempHDD:   50,
 				DiskTempSSD:   70,
+				CPUTemp:       85,
 			},
 		},
-		{"no categories at all: every one on", `{"channels":null,"categories":null,"disk_threshold":95}`, Config{Channels: []Channel{}, Categories: defaults().Categories, DiskThreshold: 95, DiskTempHDD: 50, DiskTempSSD: 70}},
+		{"no categories at all: every one on", `{"channels":null,"categories":null,"disk_threshold":95}`, Config{Channels: []Channel{}, Categories: defaults().Categories, DiskThreshold: 95, DiskTempHDD: 50, DiskTempSSD: 70, CPUTemp: 85}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, _, _ := newHub(t)
