@@ -95,3 +95,13 @@ func TestCPUStillHotAfterADipIsToldAgain(t *testing.T) {
 		t.Fatalf("sent = %q", sent)
 	}
 }
+
+func TestCPUCountStartsAgainOnANewThreshold(t *testing.T) {
+	c := &cpuHeat{}
+	for range 4 {
+		c.look(90, 85)
+	}
+	if _, _, ok := c.look(90, 80); ok || c.hot != 1 {
+		t.Fatalf("hot = %d, raised = %v", c.hot, ok)
+	}
+}

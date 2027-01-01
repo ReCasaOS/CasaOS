@@ -16,12 +16,16 @@ const (
 )
 
 // cpuHeat counts the looks in a row at or above the threshold.
-type cpuHeat struct{ hot int }
+type cpuHeat struct{ hot, limit int }
 
 // look is what one reading, in °C, shows: an alert on the cpuHotAfter-th hot look and every
 // cpuAgainEvery looks after it, and a resolution once it is cool enough. A temperature of 0 is no reading.
 func (c *cpuHeat) look(temp, limit int) (a alert, resolved, ok bool) {
 	a = alert{key: "cpu:temp", category: Resources}
+	// looks counted against another threshold say nothing about this one
+	if limit != c.limit {
+		c.hot, c.limit = 0, limit
+	}
 	if temp < limit {
 		c.hot = 0
 		if temp <= 0 || temp > limit-tempHysteresis {
