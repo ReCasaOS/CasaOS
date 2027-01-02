@@ -113,7 +113,7 @@ func TestTheVersionCheckGivesTheNotesOfEverySkippedRelease(t *testing.T) {
 	previous := service.MyService
 	service.MyService = versionCheckRepository{notify: &countingNotify{}}
 	t.Cleanup(func() { service.MyService = previous })
-	releaseList(t, `[{"tag_name":"v999.0.0","body":"## [999.0.0] - offered"},{"tag_name":"v998.0.0","body":"## [998.0.0] - skipped"}]`)
+	releaseList(t, `[{"tag_name":"v999.0.0","body":"## [999.0.0] - offered"},{"tag_name":"v998.0.0","published_at":"2026-12-28T10:00:00Z","body":"## [998.0.0] - skipped"}]`)
 
 	recorder := httptest.NewRecorder()
 	ctx := echo.New().NewContext(httptest.NewRequest(http.MethodGet, "/v1/sys/version", nil), recorder)
@@ -122,7 +122,8 @@ func TestTheVersionCheckGivesTheNotesOfEverySkippedRelease(t *testing.T) {
 	}
 	var answer struct {
 		Data struct {
-			Version model.Version `json:"version"`
+			Version  model.Version   `json:"version"`
+			Releases []model.Release `json:"releases"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(recorder.Body.Bytes(), &answer); err != nil {
@@ -130,5 +131,8 @@ func TestTheVersionCheckGivesTheNotesOfEverySkippedRelease(t *testing.T) {
 	}
 	if notes := answer.Data.Version.ChangeLog; !strings.Contains(notes, "999.0.0] - offered") || !strings.Contains(notes, "998.0.0] - skipped") {
 		t.Fatalf("change_log = %q", notes)
+	}
+	if got := answer.Data.Releases; len(got) != 2 || got[1] != (model.Release{Version: "v998.0.0", PublishedAt: "2026-12-28T10:00:00Z"}) {
+		t.Fatalf("releases = %+v", got)
 	}
 }

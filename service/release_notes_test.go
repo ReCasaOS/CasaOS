@@ -2,6 +2,7 @@ package service
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -74,6 +75,47 @@ func TestReleaseNotesShowTheNewestAndLinkTheRest(t *testing.T) {
 	}
 }
 
+func TestTheReleasesSinceTheInstalledOneComeWithTheirDates(t *testing.T) {
+	const list = `[
+		{"tag_name":"v0.5.353","draft":true,"published_at":"2026-12-30T10:00:00Z"},
+		{"tag_name":"v0.5.351","published_at":"2026-12-28T10:00:00Z"},
+		{"tag_name":"v0.5.352","published_at":"2026-12-29T10:00:00Z"},
+		{"tag_name":"v0.5.350","prerelease":true,"published_at":"2026-12-27T10:00:00Z"},
+		{"tag_name":"v0.5.349","published_at":"2026-12-26T10:00:00Z"}
+	]`
+	offered := model.Version{Version: "v0.5.352"}
+	want := []model.Release{
+		{Version: "v0.5.352", PublishedAt: "2026-12-29T10:00:00Z"},
+		{Version: "v0.5.351", PublishedAt: "2026-12-28T10:00:00Z"},
+	}
+	if got := releasesSince(list, "0.5.349", offered, false); !reflect.DeepEqual(got, want) {
+		t.Fatalf("release channel: %+v, want %+v", got, want)
+	}
+	want = append(want, model.Release{Version: "v0.5.350", PublishedAt: "2026-12-27T10:00:00Z"})
+	if got := releasesSince(list, "0.5.349", offered, true); !reflect.DeepEqual(got, want) {
+		t.Fatalf("pre-release channel: %+v, want %+v", got, want)
+	}
+	for name, got := range map[string][]model.Release{
+		"offered not in the list": releasesSince(list, "0.5.349", model.Version{Version: "v0.5.360"}, false),
+		"list unread":             releasesSince("", "0.5.349", offered, false),
+	} {
+		if got != nil {
+			t.Fatalf("%s: %+v", name, got)
+		}
+	}
+}
+
+func TestTheReleasesSinceTheInstalledOneAreCapped(t *testing.T) {
+	var releases []string
+	for n := 230; n >= 200; n-- {
+		releases = append(releases, fmt.Sprintf(`{"tag_name":"v0.5.%d"}`, n))
+	}
+	got := releasesSince("["+strings.Join(releases, ",")+"]", "0.5.200", model.Version{Version: "v0.5.230"}, false)
+	if len(got) != releaseNotesShown || got[0].Version != "v0.5.230" || got[len(got)-1].Version != "v0.5.211" {
+		t.Fatalf("thirty behind: %+v", got)
+	}
+}
+
 func TestReleaseNotesKeepTheOfferedNotesOffTheDistributionFeed(t *testing.T) {
 	channelBox(t)
 	Cache.Set("casa_releases:"+common.FORK_RELEASES_API, notesList, time.Minute)
@@ -83,5 +125,8 @@ func TestReleaseNotesKeepTheOfferedNotesOffTheDistributionFeed(t *testing.T) {
 	t.Setenv(versionURLEnv, "http://127.0.0.1:1/version.json")
 	if got := ReleaseNotesSince("0.5.259", notesTarget); got != "version.json notes" {
 		t.Fatalf("another feed: %q", got)
+	}
+	if got := ReleasesSince("0.5.259", notesTarget); got != nil {
+		t.Fatalf("the releases of another feed: %+v", got)
 	}
 }

@@ -15,3 +15,9 @@ type Version struct {
 	// Prerelease: a version offered on the pre-release channel, installed by its tag.
 	Prerelease bool `json:"prerelease,omitempty"`
 }
+
+// Release is a published release, by its tag.
+type Release struct {
+	Version     string `json:"version"`
+	PublishedAt string `json:"published_at,omitempty"`
+}
