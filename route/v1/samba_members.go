@@ -12,6 +12,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/ReCasaOS/CasaOS-Common/utils/appdata"
 	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
 	"github.com/labstack/echo/v4"
 	"go.uber.org/zap"
@@ -353,6 +354,9 @@ var restoreFolder = func(path string, state folderState) error {
 // uids a share account may share: /DATA, AppData and anything in it, a share
 // root itself and the root of a mounted disk.
 func reownRefused(path string) bool {
+	if err := appdata.RefuseManagedOverlap(path); err != nil {
+		return true
+	}
 	if path == "/DATA/AppData" || strings.HasPrefix(path, "/DATA/AppData/") {
 		return true
 	}
