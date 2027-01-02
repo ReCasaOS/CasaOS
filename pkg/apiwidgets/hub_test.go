@@ -927,7 +927,7 @@ func TestReadStartedBeforeAnUpdateIsNotKept(t *testing.T) {
 	if out.filled || h.cache[v.ID] == out {
 		t.Errorf("the early read was kept: %+v", out.card)
 	}
-	if _, replaced, err := h.read(context.Background(), v.ID, out); !replaced || err != nil || hits() != 2 {
+	if _, replaced, err := h.read(context.Background(), v.ID, out, false); !replaced || err != nil || hits() != 2 {
 		t.Errorf("a wait on the early read: replaced %v, %v, %d requests", replaced, err, hits())
 	}
 }

@@ -52,8 +52,8 @@ func InitV1Router() http.Handler {
 	e.Use((echo_middleware.CORSWithConfig(echo_middleware.CORSConfig{
 		AllowOrigins:     []string{"*"},
 		AllowMethods:     []string{echo.POST, echo.GET, echo.OPTIONS, echo.PUT, echo.DELETE},
-		AllowHeaders:     []string{echo.HeaderAuthorization, echo.HeaderContentLength, echo.HeaderXCSRFToken, echo.HeaderContentType, echo.HeaderAccessControlAllowOrigin, echo.HeaderAccessControlAllowHeaders, echo.HeaderAccessControlAllowMethods, echo.HeaderConnection, echo.HeaderOrigin, echo.HeaderXRequestedWith},
-		ExposeHeaders:    []string{echo.HeaderContentLength, echo.HeaderAccessControlAllowOrigin, echo.HeaderAccessControlAllowHeaders},
+		AllowHeaders:     []string{echo.HeaderAuthorization, echo.HeaderContentLength, echo.HeaderXCSRFToken, echo.HeaderContentType, echo.HeaderAccessControlAllowOrigin, echo.HeaderAccessControlAllowHeaders, echo.HeaderAccessControlAllowMethods, echo.HeaderConnection, echo.HeaderOrigin, echo.HeaderXRequestedWith, "If-Match"},
+		ExposeHeaders:    []string{echo.HeaderContentLength, echo.HeaderAccessControlAllowOrigin, echo.HeaderAccessControlAllowHeaders, "ETag"},
 		MaxAge:           172800,
 		AllowCredentials: true,
 	})))
@@ -177,6 +177,12 @@ func InitV1Router() http.Handler {
 			v1SysGroup.PUT("/widgets/:id", v1.PutAPIWidget, headerTokenOnly)
 			v1SysGroup.DELETE("/widgets/:id", v1.DeleteAPIWidget, headerTokenOnly)
 			v1SysGroup.GET("/widgets/:id/card", v1.GetAPIWidgetCard)
+			v1SysGroup.GET("/widgets/history-capabilities", v1.GetWidgetHistoryCapabilities, v1.WidgetOwner, headerTokenOnly)
+			v1SysGroup.GET("/widgets/:id/history-config", v1.GetWidgetHistoryConfig, v1.WidgetOwner, headerTokenOnly)
+			v1SysGroup.PUT("/widgets/:id/history-config", v1.PutWidgetHistoryConfig, v1.WidgetOwner, headerTokenOnly)
+			v1SysGroup.DELETE("/widgets/:id/history", v1.DeleteWidgetHistory, v1.WidgetOwner, headerTokenOnly)
+			v1SysGroup.GET("/widgets/:id/history", v1.GetWidgetHistory, v1.WidgetOwner, headerTokenOnly)
+
 			// The addresses the box watches, each with what its last read said (owner only, as the
 			// feeds). A change takes the access token in the header, as a widget's does.
 			v1SysGroup.GET("/monitors", v1.GetMonitors)
