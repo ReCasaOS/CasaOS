@@ -56,6 +56,10 @@ func GetSystemCheckVersion(ctx echo.Context) error {
 	need, latestVersion := version.IsNeedUpdate(service.OfferedCasaosVersion(service.MyService.Casa(), fresh))
 	if need {
 		latestVersion.ChangeLog = service.ReleaseNotesSince(version.CurrentVersion(), latestVersion)
+		// every release after the installed one up to the one offered, newest first; absent when the release list cannot say
+		if releases := service.ReleasesSince(version.CurrentVersion(), latestVersion); len(releases) > 0 {
+			data["releases"] = releases
+		}
 	}
 	data["need_update"] = need
 	data["version"] = latestVersion

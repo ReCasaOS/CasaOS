@@ -29,9 +29,30 @@ func ReleaseNotesSince(current string, offered model.Version) string {
 	return releaseNotesSince(payload, current, offered, UpdateChannel() == ChannelPrerelease)
 }
 
-func releaseNotesSince(payload, current string, offered model.Version, prereleases bool) string {
-	type note struct{ tag, body, url string }
-	var notes []note
+// ReleasesSince is the releases ReleaseNotesSince reads the notes of, newest first and as many at
+// most; nil when the release list cannot say.
+func ReleasesSince(current string, offered model.Version) []model.Release {
+	if resolveUpdateVersionURL() != common.FORK_VERSION_URL {
+		return nil
+	}
+	return releasesSince(releasesList(false), current, offered, UpdateChannel() == ChannelPrerelease)
+}
+
+func releasesSince(payload, current string, offered model.Version, prereleases bool) []model.Release {
+	notes, _ := notesSince(payload, current, offered, prereleases)
+	var releases []model.Release
+	for _, n := range notes[:min(len(notes), releaseNotesShown)] {
+		releases = append(releases, model.Release{Version: n.tag, PublishedAt: n.published})
+	}
+	return releases
+}
+
+type releaseNote struct{ tag, body, url, published string }
+
+// notesSince is the releases of the list after current up to offered, newest first, and whether the
+// list reaches current; none when offered is not in it.
+func notesSince(payload, current string, offered model.Version, prereleases bool) ([]releaseNote, bool) {
+	var notes []releaseNote
 	found, covered := false, false
 	gjson.Parse(payload).ForEach(func(_, release gjson.Result) bool {
 		tag := release.Get("tag_name").String()
@@ -42,14 +63,22 @@ func releaseNotesSince(payload, current string, offered model.Version, prereleas
 		case version.IsVersionNewer(tag, offered.Version) || (release.Get("prerelease").Bool() && !prereleases):
 		default:
 			found = found || !version.IsVersionNewer(offered.Version, tag)
-			notes = append(notes, note{tag, release.Get("body").String(), release.Get("html_url").String()})
+			notes = append(notes, releaseNote{tag, release.Get("body").String(), release.Get("html_url").String(), release.Get("published_at").String()})
 		}
 		return true
 	})
 	if !found {
-		return offered.ChangeLog
+		return nil, covered
 	}
 	sort.SliceStable(notes, func(i, j int) bool { return version.IsVersionNewer(notes[i].tag, notes[j].tag) })
+	return notes, covered
+}
+
+func releaseNotesSince(payload, current string, offered model.Version, prereleases bool) string {
+	notes, covered := notesSince(payload, current, offered, prereleases)
+	if len(notes) == 0 {
+		return offered.ChangeLog
+	}
 
 	var b strings.Builder
 	for i, n := range notes {
